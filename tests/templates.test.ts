@@ -225,6 +225,31 @@ describe("PR body", () => {
     expect(body).not.toContain("Total");
   });
 
+  it("marketplaceUrl 选项只替换页脚的 marketplace 链接", () => {
+    const body = createPrBody(
+      [{ name: "a.png", before: "10.00kb", after: "5.00kb", percent: 50 }],
+      undefined,
+      { marketplaceUrl: "https://github.com/marketplace/image-bot-cf" },
+    );
+
+    expect(body).toContain(
+      "[🏪 marketplace](https://github.com/marketplace/image-bot-cf)",
+    );
+    expect(body).not.toContain(`[🏪 marketplace](${MARKETPLACE_URL})`);
+    expect(body).toContain(`[📝 docs](${DOCS_URL})`);
+    expect(body).toContain(`[:octocat: repo](${REPO_URL})`);
+    expect(body).toContain(`[🙋🏾 issues](${ISSUES_URL})`);
+
+    // 空串 = 继续用默认安装页
+    expect(
+      createPrBody(
+        [{ name: "a.png", before: "10.00kb", after: "5.00kb", percent: 50 }],
+        undefined,
+        { marketplaceUrl: "" },
+      ),
+    ).toContain(`[🏪 marketplace](${MARKETPLACE_URL})`);
+  });
+
   it("多图：第 0 条是 Total，明细从第 1 条打起，表尾 N2 总计", () => {
     const stats = parseStats(
       "[ImgBot] Optimize images\n" +

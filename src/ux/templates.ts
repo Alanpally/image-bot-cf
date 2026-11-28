@@ -235,25 +235,39 @@ export function createPrTitle(settings?: PrTemplateSettings | null): string {
   return override != null ? override : DEFAULT_PR_TITLE;
 }
 
-const FOOTER_LINE =
-  `[📝 docs](${DOCS_URL}) | ` +
-  `[:octocat: repo](${REPO_URL}) | ` +
-  `[🙋🏾 issues](${ISSUES_URL}) | ` +
-  `[🏪 marketplace](${MARKETPLACE_URL})`;
+/**
+ * 页脚行。`marketplaceUrl` 缺省/空串时用内置 {@link MARKETPLACE_URL}，
+ * 便于部署后把 `🏪 marketplace` 指向已上架的 Marketplace listing。
+ */
+export function createFooterLine(marketplaceUrl?: string | null): string {
+  const marketplace =
+    typeof marketplaceUrl === "string" && marketplaceUrl.length > 0
+      ? marketplaceUrl
+      : MARKETPLACE_URL;
+  return (
+    `[📝 docs](${DOCS_URL}) | ` +
+    `[:octocat: repo](${REPO_URL}) | ` +
+    `[🙋🏾 issues](${ISSUES_URL}) | ` +
+    `[🏪 marketplace](${marketplace})`
+  );
+}
 
 /**
  * 内置模板（`PullRequestBody.BasicPr`）。
  * 注意：模板里没有空行分隔 `{optimization_details}` 与页脚——明细块自己以 `---` 结尾。
  */
-const PR_BODY_TEMPLATE =
-  "## Beep boop. Your images are optimized!\n" +
-  "\n" +
-  `${RATIO_TAG}\n` +
-  "\n" +
-  `${DETAILS_TAG}\n` +
-  `${FOOTER_LINE}\n` +
-  "\n" +
-  "<i>~image-bot-cf</i>\n";
+function buildPrBodyTemplate(footerLine: string): string {
+  return (
+    "## Beep boop. Your images are optimized!\n" +
+    "\n" +
+    `${RATIO_TAG}\n` +
+    "\n" +
+    `${DETAILS_TAG}\n` +
+    `${footerLine}\n` +
+    "\n" +
+    "<i>~image-bot-cf</i>\n"
+  );
+}
 
 function prDetailsBlock(imageStats: readonly ImageStat[]): string {
   let details = "<details>\n<summary>\nDetails\n</summary>\n\n";
@@ -315,6 +329,15 @@ function replacePrMagicTags(
   return body;
 }
 
+/** PR body 生成选项（与 `prTitle`/`prBody` 覆盖分开，不参与配置解析）。 */
+export interface PrBodyOptions {
+  /**
+   * 覆盖内置模板页脚的 `🏪 marketplace` 链接（如已上架的 Marketplace listing）。
+   * 空串/缺省 = 继续用 {@link MARKETPLACE_URL}。`prBody` 覆盖路径不受影响。
+   */
+  marketplaceUrl?: string | null;
+}
+
 /**
  * 生成 PR body（`PullRequestBody.Generate`）。
  *
@@ -324,11 +347,12 @@ function replacePrMagicTags(
 export function createPrBody(
   imageStats: readonly ImageStat[] | null | undefined,
   settings?: PrTemplateSettings | null,
+  options?: PrBodyOptions | null,
 ): string {
   let body =
     !imageStats || imageStats.length === 0
       ? `${EMPTY_BODY_MESSAGE}\n\n`
-      : PR_BODY_TEMPLATE;
+      : buildPrBodyTemplate(createFooterLine(options?.marketplaceUrl));
 
   if (settings?.prBody != null) {
     body = settings.prBody;

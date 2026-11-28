@@ -156,6 +156,11 @@ export interface Env {
   GITHUB_APP_ID: string;
   GITHUB_PRIVATE_KEY: string;
   GITHUB_WEBHOOK_SECRET: string;
+  /**
+   * GitHub Marketplace listing URL（可选）：listing 上线后设置，仅用于 PR 页脚的
+   * `🏪 marketplace` 链接；未设置 = 直连安装页（`MARKETPLACE_URL`）。
+   */
+  MARKETPLACE_LISTING_URL?: string;
   /** P3 仪表盘 OAuth（App 页 OAuth credentials 生成）。 */
   GITHUB_CLIENT_ID: string;
   GITHUB_CLIENT_SECRET: string;

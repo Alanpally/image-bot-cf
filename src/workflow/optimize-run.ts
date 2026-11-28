@@ -1369,7 +1369,9 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
             prTitle: loaded.config.prTitle,
             prBody: loaded.config.prBody,
           };
-          const body = createPrBody(stats, settings);
+          const body = createPrBody(stats, settings, {
+            marketplaceUrl: env.MARKETPLACE_LISTING_URL,
+          });
           const title = createPrTitle(settings);
 
           const { client } = await githubContext(env, installationId);
