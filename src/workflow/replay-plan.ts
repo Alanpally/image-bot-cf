@@ -20,6 +20,8 @@ export interface ReplayCandidate {
   path: string;
   /** 已提交产物的 blob sha（提交成功后回填过；历史行可能是 sha256 指纹）。 */
   resultHash: string;
+  /** 该行的产物字节数：用来交叉校验 tip 里那个 blob 是不是同一份产物。 */
+  afterBytes: number;
 }
 
 /**
@@ -50,10 +52,16 @@ export interface ReplayGithub {
 export interface ShardTip {
   branch: string;
   commitSha: string;
-  /** 该 tip 的整棵树：path → blob sha。 */
-  tree: Map<string, string>;
+  /** 该 tip 的整棵树：path → {blob sha, 字节数}。 */
+  tree: Map<string, TipBlob>;
   /** GitHub 截断了这棵树（>10 万条目，§9-R10）：缺路径不能判"陈旧"。 */
   truncated: boolean;
+}
+
+/** 树里的一条 blob 记录（字节数用于交叉校验缓存行）。 */
+export interface TipBlob {
+  sha: string;
+  size: number;
 }
 
 export interface ShardTipScan {
@@ -107,7 +115,12 @@ export async function scanShardTips(
     tips.push({
       branch,
       commitSha,
-      tree: new Map(tree.tree.map((blob) => [blob.path, blob.sha])),
+      tree: new Map(
+        tree.tree.map((blob) => [
+          blob.path,
+          { sha: blob.sha, size: blob.size ?? 0 },
+        ]),
+      ),
       truncated: tree.truncated,
     });
   }
@@ -125,50 +138,61 @@ export interface ReplayResolution<T extends ReplayCandidate> {
 /**
  * 把重放候选解析成"取哪个 blob"。
  *
- * 解析顺序即契约（§14.10 的失败就是这里解析错了）：
- * 1. **先认产物指纹**：某片 tip 在该路径上的 blob sha 等于缓存里的 `result_hash` → 就是它
- *    （缓存行在提交成功后刷成真实 blob sha，所以这是最权威的判据）；
- * 2. **再认"与 base 不同"的版本**：历史行的 `result_hash` 可能还是内容指纹而非 blob sha，
- *    此时取任一 tip 里与 base 不同的那个 sha（路径按分片不重叠，正常情况下只有一个）；
- * 3. 只有"与 base 相同"的版本 → 不是可重放内容。**必须排除**：提交它等于把原图当成
- *    优化结果写进 commit，与 base 字节相同 → 该文件在 PR 里没有 diff（真仓表现为
- *    "只剩 1 个文件"）。这类行按陈旧处理，由调用方删行等下一轮重新优化；
- * 4. 任何 tip 都没有该路径 → 陈旧缓存行。
+ * **铁律：只提交"能证明是我们自己产物"的 blob。** 分片分支的树都是 `base + 本片 commit`
+ * 的全量树，外人（外片）的路径在这棵树里是**该分支创建时的 base 版本**——可能是更旧的、
+ * 甚至未优化的原图。所以"与 base 不同"根本不是"是优化产物"的证明（实测踩过：把 04x 的
+ * 原图当产物提交进 PR，等于静默回滚，§14.11）。
+ *
+ * 判据（顺序即契约）：
+ * 1. 该 path 的**已记账产物集合** = `image_cache` 里所有 `result_hash`（按 path 分组）；
+ * 2. 候选 blob 必须：`≠ base 里的内容` **且** 属于该集合 **且** 字节数与缓存行一致
+ *    （`size`/`afterBytes` 任一未知则跳过该条校验）；
+ * 3. 优先取恰好等于 `candidate.resultHash` 的那个 tip（缓存行最权威）；
+ * 4. 否则取任一满足上述条件的已记账产物（历史行 `result_hash` 还是内容指纹时走这条）；
+ * 5. 都不满足 → 陈旧：绝不拿原图凑数，由调用方删行、下一轮从 base 重新优化。
  */
 export function resolveReplays<T extends ReplayCandidate>(
   candidates: readonly T[],
   baseTree: ReadonlyMap<string, string>,
   tips: readonly ShardTip[],
+  ownArtifacts: ReadonlyMap<string, ReadonlySet<string>>,
 ): ReplayResolution<T> {
   const planned: Array<T & { blobSha: string }> = [];
   const stale: T[] = [];
 
   for (const candidate of candidates) {
     const baseSha = baseTree.get(candidate.path);
-    /** 该 sha 能否作为"优化产物"提交：存在，且与 base 里的内容不是同一份字节。 */
-    const usable = (sha: string | undefined): sha is string =>
-      sha !== undefined && sha !== baseSha;
+    const recorded = ownArtifacts.get(candidate.path);
+    const proven = (blob: TipBlob | undefined): blob is TipBlob => {
+      if (blob === undefined) return false;
+      if (blob.sha === baseSha) return false; // base 已经是它 → 没必要重放
+      if (!recorded?.has(blob.sha)) return false; // 不是我们记账过的产物
+      if (blob.size > 0 && candidate.afterBytes > 0) {
+        return blob.size === candidate.afterBytes;
+      }
+      return true;
+    };
 
-    let blobSha: string | undefined;
+    let picked: TipBlob | undefined;
     for (const tip of tips) {
-      const sha = tip.tree.get(candidate.path);
-      if (sha === candidate.resultHash && usable(sha)) {
-        blobSha = sha;
+      const blob = tip.tree.get(candidate.path);
+      if (blob?.sha === candidate.resultHash && proven(blob)) {
+        picked = blob;
         break;
       }
     }
-    if (blobSha === undefined) {
+    if (picked === undefined) {
       for (const tip of tips) {
-        const sha = tip.tree.get(candidate.path);
-        if (usable(sha)) {
-          blobSha = sha;
+        const blob = tip.tree.get(candidate.path);
+        if (proven(blob)) {
+          picked = blob;
           break;
         }
       }
     }
 
-    if (blobSha === undefined) stale.push(candidate);
-    else planned.push({ ...candidate, blobSha });
+    if (picked === undefined) stale.push(candidate);
+    else planned.push({ ...candidate, blobSha: picked.sha });
   }
 
   return { planned, stale };

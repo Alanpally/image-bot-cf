@@ -1215,8 +1215,28 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
           const replayCandidates = scan.replayed.filter(
             (r) => baseTreeMap.get(r.path) !== r.resultHash, // base 已含产物（合并后）→ 无需重放
           );
+          // §14.11：重放只认"记账过的产物"。分片 tip 的树里含外片路径的**旧 base 版本**，
+          // 那可能是未优化的原图——按"与 base 不同"采信会静默回滚（实测：041 的原图被
+          // 提交进了 PR #25）。索引直接从 D1 取，避免把大 Map 塞进 step 结果（≤1MiB）。
+          const artifactRows = await env.DB.prepare(
+            "SELECT path, result_hash FROM image_cache " +
+              "WHERE installation_id = ? AND repo = ? AND result_hash IS NOT NULL",
+          )
+            .bind(installationId, params.repo)
+            .all<{ path: string; result_hash: string }>();
+          const ownArtifacts = new Map<string, Set<string>>();
+          for (const row of artifactRows.results ?? []) {
+            const set = ownArtifacts.get(row.path);
+            if (set) set.add(row.result_hash);
+            else ownArtifacts.set(row.path, new Set([row.result_hash]));
+          }
           const { planned: plannedReplays, stale: staleReplays } =
-            resolveReplays(replayCandidates, baseTreeMap, shardTips.tips);
+            resolveReplays(
+              replayCandidates,
+              baseTreeMap,
+              shardTips.tips,
+              ownArtifacts,
+            );
           const droppedReplays = staleReplays.length;
           if (
             shouldAbortForTruncatedReplays(
@@ -1292,7 +1312,8 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
             shardPlan[0].items.every(
               (item) =>
                 item.kind === "replay" &&
-                imgbotTipTree?.get(item.replay.path) === item.replay.blobSha,
+                imgbotTipTree?.get(item.replay.path)?.sha ===
+                  item.replay.blobSha,
             )
           ) {
             return { status: "skipped_nochange" as const };
