@@ -49,7 +49,7 @@
 | D16 | 配额层（2026-11-18）：① `repos.enabled` 开关语义修复——run 启动即读 D1，显式禁用 → `skipped_disabled`/`repo_disabled`（不重试、不影响 wiki）；② 私有仓启用软配额 `QUOTA_PRIVATE_REPOS`（0=不限），开关启用私有仓时按 GitHub 列表私有性 × D1 启动态计数（目标仓排除保证幂等），超限 429 `private_quota_exceeded`（原版限额措辞）                                                                                                                                                  | 补上开关「善意谎言」的完整性缺口；**计费层为下一阶段**（套餐映射优先、env 作默认，D2 自托管免费不变）；run 级配额执行需 D1 存私有性（`is_private` 列）——留给计费层一并做 |
 | D17 | 计费层（2026-11-18）：Marketplace 套餐驱动私有仓配额——五档对齐原版现价（OSS \$0/0、Agency \$79/3、Enterprise \$199/10、Gold \$399/25、Platinum \$799/100，价格为展示元数据；D2 不变：prTitle/prBody 免费）；`marketplace_purchase` webhook（**挂在 listing 页而非 App 设置**，官方文档定案）→ `marketplace_purchases` 表；`effectivePrivateCap` 解析链 = 套餐映射 > FREE_PRIVATE_CAP(0) > env（自托管）；run 级执行补齐 D16（`is_private` 列 + RunDescriptor.private 三处喂入） | 事件不重投（官方）→ 配额判错向免费档保守收敛，对账 API 留作后续；BILLING_MODE 缺省 off = 线上零变化，listing 上线后开启                                                  |
 
-> **D17 附注（2026-11-28）**：付费档待撤下、Free-only 先上线；依据与加回前置条件见 §P3「待办」。
+> **D17 附注（2026-11-28）**：付费档已撤下（仅剩 `Open source` 免费档）；依据与加回前置条件见 §P3「已撤下全部付费档」。
 
 ---
 
@@ -549,9 +549,9 @@ DoD：仪表盘操作与原版 `Web/` 行为对齐；多租户限额生效。
 
 **状态（2026-11-28）**：仪表盘已落地（`public/` SPA + `src/dashboard/` OAuth/REST，操作对齐原版、文案见 D9）；计费层已落地（D17：五档 → 私有仓上限，`BILLING_MODE` 缺省 `off`，见 `src/quota.ts`）；Marketplace listing 文案已定稿、待 GitHub 审核公开（2026-11-28 公开页仍 404、搜索不可见）。多租户限额**实现完毕**（D10/D16/D17），实际生效取决于 `BILLING_MODE`。
 
-**待办（2026-11-28）：撤下全部付费档，只提交 Free（`Open source`）。** 依据是硬门槛而不是时机：付费计划要求 App 属组织（已转 `Alanpally`，✓）+ verified publisher + **≥100 installations**（实测 1，`scripts/installations.mjs`）；且五个计划已实测 `state: "published"`（15312 \$0 / 15417 \$79 / 15418 \$199 / 15419 \$399 / 15420 \$799），published 后不可编辑——改价只能删档重建，`plan_id` 随之变化。当前 0 订阅者，是唯一的零成本撤回窗口。
+**已撤下全部付费档（2026-11-28 后台删除，`GET /marketplace_listing/plans` 核实）：listing 只剩 `Open source`（15312，FREE \$0，`state: published`），原 Agency/Enterprise/Gold/Platinum（15417–15420）作废。** 依据是硬门槛而不是时机：付费计划要求 App 属组织（已转 `Alanpally`，✓）+ verified publisher + **≥100 installations**（实测 1，`scripts/installations.mjs`）；且这些计划删除前已 `state: "published"`，published 后不可编辑——改价只能删档重建、`plan_id` 随之变化。当时 0 订阅者，是唯一的零成本撤回窗口。
 
-付费档加回的前置三条：① ≥100 installations；② verified publisher；③ `BILLING_MODE=marketplace` 的购买/升级/降级/取消端到端演练（含免费试用与 `pending_change` 语义——现 `src/ingress/webhook.ts` 对 `pending_change` 不落库）。加回时先 1–2 档，并先处理 `FREE_PRIVATE_CAP=0` 对现有免费私有仓用户的断崖（白名单/过渡期）；重上架后按新 `plan_id` 重填 `PLAN_PRIVATE_CAPS`（见 `wrangler.jsonc` 注释）。
+付费档加回的前置三条：① ≥100 installations；② verified publisher；③ `BILLING_MODE=marketplace` 的购买/升级/降级/取消端到端演练（含免费试用与 `pending_change` 语义——现 `src/ingress/webhook.ts` 对 `pending_change` 不落库）。加回时先 1–2 档，并先处理 `FREE_PRIVATE_CAP=0` 对现有免费私有仓用户的断崖（白名单/过渡期）；重上架后按新 `plan_id` 重填 `PLAN_PRIVATE_CAPS`（现仅剩 `15312→0`，见 `wrangler.jsonc` 注释）。
 
 ---
 
