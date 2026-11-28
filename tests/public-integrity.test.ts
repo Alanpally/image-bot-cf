@@ -26,6 +26,30 @@ describe("public/ 静态资源完整性", () => {
     expect(docs).toContain("<title>ImageBot documentation</title>");
   });
 
+  it("法务页存在且可被资产层直接返回（Marketplace 必填链接）", () => {
+    const title = (html: string) =>
+      html.match(/<title>([^<]*)<\/title>/)?.[1] ?? "";
+    const privacy = read("public/privacy.html");
+    const terms = read("public/terms.html");
+
+    for (const [page, expected, date] of [
+      [privacy, "Privacy policy", "2026-11-18"],
+      [terms, "Terms of service", "2026-11-27"],
+    ] as const) {
+      expect(title(page)).toContain(expected);
+      expect(page).toContain('href="/styles.css"');
+      expect(page).toContain('href="/legal.css"');
+      expect(page).toContain(`Effective date: ${date}`);
+      // 资产层 CSP 为 script-src 'self'，法务页不需要也不允许内联脚本。
+      expect(page).not.toContain("<script");
+    }
+
+    expect(privacy).toContain("<table");
+    const css = read("public/legal.css");
+    expect(css.length).toBeGreaterThan(200);
+    expect(css.split("{").length - 1).toBe(css.split("}").length - 1);
+  });
+
   it("_headers 覆盖安全头五件套（资产层 CSP 来源）", () => {
     const headers = read("public/_headers");
     for (const name of [

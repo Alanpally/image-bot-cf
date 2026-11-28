@@ -1090,6 +1090,10 @@ button:focus-visible, a:focus-visible, input:focus-visible {
 /* Self-hosted documentation */
 .docs-page { min-height: 100vh; }
 
+/* Clip decorative seal overhang so the docs page never scrolls horizontally
+   on narrow viewports (clip does not create a scroll container). */
+.docs-page { overflow-x: clip; }
+
 .docs-topbar {
   border-bottom: 1px solid var(--line-strong);
   background: var(--paper-light);
@@ -1151,6 +1155,8 @@ button:focus-visible, a:focus-visible, input:focus-visible {
   font-size: 18px;
   line-height: 1.6;
 }
+
+.docs-cta { margin-top: 20px; }
 
 .docs-hero-seal {
   position: absolute;

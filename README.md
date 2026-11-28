@@ -1,5 +1,9 @@
 # image-bot-cf
 
+[![Install from GitHub](https://img.shields.io/badge/install-GitHub%20App-2f6f44?logo=github)](https://github.com/apps/image-bot-cf/installations/new)
+
+Install from GitHub — public repositories are free, and no dashboard sign-in is required to start.
+
 An [Imgbot](https://github.com/imgbot/Imgbot)-compatible image optimization bot, rebuilt end-to-end on Cloudflare. Install it as a GitHub App: push images to your default branch and it opens — or updates in place — a single `imgbot` pull request with the lighter versions.
 
 Optimized images mean smaller files without sacrificing quality. Lossless compression is the default.
@@ -50,6 +54,7 @@ Place it at the repository root (all fields optional):
 - `ignoredFiles`: glob patterns (case-insensitive), `*` does not cross `/`
 - `minKBReduced`: minimum total KB saved to open/update a PR (default 10; `0` or `null` = no threshold)
 - `aggressiveCompression`: switch JPEG/PNG/GIF to lossy variants
+- `prTitle` / `prBody`: replace the PR title and body wholesale; `{optimization_ratio}` and `{optimization_details}` still expand at runtime — free on every plan
 
 ## Development
 
