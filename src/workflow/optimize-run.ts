@@ -72,6 +72,7 @@ import {
   bytesToKb,
   chunk,
   isStaleBase,
+  planPrShards,
   shouldAbortForTruncatedReplays,
   shouldSkipDisabled,
   splitOwnerRepo,
@@ -248,6 +249,16 @@ interface CommitResult {
     /** 显式失败（负载超预算 / 截断树丢重放）：已 `patchRun` failed，不再抛错重试。 */
     | "failed";
   commitSha?: string;
+  /** D18：多片时每片的产出（单片时为空，沿用旧字段）。 */
+  shards?: CommittedShard[];
+}
+
+/** D18：一片的提交结果。 */
+interface CommittedShard {
+  branch: string;
+  commitSha: string;
+  images: OptimizedImage[];
+  replays: ReplayStat[];
 }
 
 /* -------------------------------------------------------------------------- */
@@ -1217,6 +1228,201 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
             oldTipTree.has(r.path),
           );
 
+          // D18：多片路径。按 `maxFilesPerPr` 切片；单片仓继续走下面的旧路径（零变化）。
+          const shardPlan = planPrShards(
+            [
+              ...optimized.map((image) => ({
+                path: image.path,
+                kind: "opt" as const,
+                image,
+              })),
+              ...plannedReplays.map((r) => ({
+                path: r.path,
+                kind: "replay" as const,
+                replay: r,
+              })),
+            ],
+            loaded.config.maxFilesPerPr,
+          );
+
+          if (shardPlan.length > 1) {
+            // 每片分支各自可能已有旧 tip：先做人类改动守卫，再把所有 tip 树合并成
+            // 重放查找表（片之间路径不重叠，合并安全）。
+            const mergedTip = new Map<string, string>();
+            for (const plan of shardPlan) {
+              let tip: string;
+              try {
+                tip = await client.getRefCommitSha(
+                  owner,
+                  repo,
+                  `heads/${plan.branch}`,
+                );
+              } catch (err) {
+                if (err instanceof GithubApiError && err.status === 404)
+                  continue;
+                throw err;
+              }
+              const author = await client.getCommitAuthor(owner, repo, tip);
+              if (author.name !== BOT_NAME) {
+                await patchRun(env, runId, { state: "aborted_by_human" });
+                return { status: "aborted" as const };
+              }
+              for (const blob of (
+                await client.getTreeRecursive(owner, repo, tip)
+              ).tree) {
+                if (!mergedTip.has(blob.path)) {
+                  mergedTip.set(blob.path, blob.sha);
+                }
+              }
+            }
+
+            const committedShards: CommittedShard[] = [];
+            for (const [index, plan] of shardPlan.entries()) {
+              const images = plan.items
+                .filter((item) => item.kind === "opt")
+                .map((item) => item.image);
+              const replays = plan.items
+                .filter((item) => item.kind === "replay")
+                .map((item) => item.replay);
+
+              const additions: Array<{
+                path: string;
+                contentsBase64: string;
+              }> = [];
+              const included: ReplayStat[] = [];
+              let bytes = 0;
+              for (const image of images) {
+                const staged = await env.STAGING.get(
+                  stagingKey(runId, image.path, "opt"),
+                );
+                if (!staged) {
+                  throw new Error(`missing staged result for ${image.path}`);
+                }
+                const buffer = new Uint8Array(await staged.arrayBuffer());
+                bytes += buffer.length;
+                additions.push({
+                  path: image.path,
+                  contentsBase64: toBase64(buffer),
+                });
+              }
+              for (const r of replays) {
+                const sha = mergedTip.get(r.path);
+                if (!sha) continue; // 陈旧行：丢弃，后续轮自愈
+                const blob = await client.getBlobRaw(owner, repo, sha);
+                bytes += blob.length;
+                additions.push({
+                  path: r.path,
+                  contentsBase64: toBase64(blob),
+                });
+                included.push(r);
+              }
+              if (additions.length === 0) continue;
+              // 单片仍受体积墙约束（单文件 >10MB 之类），超了就整轮跳过
+              if (!withinPrBudget(additions.length, bytes)) {
+                const note = prPayloadOverflowNote(additions.length, bytes);
+                await patchRun(env, runId, {
+                  state: "skipped_payload",
+                  error: note.slice(0, MAX_ERROR_LENGTH),
+                });
+                return { status: "skipped_payload" as const };
+              }
+
+              const shardStats: CompressionResult[] = [
+                ...included.map((r) => ({
+                  title: `*${r.path}`,
+                  sizeBeforeKb: r.beforeKb,
+                  sizeAfterKb: r.afterKb,
+                })),
+                ...images.map((image) => ({
+                  title: `*${image.path}`,
+                  sizeBeforeKb: image.beforeKb,
+                  sizeAfterKb: image.afterKb,
+                })),
+              ];
+              const shardMessage = createCommitMessage(shardStats);
+              const { headline, body } = splitCommitMessage(shardMessage);
+
+              const staging = stagingRefForRun(`${runId}-s${index}`);
+              await client.ensureRef(owner, repo, staging, loaded.baseSha);
+              await client.updateRef(owner, repo, staging, loaded.baseSha, {
+                force: true,
+              });
+              const newSha = await client.createCommitOnBranch(owner, repo, {
+                branchName: staging,
+                headline,
+                body,
+                additions,
+                expectedHeadOid: loaded.baseSha,
+              });
+              await client.updateRef(
+                owner,
+                repo,
+                `heads/${plan.branch}`,
+                newSha,
+                { force: true },
+              );
+              await client.deleteRef(owner, repo, staging).catch(() => {});
+
+              // 正向缓存回填（按该片新树里的真实 blob sha）
+              const newTree = await client.getTreeRecursive(
+                owner,
+                repo,
+                newSha,
+              );
+              const shaByPath = new Map(
+                newTree.tree.map((blob) => [blob.path, blob.sha]),
+              );
+              const nowIso = new Date().toISOString();
+              for (const image of images) {
+                await env.DB.prepare(IMAGE_CACHE_UPSERT)
+                  .bind(
+                    installationId,
+                    params.repo,
+                    image.path,
+                    image.sourceSha,
+                    shaByPath.get(image.path) ?? image.resultHash,
+                    image.beforeBytes,
+                    image.afterBytes,
+                    nowIso,
+                  )
+                  .run();
+              }
+              for (const r of included) {
+                await env.DB.prepare(IMAGE_CACHE_UPSERT)
+                  .bind(
+                    installationId,
+                    params.repo,
+                    r.path,
+                    r.sourceHash,
+                    shaByPath.get(r.path) ?? r.resultHash,
+                    r.beforeBytes,
+                    r.afterBytes,
+                    nowIso,
+                  )
+                  .run();
+              }
+
+              committedShards.push({
+                branch: plan.branch,
+                commitSha: newSha,
+                images,
+                replays: included,
+              });
+            }
+
+            if (committedShards.length === 0) {
+              return { status: "skipped_nochange" as const };
+            }
+            await patchRun(env, runId, {
+              commit_sha: committedShards[0].commitSha,
+            });
+            return {
+              status: "committed" as const,
+              commitSha: committedShards[0].commitSha,
+              shards: committedShards,
+            };
+          }
+
           // PR 负载预算（§4.3）：在**读取任何 staged blob / 构造 base64 之前**预检。
           // 超限即显式失败——巨型 payload 一旦开始组装，OOM 在 step 内炸掉既看不到原因也不可重试。
           // 字节口径 = additions 的原始文件字节（含重放）；重放大小取 image_cache.result_size
@@ -1383,17 +1589,69 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
           await this.heartbeat(runId, installationId, params.repo);
 
           // 与 `Stats.ParseStats(commitMessage)` 等价：`[0]` = Total（§2.2）
-          // 累积式提交下口径 = 全量（重放 + 本批），PR body 永远覆盖 PR 里的全部文件
-          const stats = buildImageStats([...scan.replayed, ...optimized]);
-          // D2/D17：模板只来自仓库配置，不看套餐 —— 抽取自 `prTemplateSettings()`
-          // 就是为了让“按套餐 gating”必须改签名（见 tests/pr-template-free.test.ts）。
+          // D2/D17：模板只来自仓库配置，不看套餐。
           const settings = prTemplateSettings(loaded.config);
-          const body = createPrBody(stats, settings, {
-            marketplaceUrl: env.MARKETPLACE_LISTING_URL,
-          });
           const title = createPrTitle(settings);
-
           const { client } = await githubContext(env, installationId);
+          const prOptions = { marketplaceUrl: env.MARKETPLACE_LISTING_URL };
+
+          // D18：多片时每片一个 PR（各自只统计本片文件）；单片仓走旧路径，零变化。
+          const shards = committed.shards;
+          if (shards && shards.length > 1) {
+            let firstPrNumber: number | null = null;
+            for (const shard of shards) {
+              const body = createPrBody(
+                buildImageStats([...shard.replays, ...shard.images]),
+                settings,
+                prOptions,
+              );
+              const head = `heads/${shard.branch}`;
+              const existing = await client.findOpenPullByHead(
+                owner,
+                repo,
+                head,
+              );
+              const prNumber = existing
+                ? existing.number
+                : (
+                    await client.createPull(owner, repo, {
+                      title,
+                      body,
+                      head,
+                      base: loaded.baseRef,
+                    })
+                  ).number;
+              if (existing) {
+                await client.updatePullBody(owner, repo, existing.number, body);
+              }
+
+              await env.DB.prepare(PULL_UPSERT)
+                .bind(
+                  installationId,
+                  params.repo,
+                  prNumber,
+                  shard.commitSha,
+                  new Date().toISOString(),
+                )
+                .run();
+              firstPrNumber ??= prNumber;
+            }
+
+            const prNumber = firstPrNumber ?? 0;
+            await patchRun(env, runId, {
+              state: "pr_open",
+              pr_number: prNumber,
+            });
+            return { prNumber };
+          }
+
+          // 累积式提交下口径 = 全量（重放 + 本批），PR body 永远覆盖 PR 里的全部文件
+          const body = createPrBody(
+            buildImageStats([...scan.replayed, ...optimized]),
+            settings,
+            prOptions,
+          );
+
           const existing = await client.findOpenPullByHead(
             owner,
             repo,

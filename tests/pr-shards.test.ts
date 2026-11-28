@@ -8,6 +8,7 @@
  *   4. 空输入 → 不开 PR；装得下 → 单片（旧行为不变）。
  */
 import { describe, expect, it } from "vitest";
+import { readFileSync } from "node:fs";
 
 import {
   DEFAULT_MAX_FILES_PER_PR,
@@ -20,6 +21,9 @@ import {
   MAX_PR_SHARDS,
   PR_BODY_CHAR_BUDGET,
   estimatePrBodyChars,
+  isShardBranch,
+  planPrShards,
+  shardBranch,
   shardForPullRequests,
 } from "../src/workflow/logic";
 
@@ -117,7 +121,6 @@ describe("shardForPullRequests（D18）", () => {
   });
 
   it("自定义预算与片数上限可注入（测试/未来配置化）", () => {
-    // 上限只在“本来会超”时才起作用：1000 张、配置 50 → 否则 20 片，上限 3 → 3 片
     const many = Array.from({ length: 1000 }, (_, i) => item(i, 6));
     expect(
       shardForPullRequests(many, { maxFilesPerPr: 50, maxShards: 3 }),
@@ -131,5 +134,60 @@ describe("shardForPullRequests（D18）", () => {
     expect(
       shardForPullRequests(ten, { bodyBudgetChars: 500, maxShards: 100 }),
     ).toHaveLength(10);
+  });
+});
+
+describe("分片分支名（D18：imgbot + imgbot-2…）", () => {
+  it("第 0 片沿用 imgbot，其余递增编号", () => {
+    expect(shardBranch(0)).toBe("imgbot");
+    expect(shardBranch(1)).toBe("imgbot-2");
+    expect(shardBranch(2)).toBe("imgbot-3");
+  });
+
+  it("识别自己的分片分支，拒绝近似名", () => {
+    expect(isShardBranch("imgbot")).toBe(true);
+    expect(isShardBranch("imgbot-2")).toBe(true);
+    expect(isShardBranch("imgbot-10")).toBe(true);
+
+    expect(isShardBranch("imgbot-staging-abc")).toBe(false);
+    expect(isShardBranch("image-bot")).toBe(false);
+    expect(isShardBranch("imgbot-")).toBe(false);
+    expect(isShardBranch("imgbotx")).toBe(false);
+  });
+
+  it("planPrShards 把切片和分支名绑在一起", () => {
+    const items = Array.from({ length: 450 }, (_, i) => item(i));
+    const plan = planPrShards(items, 200);
+
+    expect(plan.map((p) => p.branch)).toEqual([
+      "imgbot",
+      "imgbot-2",
+      "imgbot-3",
+    ]);
+    expect(plan.map((p) => p.items.length)).toEqual([200, 200, 50]);
+    // 不丢不重
+    expect(plan.flatMap((p) => p.items.map((x) => x.path))).toEqual(
+      items.map((x) => x.path).sort(),
+    );
+  });
+});
+
+describe("workflow 接线（D18 P2）", () => {
+  const workflow = readFileSync("src/workflow/optimize-run.ts", "utf8");
+
+  it("commit 步骤里切片，且多片使用 plan.branch 作为分支名", () => {
+    const commitAt = workflow.indexOf('"commit"');
+    const planAt = workflow.indexOf("planPrShards(");
+    expect(commitAt).toBeGreaterThan(-1);
+    expect(planAt).toBeGreaterThan(commitAt);
+    expect(workflow).toContain("heads/${plan.branch}");
+  });
+
+  it("open-pr 步骤按片循环，单片仍走旧路径", () => {
+    const openPrAt = workflow.indexOf('step.do("open-pr"');
+    expect(openPrAt).toBeGreaterThan(-1);
+    const openPr = workflow.slice(openPrAt);
+    expect(openPr).toContain("shards && shards.length > 1");
+    expect(openPr).toContain("findOpenPullByHead");
   });
 });

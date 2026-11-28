@@ -295,6 +295,33 @@ export interface ShardOptions {
   maxShards?: number;
 }
 
+/** D18：分片分支名。第 0 片沿用 `imgbot`（兼容契约），之后 `imgbot-2`、`imgbot-3`… */
+export function shardBranch(index: number): string {
+  return index === 0 ? "imgbot" : `imgbot-${index + 1}`;
+}
+
+/** 是否是我们的分片分支（`imgbot` 或 `imgbot-<n>`）。 */
+export function isShardBranch(name: string): boolean {
+  return /^imgbot(-\d+)?$/.test(name);
+}
+
+export interface ShardPlan<T> {
+  /** 该片对应的分支名（`imgbot`、`imgbot-2`…）。 */
+  branch: string;
+  items: T[];
+}
+
+/** 切片 + 分配分支名（顺序即片号，路径序由 {@link shardForPullRequests} 保证）。 */
+export function planPrShards<T extends { path: string }>(
+  items: readonly T[],
+  maxFilesPerPr: number,
+  options: Omit<ShardOptions, "maxFilesPerPr"> = {},
+): ShardPlan<T>[] {
+  return shardForPullRequests(items, { ...options, maxFilesPerPr }).map(
+    (items, index) => ({ branch: shardBranch(index), items }),
+  );
+}
+
 /**
  * 把待提交的文件切成若干 PR 片（D18）。
  *
