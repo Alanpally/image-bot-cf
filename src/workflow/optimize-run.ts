@@ -63,6 +63,7 @@ import {
 } from "../ux/templates";
 import { getCodecSet } from "./codecs-boot";
 import { checkPrivateQuota } from "./private-quota";
+import { resolveReplays, scanShardTips } from "./replay-plan";
 import {
   BATCH_SIZE,
   prPayloadOverflowNote,
@@ -71,7 +72,6 @@ import {
   buildImageStats,
   bytesToKb,
   chunk,
-  isShardBranch,
   isStaleBase,
   planPrShards,
   planShardReconcile,
@@ -1168,39 +1168,19 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
           // §2.2：commit message 逐字用模板（含 `*Total` 与 Signed-off-by 原样行，D6）
           const message = createCommitMessage(fullResults);
 
-          // §2.1 人类改动中止：imgbot 分支 tip 非 bot 所为 → 中止（对照原版守卫）。
-          // 同时确定提交父节点与其树（差分基线）；分支缺失则首建于 base。
-          const oldTipTree = new Map<string, string>();
-          let parentTree: Map<string, string>;
-          let expectedHeadOid: string;
+          // §2.1 人类改动中止：`imgbot*` 任一 tip 非 bot 所为 → 中止（对照原版守卫）。
+          // D18 P3：守卫逐片做，顺带把各片 tip 树抓成快照——重放要跨分片查找（§14.10）。
+          // 这段抽在 `replay-plan.ts` 里，client 可注入，单测用假实现秒级复现。
+          const shardTips = await scanShardTips(client, owner, repo, BOT_NAME);
+          if (shardTips.humanBranch) {
+            await patchRun(env, runId, { state: "aborted_by_human" });
+            return { status: "aborted" as const };
+          }
           // P1(TOCTOU)：守卫时刻的 tip 快照，force 落地前复核用。
-          let guardTipSha: string | null = null;
-          try {
-            const tipSha = await client.getRefCommitSha(
-              owner,
-              repo,
-              IMGBOT_REF,
-            );
-            const tip = await client.getCommitAuthor(owner, repo, tipSha);
-            if (tip.name !== BOT_NAME) {
-              await patchRun(env, runId, { state: "aborted_by_human" });
-              return { status: "aborted" as const };
-            }
-            for (const blob of (
-              await client.getTreeRecursive(owner, repo, tipSha)
-            ).tree) {
-              oldTipTree.set(blob.path, blob.sha);
-            }
-            parentTree = oldTipTree;
-            expectedHeadOid = tipSha;
-            guardTipSha = tipSha;
-          } catch (err) {
-            if (!(err instanceof GithubApiError && err.status === 404)) {
-              throw err;
-            }
+          // 分支缺失 → 首建于 base（此时 tip = base 本身，force 落地的复核基线也随之取 base）。
+          let guardTipSha: string | null = shardTips.imgbotTipSha;
+          if (!guardTipSha) {
             await client.ensureRef(owner, repo, IMGBOT_REF, loaded.baseSha);
-            parentTree = new Map(); // 父 = base，树差分基线即 base 本身
-            expectedHeadOid = loaded.baseSha;
             guardTipSha = loaded.baseSha;
           }
 
@@ -1213,53 +1193,18 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
             loaded.entries.map((e) => [e.path, e.sha]),
           );
 
-          // P1（静默回滚修复）：重放产物只能从旧 imgbot tip 的树里取 blob。
-          // 旧 tip 树被 GitHub 截断（§9-R10）时，部分重放会找不到 oldSha 被丢弃，
+          // P1（静默回滚修复）：重放产物只能从 `imgbot*` tip 的树里取 blob。
+          // tip 树被 GitHub 截断（§9-R10）时，部分重放会找不到产物被丢弃，
           // 而 base 里是原图 → PR 里这些文件会**静默退回未优化版本**。
           // 截断对同一 base 快照是确定性的（重试无用），所以显式中止，不交出错误 PR。
-          let shardBranchesSeen: string[] = [];
-          // D18 P3：**重放要跨分片**。片数收缩时（合并掉一片），剩下产物存在别的
-          // `imgbot-N` tip 里；只读 `imgbot` 的树会把这些行当“不可达”丢掉（实测丢失 9 张）。
-          try {
-            const branches = await client.listRefsWithPrefix(
-              owner,
-              repo,
-              "heads/imgbot",
-            );
-            shardBranchesSeen = branches;
-            for (const branch of branches) {
-              if (!isShardBranch(branch) || branch === "imgbot") continue;
-              const sha = await client.getRefCommitSha(
-                owner,
-                repo,
-                `heads/${branch}`,
-              );
-              const author = await client.getCommitAuthor(owner, repo, sha);
-              if (author.name !== BOT_NAME) {
-                await patchRun(env, runId, { state: "aborted_by_human" });
-                return { status: "aborted" as const };
-              }
-              for (const blob of (
-                await client.getTreeRecursive(owner, repo, sha)
-              ).tree) {
-                if (!oldTipTree.has(blob.path)) {
-                  oldTipTree.set(blob.path, blob.sha);
-                }
-              }
-            }
-          } catch (error) {
-            console.warn(
-              `[OptimizeRun] ${params.repo}: merging shard tips failed`,
-              error,
-            );
-          }
+          const shardBranchesSeen = shardTips.branches;
 
           const replayCandidates = scan.replayed.filter(
             (r) => baseTreeMap.get(r.path) !== r.resultHash, // base 已含产物（合并后）→ 无需重放
           );
-          const droppedReplays = replayCandidates.filter(
-            (r) => !oldTipTree.has(r.path),
-          ).length;
+          const { planned: plannedReplays, stale: staleReplays } =
+            resolveReplays(replayCandidates, shardTips.tips);
+          const droppedReplays = staleReplays.length;
           if (
             shouldAbortForTruncatedReplays(loaded.treeTruncated, droppedReplays)
           ) {
@@ -1269,10 +1214,7 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
             return { status: "failed" as const };
           }
           // 非截断树下的缺失 = 陈旧缓存行（产物不可达）。**必须删掉**：否则正向行
-          // 会让后续每轮都判定“已优化但取不到 blob”，永远跳过（实测重推后 0 张被优化）。
-          const staleReplays = replayCandidates.filter(
-            (r) => !oldTipTree.has(r.path),
-          );
+          // 会让后续每轮都判定"已优化但取不到 blob"，永远跳过（实测重推后 0 张被优化）。
           for (const r of staleReplays) {
             await env.DB.prepare(
               "DELETE FROM image_cache WHERE installation_id = ? AND repo = ? " +
@@ -1286,16 +1228,16 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
               `[OptimizeRun] ${params.repo}: dropped ${staleReplays.length} stale cache rows for re-optimization`,
             );
           }
-          const plannedReplays = replayCandidates.filter((r) =>
-            oldTipTree.has(r.path),
-          );
 
           // D18：多片路径。按 `maxFilesPerPr` 切片；单片仓继续走下面的旧路径（零变化）。
           // 过滤后仍可能一场空（陈旧缓存行）：此时才是真正的 nochange。
           const debug = {
             optimized: optimized.length,
             replayed: scan.replayed.length,
-            tipFiles: oldTipTree.size,
+            tipFiles: shardTips.tips.reduce(
+              (sum, tip) => sum + tip.tree.size,
+              0,
+            ),
             planned: plannedReplays.length,
             stale: staleReplays.length,
             branches: shardBranchesSeen,
@@ -1324,49 +1266,23 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
 
           // 成本护栏：**只有重放、单片、且内容与现有 imgbot tip 完全一致**时不下发提交。
           // 否则每次 push 都会把整份 PR 重新上传一遍（旧行为是直接 nochange）。
+          // 判据是"要提交的 blob 已经在 imgbot tip 里"，不是"缓存说要重放"。
+          const imgbotTipTree = shardTips.tips.find(
+            (tip) => tip.branch === "imgbot",
+          )?.tree;
           if (
             optimized.length === 0 &&
             shardPlan.length === 1 &&
             shardPlan[0].items.every(
               (item) =>
                 item.kind === "replay" &&
-                oldTipTree.get(item.replay.path) === item.replay.resultHash,
+                imgbotTipTree?.get(item.replay.path) === item.replay.blobSha,
             )
           ) {
             return { status: "skipped_nochange" as const };
           }
 
           if (shardPlan.length > 1) {
-            // 每片分支各自可能已有旧 tip：先做人类改动守卫，再把所有 tip 树合并成
-            // 重放查找表（片之间路径不重叠，合并安全）。
-            const mergedTip = new Map<string, string>();
-            for (const plan of shardPlan) {
-              let tip: string;
-              try {
-                tip = await client.getRefCommitSha(
-                  owner,
-                  repo,
-                  `heads/${plan.branch}`,
-                );
-              } catch (err) {
-                if (err instanceof GithubApiError && err.status === 404)
-                  continue;
-                throw err;
-              }
-              const author = await client.getCommitAuthor(owner, repo, tip);
-              if (author.name !== BOT_NAME) {
-                await patchRun(env, runId, { state: "aborted_by_human" });
-                return { status: "aborted" as const };
-              }
-              for (const blob of (
-                await client.getTreeRecursive(owner, repo, tip)
-              ).tree) {
-                if (!mergedTip.has(blob.path)) {
-                  mergedTip.set(blob.path, blob.sha);
-                }
-              }
-            }
-
             const committedShards: CommittedShard[] = [];
             for (const [index, plan] of shardPlan.entries()) {
               const images = plan.items
@@ -1397,9 +1313,7 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
                 });
               }
               for (const r of replays) {
-                const sha = mergedTip.get(r.path);
-                if (!sha) continue; // 陈旧行：丢弃，后续轮自愈
-                const blob = await client.getBlobRaw(owner, repo, sha);
+                const blob = await client.getBlobRaw(owner, repo, r.blobSha);
                 bytes += blob.length;
                 additions.push({
                   path: r.path,
@@ -1560,7 +1474,7 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
             additions.push({
               path: r.path,
               contentsBase64: toBase64(
-                await client.getBlobRaw(owner, repo, oldTipTree.get(r.path)!),
+                await client.getBlobRaw(owner, repo, r.blobSha),
               ),
             });
             includedReplay.push(r);
@@ -1675,7 +1589,11 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
           }
 
           await patchRun(env, runId, { commit_sha: newCommitSha });
-          return { status: "committed" as const, commitSha: newCommitSha, debug };
+          return {
+            status: "committed" as const,
+            commitSha: newCommitSha,
+            debug,
+          };
         },
       );
       commitSha = committed.commitSha ?? null;
@@ -1819,7 +1737,10 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
         await deleteStagingPrefix(env, runId);
 
         // D18 P3（方案 A）：分片对账。失败不影响 run —— 下一轮会再来。
-        if (!failure && (terminalState === "pr_open" || terminalState === "skipped_nochange")) {
+        if (
+          !failure &&
+          (terminalState === "pr_open" || terminalState === "skipped_nochange")
+        ) {
           try {
             const { client } = await githubContext(env, installationId);
             const existingBranches = await client.listRefsWithPrefix(
@@ -1827,7 +1748,10 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
               repo,
               "heads/imgbot",
             );
-            const reconcile = planShardReconcile(existingBranches, plannedBranches);
+            const reconcile = planShardReconcile(
+              existingBranches,
+              plannedBranches,
+            );
             for (const branch of reconcile.remove) {
               // 计划外 = 这一片已被取代或已合并：连开着的 PR 也一起关掉，
               // 否则会出现两个内容重叠的 PR（D18 P3 实测）。计划本身对
