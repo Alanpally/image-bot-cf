@@ -1733,29 +1733,15 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
             );
             const reconcile = planShardReconcile(existingBranches, plannedBranches);
             for (const branch of reconcile.remove) {
+              // 关键：**有开着的 PR 就不动它**。
+              // “本轮没东西要提交”不等于“这个 PR 没用了”——待合并的 PR 恰好就是这个状态。
               const open = await client.findOpenPullByHead(
                 owner,
                 repo,
                 `heads/${branch}`,
               );
-              if (open) {
-                await client
-                  .closePull(owner, repo, open.number)
-                  .catch(() => {});
-                // 记账同步：仪表盘不该继续显示“开着”
-                await env.DB.prepare(
-                  "UPDATE pulls SET state = 'closed', closed_at = ? " +
-                    "WHERE installation_id = ? AND repo = ? AND pr_number = ?",
-                )
-                  .bind(
-                    new Date().toISOString(),
-                    installationId,
-                    params.repo,
-                    open.number,
-                  )
-                  .run()
-                  .catch(() => {});
-              }
+              if (open) continue;
+              // 没有开着的 PR：已合并/已被用户关闭/根本没有 PR → 清掉分支。
               await client
                 .deleteRef(owner, repo, `heads/${branch}`)
                 .catch(() => {});

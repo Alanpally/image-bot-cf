@@ -218,6 +218,9 @@ describe("分片对账（D18 P3 · 方案 A）", () => {
     const workflow = readFileSync("src/workflow/optimize-run.ts", "utf8");
     const cleanupAt = workflow.indexOf('step.do("cleanup"');
     expect(cleanupAt).toBeGreaterThan(-1);
-    expect(workflow.slice(cleanupAt)).toContain("planShardReconcile(");
+    const cleanup = workflow.slice(cleanupAt);
+    expect(cleanup).toContain("planShardReconcile(");
+    // 有开着的 PR 时绝不删分支（待合并的 PR 恰好是“本轮无提交”的状态）
+    expect(cleanup).toContain("if (open) continue;");
   });
 });
