@@ -59,19 +59,19 @@
 
 ### 2.1 分支 / PR / commit 行为
 
-| 项             | 规范                                                                     | 原版源码                            |
-| -------------- | ------------------------------------------------------------------------ | ----------------------------------- |
-| 分支名         | `imgbot`，唯一长驻分支                                                   | `Common/KnownGitHubs.cs`            |
-| PR 标题        | `[ImgBot] Optimize images`（`prTitle` 可覆盖，付费）                     | 同上                                |
-| PR 开启条件    | 有优化结果 **且** 总节省 ≥ `minKBReduced`（KB）                          | `Threshold.cs`                      |
-| PR 更新        | 已存在 open PR → 按 head SHA 找到并**原地更新 body**                     | `OpenPrFunction/PullRequest.cs`     |
-| commit 标题    | `[ImgBot] Optimize images`                                               | `KnownGitHubs.CommitMessageTitle`   |
-| commit 作者    | `ImgBotApp <ImgBotHelp@gmail.com>`（→ D6 换 bot 身份）                   | `KnownGitHubs.cs`                   |
-| commit 签名    | PGP 签名 → Verified 徽章（→ §4.3 决策）                                  | `CommitSignature.cs`                |
-| 合并检测       | web UI 的 merge / squash 且 ≤2 commits → 删 `heads/imgbot`               | `WebHookFunction.IsDefaultWebMerge` |
-| 分支被人类改动 | `imgbot` tip 作者 ≠ bot → 中止，不覆盖                                   | `CompressImages.cs`                 |
-| 卡死恢复       | 30 分钟定时器：有 `imgbot` 分支但无 open PR 且分支比上次 PR 新 → 重建 PR | `PrPoisonHandler`                   |
-| 并发保护       | 每 installation 串行（`[Singleton("{InstallationId}")]`）                | `OpenPrFunction/OpenPr.cs`          |
+| 项             | 规范                                                                                           | 原版源码                            |
+| -------------- | ---------------------------------------------------------------------------------------------- | ----------------------------------- |
+| 分支名         | `imgbot`；超过 `maxFilesPerPr` 时追加 `imgbot-2`、`imgbot-3`…（D18/§14，各片互不要求同时合并） | `Common/KnownGitHubs.cs`            |
+| PR 标题        | `[ImgBot] Optimize images`（`prTitle` 可覆盖，付费）                                           | 同上                                |
+| PR 开启条件    | 有优化结果 **且** 总节省 ≥ `minKBReduced`（KB）                                                | `Threshold.cs`                      |
+| PR 更新        | 已存在 open PR → 按 head SHA 找到并**原地更新 body**                                           | `OpenPrFunction/PullRequest.cs`     |
+| commit 标题    | `[ImgBot] Optimize images`                                                                     | `KnownGitHubs.CommitMessageTitle`   |
+| commit 作者    | `ImgBotApp <ImgBotHelp@gmail.com>`（→ D6 换 bot 身份）                                         | `KnownGitHubs.cs`                   |
+| commit 签名    | PGP 签名 → Verified 徽章（→ §4.3 决策）                                                        | `CommitSignature.cs`                |
+| 合并检测       | web UI 的 merge / squash 且 ≤2 commits → 删 `heads/imgbot`                                     | `WebHookFunction.IsDefaultWebMerge` |
+| 分支被人类改动 | `imgbot` tip 作者 ≠ bot → 中止，不覆盖                                                         | `CompressImages.cs`                 |
+| 卡死恢复       | 30 分钟定时器：有 `imgbot` 分支但无 open PR 且分支比上次 PR 新 → 重建 PR                       | `PrPoisonHandler`                   |
+| 并发保护       | 每 installation 串行（`[Singleton("{InstallationId}")]`）                                      | `OpenPrFunction/OpenPr.cs`          |
 
 ### 2.2 文案模板（逐字，验收时 diff 对比）
 
@@ -761,9 +761,9 @@ A 的“够用”没有依据）；② 接受 `imgbot-2` 这类分支与多个 P
 | 阶段 | 内容                                                                                                                                                                                                                                                 | DoD                                                                                       |
 | ---- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------- |
 | P1   | 分片计算：按（≤`maxFilesPerPr` 图 且 正文 ≤60k 字符）切分 `optimized + plannedReplays`，路径序稳定                                                                                                                                                   | 单测覆盖长路径提前切片、恰好边界、单片小仓行为不变（✅ 2026-11-28）                       |
-| P2   | commit/open-pr 循环：每片 `base + 单 commit`，分支 `imgbot`/`imgbot-2`…，重放从各片 tip 树合并查找                                                                                                                                                   | 代码已落地（2026-11-28，✅ 单测 + 接线断言）；**真仓 800 图验证待做**，且 P3 完成前不部署 |
-| P3   | 对账（方案 A）：每轮列 `imgbot*` 分支与本轮计划比对，计划外即清（连开着的 PR 一起关，否则会出现内容重叠的两个 PR）；计划在 `skipped_nochange` 时也权威——重放计入计划，待合并的 PR 因此不会被误删；webhook 不再盲删；巡检按 `imgbot(-n)?` 逐分支补 PR | 单测 4 条 + 接线断言（✅ 2026-11-28）；真仓验证仍待做                                     |
-| P4   | 文案：`/docs/`、README、listing（“可能开多个 PR”）                                                                                                                                                                                                   | 三处口径一致，与新阈值一致                                                                |
+| P2   | commit/open-pr 循环：每片 `base + 单 commit`，分支 `imgbot`/`imgbot-2`…，重放从各片 tip 树合并查找                                                                                                                                                   | ✅ 单测 + 接线断言；真仓 60 图 / 2 片 + 合并后收敛已验证（2026-11-28，§14.11）；800 图 / 4 片 仍待做 |
+| P3   | 对账（方案 A）：每轮列 `imgbot*` 分支与本轮计划比对，计划外即清（连开着的 PR 一起关，否则会出现内容重叠的两个 PR）；计划在 `skipped_nochange` 时也权威——重放计入计划，待合并的 PR 因此不会被误删；webhook 不再盲删；巡检按 `imgbot(-n)?` 逐分支补 PR | ✅ 单测 4 条 + 接线断言；真仓：合并第一片后 `imgbot-2` 被关闭并删分支，合并完零残留（2026-11-28）|
+| P4   | 文案：`/docs/`、README、listing（“可能开多个 PR”）                                                                                                                                                                                                   | ✅ README + `/docs/`（2026-11-28，含 `maxFilesPerPr` 字段与“每片只报本片”）；**Marketplace listing 需人工改**（仓外）|
 
 **P3 之后的收尾语义**：合并不再触发“盲删 imgbot”；改由下一轮 run 在 cleanup 里对账——
 列 `imgbot*` 分支、与本轮计划比对，计划外的关 PR + 删分支。计划的计算**先于**“无事可做”

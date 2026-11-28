@@ -78,11 +78,13 @@
                 Install the GitHub App, push images to your default branch, and
                 ImageBot opens a pull request with the lighter versions.
                 Repeated runs update that same pull request in place — you never
-                see duplicate PRs. Merge it (merge or squash) and ImageBot
-                deletes its branch; if someone pushes to the
-                <code>imgbot</code> branch by hand, ImageBot aborts the run
-                politely and leaves the branch alone. Only strictly smaller
-                files replace the originals, and every result is
+                see duplicate PRs. Big changes are split into a few pull
+                requests (<code>imgbot</code>, <code>imgbot-2</code>, …) so each
+                one stays under GitHub's body and payload limits; merge them in
+                any order, and once a shard is merged its branch is deleted. If
+                someone pushes to one of those branches by hand, ImageBot aborts
+                the run politely and leaves the branch alone. Only strictly
+                smaller files replace the originals, and every result is
                 decode-validated first.
               </p>
             </section>
@@ -115,11 +117,13 @@
                 palette-preserving re-encoding for GIF.
               </p>
               <p class="docs-note">
-                A single pull request carries at most 500 files or 10&nbsp;MB of
-                optimized images. Beyond that a run stops with
-                <code>skipped_payload</code> — narrow it with
-                <code>ignoredFiles</code> or raise <code>minKBReduced</code> so
-                fewer files change per run.
+                Each pull request carries at most <code>maxFilesPerPr</code>
+                images (default 200) or 10&nbsp;MB of optimized payload, and a
+                run opens at most 20 PRs. Bigger runs are split automatically;
+                one that still does not fit stops with
+                <code>skipped_payload</code> and an error naming the numbers —
+                narrow it with <code>ignoredFiles</code> or raise
+                <code>minKBReduced</code> so fewer files change per run.
               </p>
             </section>
 
@@ -215,6 +219,28 @@
                       (default 10). <code>0</code> or <code>null</code> disables
                       the threshold. It also limits how often ImageBot opens PRs
                       over time.
+                    </p>
+                  </dd>
+                </div>
+
+                <div class="config-field">
+                  <dt><code>maxFilesPerPr</code></dt>
+                  <dd>
+                    <p>
+                      Images per pull request — default
+                      <code>200</code>, values are clamped to
+                      <code>50</code>–<code>500</code>. A 450-image run with the
+                      default opens three PRs (200 / 200 / 50) and each PR only
+                      lists its own files, so the <code>Total</code> row is that
+                      PR's total, not the repository's.
+                    </p>
+                    <p>
+                      Limits still apply per PR: at most
+                      <code>maxFilesPerPr</code> images and 10&nbsp;MB of
+                      optimized payload, with at most 20 PRs per run. A larger
+                      run stops and reports the numbers in the run error; narrow
+                      it with <code>ignoredFiles</code> or raise
+                      <code>minKBReduced</code>.
                     </p>
                   </dd>
                 </div>
@@ -418,6 +444,7 @@
   "aggressiveCompression": false,
   "compressWiki": true,
   "minKBReduced": 10,
+  "maxFilesPerPr": 200,
   "prTitle": "[ImgBot] Optimize images",
   "prBody": "Saved {optimization_ratio}\n\n{optimization_details}"
 }</code></pre>

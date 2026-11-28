@@ -63,3 +63,30 @@ describe("public/ 静态资源完整性", () => {
     }
   });
 });
+
+describe("文案与分片契约一致（D18/D19）", () => {
+  const readme = read("README.md");
+  const docs = read("public/docs/index.html");
+
+  it("README 与 docs 都写了 maxFilesPerPr 与默认 200", () => {
+    for (const [name, text] of [
+      ["README", readme],
+      ["docs", docs],
+    ] as const) {
+      expect(`${name}:${text.includes("maxFilesPerPr")}`).toBe(`${name}:true`);
+      expect(`${name}:${text.includes("200")}`).toBe(`${name}:true`);
+    }
+  });
+
+  it("不再宣传“单个 PR / 最多 500 张”（已改为默认 200、可多 PR）", () => {
+    for (const text of [readme, docs]) {
+      expect(text).not.toMatch(/single pull request carries at most 500/i);
+      expect(text).not.toMatch(/at most 500 files/i);
+      expect(text).not.toMatch(/Opens a single `\[ImgBot\]/i);
+    }
+  });
+
+  it("docs 的配置字段清单包含 maxFilesPerPr", () => {
+    expect(docs).toContain("<code>maxFilesPerPr</code>");
+  });
+});
