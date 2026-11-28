@@ -20,7 +20,8 @@ npx wrangler deploy               # 同时构建 container/ 的 Docker 镜像（
 推送一个带随机标记的 `.imgbotconfig` 变更即触发 run（**空 diff 提交会被正确过滤**，这是幂等设计，不是 bug）：
 
 ```bash
-node /tmp/opencode/trigger-real.mjs   # 或项目内等价脚本
+node scripts/trigger-real.mjs --dry-run   # 只读预览：将写入的 commit 与配置内容
+node scripts/trigger-real.mjs             # 真提交（默认测试仓 AlanVane/org-notes）
 ```
 
 webhook 侧混沌（重复投递 / 伪造签名，会触发真实 run）：
