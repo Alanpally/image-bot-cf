@@ -1357,13 +1357,20 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
                 additions,
                 expectedHeadOid: loaded.baseSha,
               });
-              await client.updateRef(
+              // 新分支要 CREATE，已存在的才 PATCH —— PATCH 不存在的 ref 会 422
+              // （实测：`Reference does not exist`）。
+              const branchRef = `heads/${plan.branch}`;
+              const createdRef = await client.ensureRef(
                 owner,
                 repo,
-                `heads/${plan.branch}`,
+                branchRef,
                 newSha,
-                { force: true },
               );
+              if (!createdRef.created) {
+                await client.updateRef(owner, repo, branchRef, newSha, {
+                  force: true,
+                });
+              }
               await client.deleteRef(owner, repo, staging).catch(() => {});
 
               // 正向缓存回填（按该片新树里的真实 blob sha）
