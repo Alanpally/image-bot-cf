@@ -15,6 +15,7 @@
     "test": "vitest run",
     "typecheck": "tsc --noEmit && tsc --noEmit -p tsconfig.e2e.json",
     "e2e": "playwright test",
+    "installations": "node scripts/installations.mjs",
     "db:local": "wrangler d1 execute image-bot-db --file db/schema.sql --local"
   },
   "dependencies": {
