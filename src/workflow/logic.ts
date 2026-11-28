@@ -7,6 +7,7 @@
 
 import type { ImageStat } from "../types";
 import { MAX_CONTAINER_INPUT_BYTES } from "../container/limits";
+import { DEFAULT_MAX_FILES_PER_PR } from "../config/imgbotconfig";
 import { formatN2, formatPercent } from "../ux/templates";
 
 /** §5.3：`optimize-batch-{chunk}` 的块大小上限（同时受 80/min 内容写入限速约束，§4.2）。 */
@@ -259,6 +260,89 @@ export function prPayloadOverflowNote(
     `exceeds cap (${maxCount} / ${maxBytes}); ` +
     "narrow it with ignoredFiles or raise minKBReduced"
   );
+}
+
+/* -------------------------------------------------------------------------- */
+/* D18/D19：巨仓分批 PR 的切片                                                 */
+/* -------------------------------------------------------------------------- */
+
+/** 单 PR 正文的字符预算：给 GitHub 的 65,536 留约 8% 余量（§14.2）。 */
+export const PR_BODY_CHAR_BUDGET = 60_000;
+
+/** 明细表每行的固定开销（实测 ≈39 字符，见 tests/pr-body-size.test.ts）。 */
+export const PR_ROW_OVERHEAD_CHARS = 40;
+
+/** 正文里的非表格开销（标题、比例行、details 头尾、页脚）——保守估计。 */
+export const PR_BODY_FIXED_CHARS = 400;
+
+/** 单轮最多开几个 PR（成本护栏，配置不能突破）。 */
+export const MAX_PR_SHARDS = 20;
+
+/** 估算某组文件渲染出的 PR 正文字符数（只算明细表，用于切片预检）。 */
+export function estimatePrBodyChars(paths: readonly string[]): number {
+  return paths.reduce(
+    (sum, path) => sum + path.length + PR_ROW_OVERHEAD_CHARS,
+    PR_BODY_FIXED_CHARS,
+  );
+}
+
+export interface ShardOptions {
+  /** 每片最大文件数（来自 `.imgbotconfig` 的 `maxFilesPerPr`，已夹到 [50,500]）。 */
+  maxFilesPerPr?: number;
+  /** 正文预算（默认 {@link PR_BODY_CHAR_BUDGET}）。 */
+  bodyBudgetChars?: number;
+  /** 片数硬顶（默认 {@link MAX_PR_SHARDS}）。 */
+  maxShards?: number;
+}
+
+/**
+ * 把待提交的文件切成若干 PR 片（D18）。
+ *
+ * 规则（顺序即契约）：
+ * 1. **先按路径字典序排序**——切片的稳定性依赖它，否则同一批文件会跨轮换片；
+ * 2. 每片 ≤ `maxFilesPerPr` 图 **且** 估算正文 ≤ `bodyBudgetChars`；
+ * 3. 片数硬顶 `maxShards`：超过就把每片放大到 `ceil(n / maxShards)`（成本护栏，
+ *    即使配置写了 50 也不会真的开出上千个 PR）；
+ * 4. 空输入 → `[]`（不开 PR）；单片能装下 → 返回单元素数组（与旧行为一致）。
+ */
+export function shardForPullRequests<T extends { path: string }>(
+  items: readonly T[],
+  options: ShardOptions = {},
+): T[][] {
+  if (items.length === 0) return [];
+
+  const requested = Math.max(
+    1,
+    options.maxFilesPerPr ?? DEFAULT_MAX_FILES_PER_PR,
+  );
+  const budget = options.bodyBudgetChars ?? PR_BODY_CHAR_BUDGET;
+  const maxShards = Math.max(1, options.maxShards ?? MAX_PR_SHARDS);
+
+  const sorted = [...items].sort((a, b) =>
+    a.path < b.path ? -1 : a.path > b.path ? 1 : 0,
+  );
+
+  // 片数硬顶：若按配置会超出上限，就把每片放大到刚好够用。
+  const maxFiles = Math.max(requested, Math.ceil(sorted.length / maxShards));
+
+  const shards: T[][] = [];
+  let current: T[] = [];
+  let chars = PR_BODY_FIXED_CHARS;
+
+  for (const item of sorted) {
+    const cost = item.path.length + PR_ROW_OVERHEAD_CHARS;
+    const overCount = current.length + 1 > maxFiles;
+    const overChars = chars + cost > budget;
+    if (current.length > 0 && (overCount || overChars)) {
+      shards.push(current);
+      current = [];
+      chars = PR_BODY_FIXED_CHARS;
+    }
+    current.push(item);
+    chars += cost;
+  }
+  if (current.length > 0) shards.push(current);
+  return shards;
 }
 
 /**

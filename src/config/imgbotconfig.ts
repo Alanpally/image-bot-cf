@@ -24,6 +24,21 @@ import type { RepoConfig } from "../types";
 /** §2.3 默认 `minKBReduced`（KB） */
 export const DEFAULT_MIN_KB_REDUCED = 10;
 
+/** D19：单个 PR 最多装多少张图（默认 200）。 */
+export const DEFAULT_MAX_FILES_PER_PR = 200;
+/** D19：配置下限——再小只会把 API 调用和 PR 数量炸开。 */
+export const MIN_FILES_PER_PR = 50;
+/** D19：配置上限——再大就撞 PR 正文长度上限（§14.2）。 */
+export const MAX_FILES_PER_PR = 500;
+
+/** D19：把 `maxFilesPerPr` 夹到 [50, 500]；非法值（0/负数/NaN）返回默认值。 */
+export function clampMaxFilesPerPr(value: number): number {
+  if (!Number.isFinite(value)) return DEFAULT_MAX_FILES_PER_PR;
+  const truncated = Math.trunc(value);
+  if (truncated <= 0) return DEFAULT_MAX_FILES_PER_PR;
+  return Math.min(MAX_FILES_PER_PR, Math.max(MIN_FILES_PER_PR, truncated));
+}
+
 /** §2.3 合法 schedule 取值 */
 export const SCHEDULE_VALUES = ["daily", "weekly", "monthly"] as const;
 
@@ -37,6 +52,7 @@ export function defaultConfig(): RepoConfig {
     aggressiveCompression: false,
     compressWiki: false,
     minKBReduced: DEFAULT_MIN_KB_REDUCED,
+    maxFilesPerPr: DEFAULT_MAX_FILES_PER_PR,
     prTitle: null,
     prBody: null,
   };
@@ -105,6 +121,13 @@ export function parseImgbotConfig(raw: string | null | undefined): RepoConfig {
   if (typeof obj.prTitle === "string") {
     // 空串是合法的「覆盖为空」，只有缺省才是 null
     config.prTitle = obj.prTitle;
+  }
+
+  if (
+    typeof obj.maxFilesPerPr === "number" &&
+    Number.isFinite(obj.maxFilesPerPr)
+  ) {
+    config.maxFilesPerPr = clampMaxFilesPerPr(obj.maxFilesPerPr);
   }
 
   if (typeof obj.prBody === "string") {

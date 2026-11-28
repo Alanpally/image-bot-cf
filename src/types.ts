@@ -30,6 +30,8 @@ export interface RepoConfig {
   aggressiveCompression: boolean;
   compressWiki: boolean;
   minKBReduced: number;
+  /** 单个 PR 最多装多少张图（D19）；超出则拆成多个 PR，见 §14。 */
+  maxFilesPerPr: number;
   prTitle: string | null;
   prBody: string | null;
 }

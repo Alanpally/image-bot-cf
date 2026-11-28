@@ -49,6 +49,7 @@
 | D16 | 配额层（2026-11-18）：① `repos.enabled` 开关语义修复——run 启动即读 D1，显式禁用 → `skipped_disabled`/`repo_disabled`（不重试、不影响 wiki）；② 私有仓启用软配额 `QUOTA_PRIVATE_REPOS`（0=不限），开关启用私有仓时按 GitHub 列表私有性 × D1 启动态计数（目标仓排除保证幂等），超限 429 `private_quota_exceeded`（原版限额措辞）                                                                                                                                                  | 补上开关「善意谎言」的完整性缺口；**计费层为下一阶段**（套餐映射优先、env 作默认，D2 自托管免费不变）；run 级配额执行需 D1 存私有性（`is_private` 列）——留给计费层一并做 |
 | D17 | 计费层（2026-11-18）：Marketplace 套餐驱动私有仓配额——五档对齐原版现价（OSS \$0/0、Agency \$79/3、Enterprise \$199/10、Gold \$399/25、Platinum \$799/100，价格为展示元数据；D2 不变：prTitle/prBody 免费）；`marketplace_purchase` webhook（**挂在 listing 页而非 App 设置**，官方文档定案）→ `marketplace_purchases` 表；`effectivePrivateCap` 解析链 = 套餐映射 > FREE_PRIVATE_CAP(0) > env（自托管）；run 级执行补齐 D16（`is_private` 列 + RunDescriptor.private 三处喂入） | 事件不重投（官方）→ 配额判错向免费档保守收敛，对账 API 留作后续；BILLING_MODE 缺省 off = 线上零变化，listing 上线后开启                                                  |
 | D18 | 巨仓分批 PR（2026-11-28 决定）：单 PR 超过阈值（≤500 图且正文 ≤60k 字符）时拆成多个 PR（`imgbot`、`imgbot-2`…），每片仍 base + 单 commit；各片不要求同时合并，各自统计本片                                                                                                                                                                                                                                                                                                                                                                  | 单 PR 受 65,536 字符正文上限约束（实测 800 行 @60 字符路径 = 78,969），提高上限覆盖不了长路径；上游只有单 PR，属可见偏差                                                               |
+| D19 | `.imgbotconfig` 新增 `maxFilesPerPr`（2026-11-28）：单 PR 最多多少张图，默认 200，夹到 [50,500]；超出部分由 D18 的分片消化                                                                                                                                                                                                                                                                                                                                                                                                                  | 上游没有该字段（上游固定单 PR）；不给用户这个旋钮，就只能拿一个全局常量赌所有仓库的 PR 长度                                                                                            |
 
 > **D17 附注（2026-11-28）**：付费档已撤下（仅剩 `Open source` 免费档）；依据与加回前置条件见 §P3「已撤下全部付费档」。
 
@@ -145,6 +146,7 @@ Details
 | `aggressiveCompression` | bool                           | `false`  | `false` = 仅无损；`true` = 无损+有损                                                                                                                                                      |
 | `compressWiki`          | bool                           | `false`  | 同时优化 `<repo>.wiki`，**直接 push 到 wiki 默认分支，不开 PR 无阈值门**（实测：REST Git Data API 不服务 wiki 仓，走 git 协议/isomorphic-git）                                            |
 | `minKBReduced`          | int                            | `10`     | 总节省 < 阈值（KB）不开 PR；**≤0 = 无阈值（总是开）**                                                                                                                                     |
+| `maxFilesPerPr`         | int                            | `200`    | 单个 PR 最多装多少张图（D19）；夹到 [50,500]，越界取最近边界、非数字回落 200。超出即拆成多个 PR（D18，§14）                                                                               |
 | `prTitle`               | string                         | 内置标题 | 覆盖 PR 标题                                                                                                                                                                              |
 | `prBody`                | string                         | 内置模板 | 覆盖 PR body（支持 magic tags）                                                                                                                                                           |
 | 未知键                  | —                              | 忽略     | 向前兼容；`labels` 原版即存根，不做                                                                                                                                                       |
@@ -715,8 +717,9 @@ GET  /api/repos/{o}/{r}/stats           → {totals, recentRuns[], pulls[]}
 
 因此：
 
-1. **走 C（多 PR 分片）**，分片阈值按**字符预算**而不是固定张数：
-   每片 ≤500 图 **且** 预计正文 ≤60,000 字符（给 65,536 留约 8% 余量，防长路径/长文件名）。
+1. **走 C（多 PR 分片）**，每片 ≤ `maxFilesPerPr` 图（D19，默认 **200**，夹到 [50,500]）
+   **且** 估算正文 ≤60,000 字符（给 65,536 留约 8% 余量，防长路径/长文件名）；
+   片数硬顶 20 片，配置不能突破（成本护栏）。
 2. 每片仍是 `base + 单 commit`（D5 语义按片保留），各片**不要求同时合并**，
    每片只统计本片文件。
 3. **A、B、D 都不做**：A 覆盖不了长路径，B 仍被正文卡死，D 与重放累积相矛盾（§14.3）。
@@ -757,7 +760,7 @@ A 的“够用”没有依据）；② 接受 `imgbot-2` 这类分支与多个 P
 
 | 阶段 | 内容                                                                       | DoD                                                         |
 | ---- | -------------------------------------------------------------------------- | ----------------------------------------------------------- |
-| P1   | 分片计算：按（≤500 图 且 正文 ≤60k 字符）切分 `optimized + plannedReplays` | 单测覆盖长路径提前切片、恰好边界、单片小仓行为不变          |
+| P1   | 分片计算：按（≤`maxFilesPerPr` 图 且 正文 ≤60k 字符）切分 `optimized + plannedReplays`，路径序稳定 | 单测覆盖长路径提前切片、恰好边界、单片小仓行为不变（✅ 2026-11-28） |
 | P2   | commit/open-pr 循环：每片 `base + 单 commit`，分支 `imgbot`/`imgbot-2`…    | 真仓 800 图出 2 个 PR，各自 body <60k，`*Total` 为本片      |
 | P3   | 收尾按片：`pulls` 主键含分支、合并删对应分支、巡检扫多分支、仪表盘多行     | 合并其一 → 只删该分支，另一 PR 不受影响，巡检不复活已合并片 |
 | P4   | 文案：`/docs/`、README、listing（“可能开多个 PR”）                         | 三处口径一致，与新阈值一致                                  |
