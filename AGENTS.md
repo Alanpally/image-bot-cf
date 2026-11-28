@@ -23,6 +23,12 @@ npx wrangler deploy               # 同时构建 container/ 的 Docker 镜像（
 node /tmp/opencode/trigger-real.mjs   # 或项目内等价脚本
 ```
 
+webhook 侧混沌（重复投递 / 伪造签名，会触发真实 run）：
+
+```bash
+node scripts/chaos-webhook.mjs   # CHAOS_REPO / CHAOS_INSTALLATION_ID 可覆盖目标
+```
+
 | 观察点                        | 命令                                                                                                                                                |
 | ----------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
 | run 终态                      | `wrangler d1 execute image-bot-db --remote --command "SELECT state, images_optimized, pr_number, error FROM runs ORDER BY created_at DESC LIMIT 1"` |
