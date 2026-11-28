@@ -85,8 +85,11 @@
   // QUOTA_PRIVATE_REPOS：D10 私有仓库启用配额（每 installation 可同时启用数；0 = 不限）
   // BILLING_MODE：D16 计费层开关（"marketplace" = 私有上限改由 Marketplace 计划决定；其他/缺省 = 关）
   // PLAN_PRIVATE_CAPS：plan_id → 私有仓库上限的 JSON（如 {"123456":3,"123457":10}）
-  //   已预填 2026-11-28（`GET /marketplace_listing/plans` 实测；开 BILLING_MODE 前再核对一次）：
+  //   2026-11-28 实测值（`GET /marketplace_listing/plans`；五个计划 state 全为 published）：
   //   15312 Open source→0 / 15417 Agency→3 / 15418 Enterprise→10 / 15419 Gold→25 / 15420 Platinum→100
+  //   ⚠️ 付费档已决定撤下（Free-only 先上线，见 DESIGN.md D17 / §P3）。published 计划改不了，
+  //   只能删档重建 → 重新上架后 plan_id **必然变化**：开 BILLING_MODE=marketplace 前必须重跑
+  //   上面的接口重填，否则付费账户会落到 FREE_PRIVATE_CAP 判档。
   // FREE_PRIVATE_CAP：无有效计划时的私有仓库上限（0 = 免费档不允许私有仓库）
   // PUBLIC_BASE_URL：OAuth redirect_uri 钉死到正式域名（防 Host 头注入/多域名漂移）
   "vars": {
