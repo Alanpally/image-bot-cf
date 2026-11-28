@@ -42,7 +42,7 @@
 | D9  | P3 仪表盘视觉为全新设计；**操作语义与原版 `Web/` 对齐**，按钮/弹窗/状态文案沿用原版逐字（"Request new optimization"、"Settings for …" 等），登录页营销文案与统计面板为新写（原版无统计页）；"Documentation" 链接引用原版 imgbot.net/docs（`.imgbotconfig` 语义兼容）                                                                                                                                                                                                            | 原版 Bootstrap+Vue 观感过时；UX 对等 = 操作对等，逐字契约（§2.2）只覆盖 PR/commit 模板                                                                                   |
 | D10 | 多租户配额 = **每 installation 每 UTC 日 run 上限**（`QUOTA_DAILY_RUNS`，默认 0=不限）；在 `RepoLock.submit` 唯一入口漏斗收口；私有仓档位/Metered 计费随 Marketplace 层引入（维持 D3）                                                                                                                                                                                                                                                                                          | 无计费层时的成本护栏（oracle P2-7）；原版的 planId 私有仓配额属商业层，复刻体验 ≠ 复刻商业                                                                               |
 | D11 | P0 加固三件套（2026-11-18）：① 安全响应头（CSP/scripts 严格 + frame-ancestors、nosniff、Referrer/Permissions-Policy，`src/security.ts` + `public/_headers` 双覆盖）+ 状态变更 POST 的 Origin 校验 + `PUBLIC_BASE_URL` 钉死 OAuth redirect_uri；② user token 过期 = 401 删会话强制重登（refresh 轮换留作后续）；③ retention：sessions 过期即删 / deliveries 30d / runs 365d / image_cache 180d / dead_letters 90d，DLQ 落 D1 告警                                                | oracle P3-13/P3-15/P2-11；Safe Browsing 误判后加固有洗白价值；401 重登是最低成本方案，refresh 轮换待 App 侧确认后再做                                                    |
-| D12 | P1 护栏四件套（2026-11-18）：① 容器输入硬上限 40MB 原始字节（body 55MB 含 base64 余量，两段对齐）+ sharp 并发/像素上限显式化；② 扫树截断写 `runs.error`（不失败）+ 截断树丢重放**显式失败**（`truncated_tree_lost_replays`，修掉静默回滚）；③ PR 载荷预算 500 图/10MB（含重放，预检在读 blob 前）超限 → `skipped_payload`（`runs.error = pr_payload_too_large: …`，**不计 failed**；2026-11-28 起）；④ 30 分钟巡检改扫 D1 有史仓（runs∪repos∪pulls，90d 窗），调用量 O(全仓)→O(有史仓)（实测口径 ~254→~5 次/轮）+ 分页截断告警              | oracle P2-8/P2-9/P2-12/P1-5；D5 单提交不变式排除分块提交，巨仓分批 PR 记为后续增强；每日 schedule 全仓巡检未动（低频，留观）                                             |
+| D12 | P1 护栏四件套（2026-11-18）：① 容器输入硬上限 40MB 原始字节（body 55MB 含 base64 余量，两段对齐）+ sharp 并发/像素上限显式化；② 扫树截断写 `runs.error`（不失败）+ 截断树丢重放**显式失败**（`truncated_tree_lost_replays`，修掉静默回滚）；③ PR 载荷预算 500 图/10MB（含重放，预检在读 blob 前）超限 → `skipped_payload`（`runs.error = pr_payload_too_large: …`，**不计 failed**；2026-11-28 起）；④ 30 分钟巡检改扫 D1 有史仓（runs∪repos∪pulls，90d 窗），调用量 O(全仓)→O(有史仓)（实测口径 ~254→~5 次/轮）+ 分页截断告警              | oracle P2-8/P2-9/P2-12/P1-5；D5 单提交不变式排除分块提交，巨仓分批 PR 记为后续增强（方案见 §14）；每日 schedule 全仓巡检未动（低频，留观）                                             |
 | D13 | P2 三件套（2026-11-18）：① 自托管 `/docs/` 文档页（替换 imgbot.net/docs 外链——上游有"仅付费"等失实措辞；`.imgbotconfig` 全字段 + ignoredFiles 五例，prTitle/prBody 明示本构建免费）；② `listRepos` 聚合下沉 SQL（`ROW_NUMBER()` 最近 run + `GROUP BY` 节省量，语义与旧 JS 逐条对齐含负值不 clamp）；③ Playwright 前端 e2e（18 例/5 spec，静态伺服 + mock API，CI 增 e2e 任务）                                                                                                  | 原 D9 的外链尾巴就此闭环；e2e 用 mock 隔离后端（后端已有 447 单测）                                                                                                      |
 | D14 | 自称层品牌改名 **ImageBot**（2026-11-18 用户决策）：登录页/仪表盘/文档页的自称与营销文案弃用原版名；契约层不动（`[ImgBot] Optimize images` 模板、`.imgbotconfig`、`imgbot` 分支、DCO 签名仍逐字对等）                                                                                                                                                                                                                                                                           | 本项目是独立重建（GitHub App: Image-Bot-CF），顶原版名自称有误导/商标风险，也添品牌混淆信号（Safe Browsing 误判同源）                                                    |
 | D15 | user-token 生命周期补完（2026-11-18）：refresh token 轮换（`requireUser` 单点收口，剩余 ≤5min 即换，失败删会话）+ AES-256-GCM 静态加密（`SESSION_ENCRYPTION_KEY` secret，`v1:` 前缀格式；明文/密文/无 key 兼容矩阵见 SECURITY.md）                                                                                                                                                                                                                                              | 补完 P0 只做的 401 强制重登（oracle P3-13 全量）+ P3-14；已知限并：并发刷新竞态窗口（单请求串行无影响）、legacy 明文行下次刷新时顺带升级                                 |
@@ -645,3 +645,96 @@ GET  /api/repos/{o}/{r}/stats           → {totals, recentRuns[], pulls[]}
 
 1. **前端 e2e 只覆盖 mock API**：`e2e/` 5 个 spec（369 行：登录/仪表盘/状态/响应式/文案）在 CI 跑，但后端是 `serve.mjs` 的 mock；对真实 Worker + D1 的前端链路没有覆盖（真后端只有 `tests/api.test.ts` 单测）。补法：一条打真实环境的最小链路（OAuth 会话 → repo 开关 → 手动触发）。
 2. user token 在 D1 明文（平台静态加密）；如需应用层加密加 AES-GCM 即可，当前判定不必要。
+
+---
+
+## 14. 巨仓分批 PR：方案决策（草案，2026-11-28）
+
+> **状态：未决定**。本文只给约束、选项与推荐，等 §14.6 的五个输入落定再登记 D18。
+> 现状：单 PR 上限 500 图 / 10MB（`src/workflow/logic.ts` 的 `MAX_PR_IMAGES` /
+> `MAX_PR_TOTAL_BYTES`），超限收尾为 `skipped_payload`（2026-11-28 起，不再计 `failed`）。
+> 已写入 `/docs/` 与 README，但**产品缺口仍在**：>500 图的仓永远拿不到 PR。
+
+### 14.1 问题
+
+`projectedCount = optimized + plannedReplays`（本轮优化 + PR 里已有产物的重放），
+超过 500 图或 10MB 就整轮跳过。典型受害者：文档站、主题仓、素材仓。
+
+“跳过”不等于“能用”：用户看到的是每次 push 都没有 PR；能自救的只有
+`ignoredFiles` 或调高 `minKBReduced`——两者都要求用户自己算。
+
+### 14.2 三条硬约束（先摆出来，否则方案会跑偏）
+
+1. **PR 正文有长度上限**（经验值 65,536 字符，超出 GitHub 返回 422；落地前须真仓确认）。
+   当前模板每个文件一行：`| path | 1,234.56kb | 987.65kb | 25.00% |`，固定开销约 34 字符，
+   再加路径长度。按 40 字符路径估算：500 行 ≈ 37k 字符，**850–900 行就逼近上限**。
+   ⇒ **单 PR 的天花板不是 API，而是正文模板本身。**
+2. **D5 单 commit 不变式**：`imgbot` 分支 = base + 单 commit，每轮整体重建、一次性 force 落地；
+   PR 内容靠重放（旧 tip 树里的 blob）重建；直接把分支重置到 base 会触发 GitHub 自动关闭 PR。
+3. **Worker 预算**：128MB 内存；当前 10MB 原始字节 → ≈13.3MB base64 的请求已实测可通，
+   再大没有数据。任何“提高上限”的方案都得先量这条。
+
+### 14.3 选项
+
+| 代号 | 方案                            | 一句话                                             |
+| ---- | ------------------------------- | -------------------------------------------------- |
+| A    | **提高上限**（500 → 800/900）   | 只改常量 + 文档；把天花板顶到正文上限附近          |
+| B    | **单 PR 多 commit**（分片提交） | 同一个 PR，N 个 chunk commit，最终 force 到 tip    |
+| C    | **多 PR 分片**                  | `imgbot`、`imgbot-2`…，每片 ≤500 图，各自单 commit |
+| D    | **增量推进**                    | 每轮只做 500，剩下的“下一轮继续”                   |
+| E    | **不做**                        | 保持现状，只维护文档与错误提示                     |
+
+**为什么 B 和 D 单独都不成立**：
+
+- B 解决了请求体大小，但 PR 正文仍需列出全部文件 → 2000 文件照样超 65k。
+  除非正文截断（“+1500 more”），那已经偏离 §2.2 的逐字模板，等于另一条偏差。
+- D 的致命处：PR 内容是**累积**的（本轮优化 + 重放），一旦 PR 已有 500 个文件，
+  下一轮无论只优化多少，`projectedCount` 仍然 >500。要么放弃重放（那 PR 会掉文件），
+  要么就是 C。
+
+### 14.4 对比
+
+| 维度            | A 提高上限        | B 多 commit                  | C 多 PR                  | E 不做         |
+| --------------- | ----------------- | ---------------------------- | ------------------------ | -------------- |
+| 用户看到几个 PR | 1                 | 1                            | N（2–4）                 | 0              |
+| 2000 图可行     | ✗（正文上限）     | ✗（正文上限）                | ✓                        | ✗              |
+| 对 D5 不变式    | 不动              | 破坏（每轮重建 N 个 commit） | 每片仍满足               | 不动           |
+| 合并/删分支     | 不变              | 不变                         | 要按片维护 + 巡检        | 不变           |
+| 实现成本        | 0.5 小时（+实测） | 1 天                         | 1–2 天                   | 0              |
+| 与上游偏差      | 无                | 中（commit 拓扑）            | 大（分支名/多 PR）       | 无（但功能缺） |
+| 主要风险        | 请求体/内存没量过 | 正文仍爆、重放归属复杂       | 多 PR 心智负担、分支清理 | 大仓永远不可用 |
+
+### 14.5 推荐
+
+1. **先做 A 的可行性实测**（半天，不含改常量）：合成 800 图的 PR body 量字符数；
+   用真仓跑一次 800 图提交，量请求体与内存。**这一步只产数据，不改行为。**
+2. 若实测通过：把上限提到 800，`/docs/` 与 README 同步。这一步能覆盖绝大多数
+   中小型文档站，且零结构风险。
+3. **只有在“确有 >800 图的客户”时**才做 C，并按片保留 D5 语义（每片 base + 单 commit），
+   同时登记 D18（多分支/多 PR 是对上游体验的可见偏差）。
+4. **B、D 明确不做**，理由见 §14.3——它们只解一半问题，却引入最贵的复杂度。
+
+### 14.6 决策需要的五个输入
+
+1. **目标客户里大仓占比**：Marketplace 上文档站/主题仓是否是主要客群？（没有数据就先做 A）
+2. **能否接受多个 PR**：`imgbot-2` 这类分支名会出现在用户仓库里，删分支逻辑、人类改动守卫、
+   巡检都要按片走。
+3. **多 PR 的合并语义**：是否要求同时合并？（不要求，但“合并一个删一个分支”的现有逻辑要改）
+4. **统计口径**：C 之下每个 PR 只统计本片文件，PR 正文的 `*Total` 不再是全仓总数——可接受吗？
+5. **预算**：C 需 1–2 天实现 + 一次真仓验证（需要 800+ 图的夹具仓）。
+
+### 14.7 不做的后果（要写进对外文案）
+
+>500（或提高到 800 之后仍超）的仓，行为是 `skipped_payload` + 一条带数字的 `runs.error`。
+文档已说明自救办法。但这意味着 listing 里 “compresses every PNG/JPEG/GIF/SVG it finds”
+在大仓上**不成立**——这是继 WebP（§6.5）之后第二处“文案大于实现”的地方，必须一起管住。
+
+### 14.8 若实施 C：影响面清单
+
+- `src/workflow/optimize-run.ts`：commit 步骤分片、open-pr 循环、`pulls` 记账按分支；
+- `db/schema.sql`：`pulls` 主键需含分支名（现在是 `(installation_id, repo, pr_number)`）；
+- `src/ingress/webhook.ts`：合并后删分支 → 按片判断；
+- `src/ingress/scheduled.ts`：巡检要扫多分支；
+- `public/app.js`：仪表盘 PR 列表出现多行；
+- `DESIGN §2.1`（分支/PR 契约）、§5.1（状态机）、§9-R2（限速）、文案三处；
+- 测试：分片边界、每片 body 归属、合并删分支、人类改动守卫。
