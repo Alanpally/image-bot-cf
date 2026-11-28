@@ -13,6 +13,7 @@ import {
   buildImageStats,
   bytesToKb,
   chunk,
+  prPayloadOverflowNote,
   shouldAbortForTruncatedReplays,
   shouldSkipDisabled,
   shouldSkipPrivateQuota,
@@ -269,11 +270,27 @@ describe("PR 负载预算（§4.3：张数 + 原始字节双上限）", () => {
     expect(withinPrBudget(MAX_PR_IMAGES + 1, 1)).toBe(false);
     expect(withinPrBudget(1, MAX_PR_TOTAL_BYTES + 1)).toBe(false);
   });
-
   it("支持自定义上限（便于测试/未来配置化）", () => {
     expect(withinPrBudget(2, 100, 2, 100)).toBe(true);
     expect(withinPrBudget(3, 100, 2, 100)).toBe(false);
     expect(withinPrBudget(2, 101, 2, 100)).toBe(false);
+  });
+});
+
+describe("PR 载荷超限文案（D12③：skipped_payload 的 error 字段）", () => {
+  it("带上实际数量、字节数与两个上限", () => {
+    const note = prPayloadOverflowNote(612, 12_345_678);
+    expect(note).toContain("pr_payload_too_large");
+    expect(note).toContain("612 images");
+    expect(note).toContain("12345678 bytes");
+    expect(note).toContain(`(${MAX_PR_IMAGES} / ${MAX_PR_TOTAL_BYTES})`);
+    // 用户得知道怎么自救
+    expect(note).toContain("ignoredFiles");
+    expect(note).toContain("minKBReduced");
+  });
+
+  it("自定义上限也如实写进文案", () => {
+    expect(prPayloadOverflowNote(3, 101, 2, 100)).toContain("(2 / 100)");
   });
 });
 

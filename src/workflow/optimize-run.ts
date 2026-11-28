@@ -65,8 +65,7 @@ import { getCodecSet } from "./codecs-boot";
 import { checkPrivateQuota } from "./private-quota";
 import {
   BATCH_SIZE,
-  MAX_PR_IMAGES,
-  MAX_PR_TOTAL_BYTES,
+  prPayloadOverflowNote,
   sha256Hex,
   splitCommitMessage,
   buildImageStats,
@@ -243,6 +242,8 @@ interface CommitResult {
     | "skipped_threshold"
     /** R9：base 落后于默认分支 head（乱序/重投旧事件），拒绝提交。 */
     | "skipped_guard"
+    /** 单 PR 载荷超预算（>500 图或 >10MB）：用户配置问题，不计 failed。 */
+    | "skipped_payload"
     | "aborted"
     /** 显式失败（负载超预算 / 截断树丢重放）：已 `patchRun` failed，不再抛错重试。 */
     | "failed";
@@ -1225,16 +1226,14 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
             optimized.reduce((sum, image) => sum + image.afterBytes, 0) +
             plannedReplays.reduce((sum, r) => sum + r.afterBytes, 0);
           if (!withinPrBudget(projectedCount, projectedBytes)) {
-            const note =
-              `pr_payload_too_large: ${projectedCount} images / ${projectedBytes} bytes ` +
-              `exceeds cap (${MAX_PR_IMAGES} / ${MAX_PR_TOTAL_BYTES}); ` +
-              "use ignoredFiles or minKBReduced";
+            // 用户配置问题，不是故障：记 `skipped_payload`，别污染失败率、别让巡检当异常。
+            const note = prPayloadOverflowNote(projectedCount, projectedBytes);
             console.warn(`[OptimizeRun] ${params.repo}: ${note}`);
             await patchRun(env, runId, {
-              state: "failed",
+              state: "skipped_payload",
               error: note.slice(0, MAX_ERROR_LENGTH),
             });
-            return { status: "failed" as const };
+            return { status: "skipped_payload" as const };
           }
 
           const additions: Array<{ path: string; contentsBase64: string }> = [];

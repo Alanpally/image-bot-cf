@@ -63,6 +63,11 @@ export type RunState =
   | "skipped_nochange"
   | "skipped_guard"
   /**
+   * 单 PR 载荷超预算（>500 图或 >10MB）：**用户配置问题，不是故障**，不计 failed。
+   * 收尾附 `error: pr_payload_too_large: …`（含实际数量与上限）。
+   */
+  | "skipped_payload"
+  /**
    * 本轮直接收尾、不扫描：仪表盘停用该仓库（`repos.enabled = 0`），
    * 或 D16 私有仓库数超过当前 Marketplace 计划上限。
    */

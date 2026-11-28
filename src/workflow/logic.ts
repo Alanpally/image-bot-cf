@@ -243,6 +243,25 @@ export function withinPrBudget(
 }
 
 /**
+ * PR 载荷超限的 `runs.error` 文案（D12③）。
+ *
+ * 数字必须进文案：用户看到一个没有数量的“too large”只会来问，看不出该砍多少。
+ * 单测钉住格式；实际收尾态是 `skipped_payload`（配置问题，不计 failed）。
+ */
+export function prPayloadOverflowNote(
+  imageCount: number,
+  totalBytes: number,
+  maxCount: number = MAX_PR_IMAGES,
+  maxBytes: number = MAX_PR_TOTAL_BYTES,
+): string {
+  return (
+    `pr_payload_too_large: ${imageCount} images / ${totalBytes} bytes ` +
+    `exceeds cap (${maxCount} / ${maxBytes}); ` +
+    "narrow it with ignoredFiles or raise minKBReduced"
+  );
+}
+
+/**
  * 重放丢失的静默回滚闸门（P1 架构评审发现）。
  *
  * 提交步从旧 `imgbot` tip 的树里取重放产物；该树被 GitHub 截断（§9-R10，`treeTruncated`）

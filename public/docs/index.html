@@ -114,6 +114,13 @@
                 Huffman optimization plus metadata stripping for JPEG, and
                 palette-preserving re-encoding for GIF.
               </p>
+              <p class="docs-note">
+                A single pull request carries at most 500 files or 10&nbsp;MB of
+                optimized images. Beyond that a run stops with
+                <code>skipped_payload</code> — narrow it with
+                <code>ignoredFiles</code> or raise <code>minKBReduced</code> so
+                fewer files change per run.
+              </p>
             </section>
 
             <section

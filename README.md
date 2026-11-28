@@ -55,6 +55,7 @@ Place it at the repository root (all fields optional):
 - `minKBReduced`: minimum total KB saved to open/update a PR (default 10; `0` or `null` = no threshold)
 - `aggressiveCompression`: switch JPEG/PNG/GIF to lossy variants
 - `prTitle` / `prBody`: replace the PR title and body wholesale; `{optimization_ratio}` and `{optimization_details}` still expand at runtime — free on every plan
+- A single pull request carries at most 500 files / 10 MB of optimized images; beyond that the run stops with `skipped_payload` (narrow it with `ignoredFiles` or raise `minKBReduced`)
 
 ## Development
 
