@@ -20,6 +20,7 @@ import {
   shouldSkipPrivateQuota,
   splitOwnerRepo,
   classifyScanEntry,
+  mapLimit,
   stagingRefForRun,
   sumSizes,
   thresholdGate,
@@ -426,5 +427,42 @@ describe("scan-tree 接线（§7.3 / §14.11）", () => {
     const scan = workflow.slice(scanAt, commitAt);
     expect(scan).toContain("classifyScanEntry(");
     expect(scan).toContain("ownArtifacts");
+  });
+});
+
+describe("mapLimit（commit 步重放取 blob 的并发闸门）", () => {
+  it("结果保持输入顺序（完成顺序无关）", async () => {
+    const out = await mapLimit([1, 2, 3, 4, 5], 2, async (n) => {
+      await new Promise((resolve) => setTimeout(resolve, (6 - n) * 4));
+      return n * 2;
+    });
+    expect(out).toEqual([2, 4, 6, 8, 10]);
+  });
+
+  it("同时进行的调用不超过 limit", async () => {
+    let inFlight = 0;
+    let peak = 0;
+    await mapLimit(Array.from({ length: 20 }, (_, i) => i), 3, async () => {
+      inFlight += 1;
+      peak = Math.max(peak, inFlight);
+      await new Promise((resolve) => setTimeout(resolve, 1));
+      inFlight -= 1;
+      return null;
+    });
+    expect(peak).toBeLessThanOrEqual(3);
+    expect(peak).toBeGreaterThan(1);
+  });
+
+  it("任意一个失败 → 整体失败（不吞错）", async () => {
+    await expect(
+      mapLimit([1, 2, 3], 2, async (n) => {
+        if (n === 2) throw new Error("boom");
+        return n;
+      }),
+    ).rejects.toThrow("boom");
+  });
+
+  it("非法并发度直接拒绝", async () => {
+    await expect(mapLimit([1], 0, async () => 1)).rejects.toThrow(RangeError);
   });
 });

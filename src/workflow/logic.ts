@@ -229,6 +229,38 @@ export function withinContainerInputCap(
 }
 
 /**
+ * 并发受限的 `map`（保持输入顺序，任一失败即整体失败）。
+ *
+ * 用于 `commit` 步的重放取 blob：每张一次 GitHub 请求，串行会把步骤撑过超时
+ * （真实仓库 640 条重放 = 300s 超时，实测）。并发度由调用方按内存预算选。
+ */
+export async function mapLimit<T, R>(
+  items: readonly T[],
+  limit: number,
+  fn: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  if (!Number.isInteger(limit) || limit < 1) {
+    throw new RangeError(
+      `mapLimit limit must be a positive integer, got ${limit}`,
+    );
+  }
+  const out = new Array<R>(items.length);
+  let next = 0;
+  const workers = Array.from(
+    { length: Math.min(limit, items.length) },
+    async () => {
+      for (;;) {
+        const index = next++;
+        if (index >= items.length) return;
+        out[index] = await fn(items[index], index);
+      }
+    },
+  );
+  await Promise.all(workers);
+  return out;
+}
+
+/**
  * PR 负载预算（§4.3）：图片数与原始字节同时 ≤ 上限才算通过（边界值算通过）。
  *
  * 在**读取任何 staged blob 之前**预检，超限就让 run 显式失败——巨型 payload 一旦开始

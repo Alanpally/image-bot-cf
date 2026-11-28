@@ -74,6 +74,7 @@ import {
   bytesToKb,
   chunk,
   isStaleBase,
+  mapLimit,
   planPrShards,
   planShardReconcile,
   shouldAbortForTruncatedReplays,
@@ -110,6 +111,11 @@ const IMAGE_PATH_PATTERN = /\.(png|jpe?g|gif|svg)$/i;
 const MAX_SCAN_ENTRIES = 2000;
 /** D1 `runs.error` 截断长度（避免把整页 HTML 写进库）。 */
 const MAX_ERROR_LENGTH = 500;
+/**
+ * 重放取 blob 的并发度（`commit` 步）。每张一次 GitHub 请求；串行时 200 张/片 ≈ 1 分钟，
+ * 640 条重放会把 5 分钟步骤超时撑爆（真实仓库实测）。内存上界 = 单片 10MB 预算。
+ */
+const REPLAY_FETCH_CONCURRENCY = 8;
 
 const STEP_CONFIG = {
   initRun: {
@@ -132,7 +138,8 @@ const STEP_CONFIG = {
   },
   commit: {
     retries: { limit: 3, delay: "1 minute", backoff: "exponential" },
-    timeout: "5 minutes",
+    // 多片时这一步要为每片取重放 blob + 提交 + 回填缓存；5 分钟在 20 片规模下不够。
+    timeout: "10 minutes",
   },
   openPr: {
     retries: { limit: 3, delay: "1 minute", backoff: "exponential" },
@@ -1349,14 +1356,29 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
                   contentsBase64: toBase64(buffer),
                 });
               }
-              for (const r of replays) {
-                const blob = await client.getBlobRaw(owner, repo, r.blobSha);
-                bytes += blob.length;
+              // 重放取 blob 是每张一次 GitHub 请求：串行时 200 张/片 ≈ 1 分钟，
+              // 640 条重放直接把 5 分钟步骤超时撑爆（真实仓库实测）。
+              // 并发 8 有内存上界：单片产物预算 10MB，8 个并发最坏也只是这 10MB 的一部分。
+              const replayPayloads = await mapLimit(
+                replays,
+                REPLAY_FETCH_CONCURRENCY,
+                async (r) => {
+                  const blob = await client.getBlobRaw(owner, repo, r.blobSha);
+                  return {
+                    path: r.path,
+                    contentsBase64: toBase64(blob),
+                    size: blob.length,
+                  };
+                },
+              );
+              for (let i = 0; i < replays.length; i += 1) {
+                const payload = replayPayloads[i];
+                bytes += payload.size;
                 additions.push({
-                  path: r.path,
-                  contentsBase64: toBase64(blob),
+                  path: payload.path,
+                  contentsBase64: payload.contentsBase64,
                 });
-                included.push(r);
+                included.push(replays[i]);
               }
               if (additions.length === 0) continue;
               // 单片仍受体积墙约束（单文件 >10MB 之类），超了就整轮跳过
@@ -1422,9 +1444,11 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
                 newTree.tree.map((blob) => [blob.path, blob.sha]),
               );
               const nowIso = new Date().toISOString();
-              for (const image of images) {
-                await env.DB.prepare(IMAGE_CACHE_UPSERT)
-                  .bind(
+              // 缓存回填写是每张一条 D1 语句：串行 200 次 ≈ 数十秒；按批提交（D1 `batch`
+              // 一次往返，仍按 100 条分组规避单请求上限）。
+              const cacheWrites = [
+                ...images.map((image) =>
+                  env.DB.prepare(IMAGE_CACHE_UPSERT).bind(
                     installationId,
                     params.repo,
                     image.path,
@@ -1433,12 +1457,10 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
                     image.beforeBytes,
                     image.afterBytes,
                     nowIso,
-                  )
-                  .run();
-              }
-              for (const r of included) {
-                await env.DB.prepare(IMAGE_CACHE_UPSERT)
-                  .bind(
+                  ),
+                ),
+                ...included.map((r) =>
+                  env.DB.prepare(IMAGE_CACHE_UPSERT).bind(
                     installationId,
                     params.repo,
                     r.path,
@@ -1447,8 +1469,11 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
                     r.beforeBytes,
                     r.afterBytes,
                     nowIso,
-                  )
-                  .run();
+                  ),
+                ),
+              ];
+              for (const group of chunk(cacheWrites, 100)) {
+                await env.DB.batch(group);
               }
 
               committedShards.push({
@@ -1507,14 +1532,20 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
             });
           }
           const includedReplay: ReplayStat[] = [];
-          for (const r of plannedReplays) {
+          const replayPayloads = await mapLimit(
+            plannedReplays,
+            REPLAY_FETCH_CONCURRENCY,
+            async (r) => {
+              const blob = await client.getBlobRaw(owner, repo, r.blobSha);
+              return { path: r.path, contentsBase64: toBase64(blob) };
+            },
+          );
+          for (let i = 0; i < plannedReplays.length; i += 1) {
             additions.push({
-              path: r.path,
-              contentsBase64: toBase64(
-                await client.getBlobRaw(owner, repo, r.blobSha),
-              ),
+              path: replayPayloads[i].path,
+              contentsBase64: replayPayloads[i].contentsBase64,
             });
-            includedReplay.push(r);
+            includedReplay.push(plannedReplays[i]);
           }
           const { headline, body } = splitCommitMessage(message);
 
@@ -1595,9 +1626,9 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
             newTree.tree.map((blob) => [blob.path, blob.sha]),
           );
           const nowIso = new Date().toISOString();
-          for (const image of optimized) {
-            await env.DB.prepare(IMAGE_CACHE_UPSERT)
-              .bind(
+          const cacheWrites = [
+            ...optimized.map((image) =>
+              env.DB.prepare(IMAGE_CACHE_UPSERT).bind(
                 installationId,
                 params.repo,
                 image.path,
@@ -1606,13 +1637,10 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
                 image.beforeBytes,
                 image.afterBytes,
                 nowIso,
-              )
-              .run();
-          }
-          for (const r of includedReplay) {
-            // 刷新 result_hash 为真实 blob sha（自愈历史行）
-            await env.DB.prepare(IMAGE_CACHE_UPSERT)
-              .bind(
+              ),
+            ),
+            ...includedReplay.map((r) =>
+              env.DB.prepare(IMAGE_CACHE_UPSERT).bind(
                 installationId,
                 params.repo,
                 r.path,
@@ -1621,8 +1649,11 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
                 r.beforeBytes,
                 r.afterBytes,
                 nowIso,
-              )
-              .run();
+              ),
+            ),
+          ];
+          for (const group of chunk(cacheWrites, 100)) {
+            await env.DB.batch(group);
           }
 
           await patchRun(env, runId, { commit_sha: newCommitSha });
