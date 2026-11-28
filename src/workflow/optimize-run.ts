@@ -59,6 +59,7 @@ import {
   createCommitMessage,
   createPrBody,
   createPrTitle,
+  prTemplateSettings,
 } from "../ux/templates";
 import { getCodecSet } from "./codecs-boot";
 import { checkPrivateQuota } from "./private-quota";
@@ -1365,10 +1366,9 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
           // 与 `Stats.ParseStats(commitMessage)` 等价：`[0]` = Total（§2.2）
           // 累积式提交下口径 = 全量（重放 + 本批），PR body 永远覆盖 PR 里的全部文件
           const stats = buildImageStats([...scan.replayed, ...optimized]);
-          const settings = {
-            prTitle: loaded.config.prTitle,
-            prBody: loaded.config.prBody,
-          };
+          // D2/D17：模板只来自仓库配置，不看套餐 —— 抽取自 `prTemplateSettings()`
+          // 就是为了让“按套餐 gating”必须改签名（见 tests/pr-template-free.test.ts）。
+          const settings = prTemplateSettings(loaded.config);
           const body = createPrBody(stats, settings, {
             marketplaceUrl: env.MARKETPLACE_LISTING_URL,
           });

@@ -229,6 +229,24 @@ export interface PrTemplateSettings {
   prBody?: string | null;
 }
 
+/** {@link prTemplateSettings} 的输入：仓库配置里与 PR 模板相关的两个字段。 */
+export interface PrTemplateConfig {
+  readonly prTitle?: string | null;
+  readonly prBody?: string | null;
+}
+
+/**
+ * 从仓库配置取出 PR 模板覆盖（D2 / D17：模板是纯配置，与套餐无关）。
+ *
+ * 刻意**不接收** `env` / 账户 / 套餐信息——模板不参与任何计费判断。想按套餐决定
+ * “要不要用模板”，必须先改这个签名（也就撞上 `tests/pr-template-free.test.ts`）。
+ */
+export function prTemplateSettings(
+  config: PrTemplateConfig,
+): PrTemplateSettings {
+  return { prTitle: config.prTitle, prBody: config.prBody };
+}
+
 /** §2.1 PR 标题：`prTitle` 覆盖优先（空串也算覆盖，与原版 `!= null` 判断一致）。 */
 export function createPrTitle(settings?: PrTemplateSettings | null): string {
   const override = settings?.prTitle;
