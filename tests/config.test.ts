@@ -27,7 +27,7 @@ describe("parseImgbotConfig：全默认", () => {
       aggressiveCompression: false,
       compressWiki: false,
       minKBReduced: 10,
-      maxFilesPerPr: 200,
+      maxFilesPerPr: 500,
       prTitle: null,
       prBody: null,
     });
@@ -43,7 +43,7 @@ describe("parseImgbotConfig：全默认", () => {
       aggressiveCompression: false,
       compressWiki: false,
       minKBReduced: 10,
-      maxFilesPerPr: 200,
+      maxFilesPerPr: 500,
       prTitle: null,
       prBody: null,
     });
@@ -73,7 +73,7 @@ describe("parseImgbotConfig：字段语义（§2.3）", () => {
       aggressiveCompression: true,
       compressWiki: true,
       minKBReduced: 25,
-      maxFilesPerPr: 200,
+      maxFilesPerPr: 500,
       prTitle: "Shrink images",
       prBody: "body {optimization_ratio}",
     });

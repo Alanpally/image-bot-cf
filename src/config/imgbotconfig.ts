@@ -24,8 +24,12 @@ import type { RepoConfig } from "../types";
 /** §2.3 默认 `minKBReduced`（KB） */
 export const DEFAULT_MIN_KB_REDUCED = 10;
 
-/** D19：单个 PR 最多装多少张图（默认 200）。 */
-export const DEFAULT_MAX_FILES_PER_PR = 200;
+/** D19：单个 PR 最多装多少张图。
+ *
+ * 暂时回退到 500（= 旧上限）止血：分片合并路径仍有已知缺陷（§14.9），
+ * 只有显式配置 `maxFilesPerPr` 的仓库才会分片。修好后改回 200。
+ */
+export const DEFAULT_MAX_FILES_PER_PR = 500;
 /** D19：配置下限——再小只会把 API 调用和 PR 数量炸开。 */
 export const MIN_FILES_PER_PR = 50;
 /** D19：配置上限——再大就撞 PR 正文长度上限（§14.2）。 */

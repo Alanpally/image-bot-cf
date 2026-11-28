@@ -34,9 +34,9 @@ const item = (i: number, pad = 5) => ({
 
 describe("maxFilesPerPr 配置（D19）", () => {
   it("缺省是 200", () => {
-    expect(DEFAULT_MAX_FILES_PER_PR).toBe(200);
-    expect(parseImgbotConfig("{}").maxFilesPerPr).toBe(200);
-    expect(parseImgbotConfig(null).maxFilesPerPr).toBe(200);
+    expect(DEFAULT_MAX_FILES_PER_PR).toBe(500);
+    expect(parseImgbotConfig("{}").maxFilesPerPr).toBe(500);
+    expect(parseImgbotConfig(null).maxFilesPerPr).toBe(500);
   });
 
   it("夹到 [50, 500]，非法值回落默认", () => {
@@ -46,17 +46,17 @@ describe("maxFilesPerPr 配置（D19）", () => {
     expect(parseImgbotConfig('{"maxFilesPerPr":49}').maxFilesPerPr).toBe(50);
     expect(parseImgbotConfig('{"maxFilesPerPr":501}').maxFilesPerPr).toBe(500);
     expect(parseImgbotConfig('{"maxFilesPerPr":120}').maxFilesPerPr).toBe(120);
-    expect(parseImgbotConfig('{"maxFilesPerPr":0}').maxFilesPerPr).toBe(200);
-    expect(parseImgbotConfig('{"maxFilesPerPr":-5}').maxFilesPerPr).toBe(200);
-    expect(parseImgbotConfig('{"maxFilesPerPr":"80"}').maxFilesPerPr).toBe(200);
+    expect(parseImgbotConfig('{"maxFilesPerPr":0}').maxFilesPerPr).toBe(500);
+    expect(parseImgbotConfig('{"maxFilesPerPr":-5}').maxFilesPerPr).toBe(500);
+    expect(parseImgbotConfig('{"maxFilesPerPr":"80"}').maxFilesPerPr).toBe(500);
     expect(parseImgbotConfig('{"maxFilesPerPr":120.9}').maxFilesPerPr).toBe(
       120,
     );
   });
 
   it("clamp 函数本身：非有限值回落默认", () => {
-    expect(clampMaxFilesPerPr(Number.NaN)).toBe(200);
-    expect(clampMaxFilesPerPr(Number.POSITIVE_INFINITY)).toBe(200);
+    expect(clampMaxFilesPerPr(Number.NaN)).toBe(500);
+    expect(clampMaxFilesPerPr(Number.POSITIVE_INFINITY)).toBe(500);
     expect(clampMaxFilesPerPr(9999)).toBe(500);
     expect(clampMaxFilesPerPr(1)).toBe(50);
   });
@@ -73,10 +73,11 @@ describe("shardForPullRequests（D18）", () => {
 
   it("按 200 切：201 → 2 片，401 → 3 片", () => {
     expect(
-      shardForPullRequests(Array.from({ length: 201 }, (_, i) => item(i))),
+      shardForPullRequests(Array.from({ length: 201 }, (_, i) => item(i)), { maxFilesPerPr: 200 }),
     ).toHaveLength(2);
     const three = shardForPullRequests(
       Array.from({ length: 401 }, (_, i) => item(i)),
+      { maxFilesPerPr: 200 },
     );
     expect(three).toHaveLength(3);
     expect(three.map((s) => s.length)).toEqual([200, 200, 1]);
