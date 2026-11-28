@@ -166,17 +166,30 @@ describe("跨分片重放解析（D18 · §14.10）", () => {
     expect(plan.stale).toEqual(gone);
   });
 
-  it("tip 里的版本与 base 一致 → 不算可重放（否则交出空 diff 的 PR）", () => {
+  it("base 已经是产物、tip 里只有原图 → 不算可重放，绝不提交原图", () => {
     const already: ReplayCandidate[] = [
-      { path: paths[55], resultHash: "sha256-of-something-else" },
+      { path: paths[55], resultHash: "sha256-fingerprint-not-a-blob" },
     ];
-    // 两个 tip 里 056 仍然是 base 原图：没有优化产物可提交。
-    const plan = resolveReplays(already, baseOf(...already), [
-      tip("imgbot", IMGBOT),
-      tip("imgbot-2", IMGBOT_2),
-    ]);
+    // 没有任何一片写过 056 的产物；result_hash 只是历史内容指纹。
+    const onlyOriginal = new Map(BASE);
+    const plan = resolveReplays(
+      already,
+      baseOf(...already),
+      [tip("imgbot", onlyOriginal), tip("imgbot-2", onlyOriginal)],
+    );
 
     expect(plan.planned).toEqual([]);
     expect(plan.stale).toHaveLength(1);
+  });
+
+  it("历史行（result_hash 是内容指纹）→ 回落取 tip 里与 base 不同的版本", () => {
+    const legacy: ReplayCandidate[] = [
+      { path: paths[0], resultHash: "sha256-fingerprint-not-a-blob" },
+    ];
+    const plan = resolveReplays(legacy, baseOf(...legacy), [
+      tip("imgbot", IMGBOT),
+    ]);
+
+    expect(plan.planned.map((p) => p.blobSha)).toEqual([optimized(0)]);
   });
 });

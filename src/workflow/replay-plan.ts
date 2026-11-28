@@ -125,29 +125,51 @@ export interface ReplayResolution<T extends ReplayCandidate> {
 /**
  * 把重放候选解析成"取哪个 blob"。
  *
- * 解析顺序即契约：
- * 1. 跨所有分片 tip 建立 `path → blob sha` 查找表；**同一路径先到先得**；
- * 2. base 树里已经有产物的路径不进候选（调用方过滤，见 `commit` 步骤）；
- * 3. 任何 tip 都找不到的路径 = 陈旧缓存行。
+ * 解析顺序即契约（§14.10 的失败就是这里解析错了）：
+ * 1. **先认产物指纹**：某片 tip 在该路径上的 blob sha 等于缓存里的 `result_hash` → 就是它
+ *    （缓存行在提交成功后刷成真实 blob sha，所以这是最权威的判据）；
+ * 2. **再认"与 base 不同"的版本**：历史行的 `result_hash` 可能还是内容指纹而非 blob sha，
+ *    此时取任一 tip 里与 base 不同的那个 sha（路径按分片不重叠，正常情况下只有一个）；
+ * 3. 只有"与 base 相同"的版本 → 不是可重放内容。**必须排除**：提交它等于把原图当成
+ *    优化结果写进 commit，与 base 字节相同 → 该文件在 PR 里没有 diff（真仓表现为
+ *    "只剩 1 个文件"）。这类行按陈旧处理，由调用方删行等下一轮重新优化；
+ * 4. 任何 tip 都没有该路径 → 陈旧缓存行。
  */
 export function resolveReplays<T extends ReplayCandidate>(
   candidates: readonly T[],
-  _baseTree: ReadonlyMap<string, string>,
+  baseTree: ReadonlyMap<string, string>,
   tips: readonly ShardTip[],
 ): ReplayResolution<T> {
-  const mergedTip = new Map<string, string>();
-  for (const tip of tips) {
-    for (const [path, sha] of tip.tree) {
-      if (!mergedTip.has(path)) mergedTip.set(path, sha);
-    }
-  }
-
   const planned: Array<T & { blobSha: string }> = [];
   const stale: T[] = [];
+
   for (const candidate of candidates) {
-    const blobSha = mergedTip.get(candidate.path);
+    const baseSha = baseTree.get(candidate.path);
+    /** 该 sha 能否作为"优化产物"提交：存在，且与 base 里的内容不是同一份字节。 */
+    const usable = (sha: string | undefined): sha is string =>
+      sha !== undefined && sha !== baseSha;
+
+    let blobSha: string | undefined;
+    for (const tip of tips) {
+      const sha = tip.tree.get(candidate.path);
+      if (sha === candidate.resultHash && usable(sha)) {
+        blobSha = sha;
+        break;
+      }
+    }
+    if (blobSha === undefined) {
+      for (const tip of tips) {
+        const sha = tip.tree.get(candidate.path);
+        if (usable(sha)) {
+          blobSha = sha;
+          break;
+        }
+      }
+    }
+
     if (blobSha === undefined) stale.push(candidate);
     else planned.push({ ...candidate, blobSha });
   }
+
   return { planned, stale };
 }
