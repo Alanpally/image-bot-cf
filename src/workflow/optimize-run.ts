@@ -1135,8 +1135,10 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
             bytes_after: summary.afterBytes,
           });
 
-          // §5.1：无优化结果 → skipped_nochange（不开 PR，不建分支）
-          if (optimized.length === 0) {
+          // §5.1：既没有新优化、也没有任何重放 → 无事可做。
+          // 注意：**只有重放**的 run 不能在这里返回 —— 待合并 PR 里的内容就是重放，
+          // 提前返回会让分片计划变成空，对账就会把待合并的 PR 当垃圾清掉（D18 P3 实测教训）。
+          if (optimized.length === 0 && scan.replayed.length === 0) {
             return { status: "skipped_nochange" as const };
           }
 
@@ -1232,6 +1234,11 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
           );
 
           // D18：多片路径。按 `maxFilesPerPr` 切片；单片仓继续走下面的旧路径（零变化）。
+          // 过滤后仍可能一场空（陈旧缓存行）：此时才是真正的 nochange。
+          if (optimized.length === 0 && plannedReplays.length === 0) {
+            return { status: "skipped_nochange" as const };
+          }
+
           const shardPlan = planPrShards(
             [
               ...optimized.map((image) => ({
@@ -1247,6 +1254,22 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
             ],
             loaded.config.maxFilesPerPr,
           );
+          // 对账的权威依据：本轮计划里应该存在哪些分支
+          plannedBranches = shardPlan.map((plan) => plan.branch);
+
+          // 成本护栏：**只有重放、单片、且内容与现有 imgbot tip 完全一致**时不下发提交。
+          // 否则每次 push 都会把整份 PR 重新上传一遍（旧行为是直接 nochange）。
+          if (
+            optimized.length === 0 &&
+            shardPlan.length === 1 &&
+            shardPlan[0].items.every(
+              (item) =>
+                item.kind === "replay" &&
+                oldTipTree.get(item.replay.path) === item.replay.resultHash,
+            )
+          ) {
+            return { status: "skipped_nochange" as const };
+          }
 
           if (shardPlan.length > 1) {
             // 每片分支各自可能已有旧 tip：先做人类改动守卫，再把所有 tip 树合并成
@@ -1740,15 +1763,31 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
             );
             const reconcile = planShardReconcile(existingBranches, plannedBranches);
             for (const branch of reconcile.remove) {
-              // 关键：**有开着的 PR 就不动它**。
-              // “本轮没东西要提交”不等于“这个 PR 没用了”——待合并的 PR 恰好就是这个状态。
+              // 计划外 = 这一片已被取代或已合并：连开着的 PR 也一起关掉，
+              // 否则会出现两个内容重叠的 PR（D18 P3 实测）。计划本身对
+              // skipped_nochange 也是权威的（重放已计入计划），不会误伤待合并的 PR。
               const open = await client.findOpenPullByHead(
                 owner,
                 repo,
                 `heads/${branch}`,
               );
-              if (open) continue;
-              // 没有开着的 PR：已合并/已被用户关闭/根本没有 PR → 清掉分支。
+              if (open) {
+                await client
+                  .closePull(owner, repo, open.number)
+                  .catch(() => {});
+                await env.DB.prepare(
+                  "UPDATE pulls SET state = 'closed', closed_at = ? " +
+                    "WHERE installation_id = ? AND repo = ? AND pr_number = ?",
+                )
+                  .bind(
+                    new Date().toISOString(),
+                    installationId,
+                    params.repo,
+                    open.number,
+                  )
+                  .run()
+                  .catch(() => {});
+              }
               await client
                 .deleteRef(owner, repo, `heads/${branch}`)
                 .catch(() => {});

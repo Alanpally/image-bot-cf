@@ -220,7 +220,7 @@ describe("分片对账（D18 P3 · 方案 A）", () => {
     expect(cleanupAt).toBeGreaterThan(-1);
     const cleanup = workflow.slice(cleanupAt);
     expect(cleanup).toContain("planShardReconcile(");
-    // 有开着的 PR 时绝不删分支（待合并的 PR 恰好是“本轮无提交”的状态）
-    expect(cleanup).toContain("if (open) continue;");
+    // 计划外即清（当前计划包含重放，所以不会误伤待合并的 PR）
+    expect(cleanup).toContain("closePull(");
   });
 });
