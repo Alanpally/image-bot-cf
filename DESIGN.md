@@ -14,8 +14,8 @@
 - [x] GitHub App 安装到 repo/org 后，对每个选中仓库自动开一个优化 PR
 - [x] push 到默认分支且触碰图片或 `.imgbotconfig` 时自动重跑
 - [x] 单一长驻 `imgbot` 分支；重复运行**原地更新 PR**（不新开）
-- [x] 格式支持：`.png .jpg .jpeg .gif .svg`（大小写不敏感）
-- [x] 默认无损；`aggressiveCompression: true` 切有损（JPEG/GIF 已通；PNG 有损暂缺——实测 wasm 方案 quality 为 no-op，见 §6.1）
+- [x] 格式支持：`.png .jpg .jpeg .gif .svg`（大小写不敏感）；`.webp` **明确不支持**（§6.5）
+- [x] 默认无损；`aggressiveCompression: true` 切有损（JPEG / GIF / PNG 均已通；PNG 走 gifenc 256/128 色量化，见 §6.1）
 - [x] commit message / PR body / 分支名 / PR 标题**逐字复刻**（§2.2）
 - [x] `minKBReduced` 阈值（默认 10，≤0 表示无阈值）
 - [x] `.imgbotconfig` 全字段：`schedule` / `ignoredFiles` / `aggressiveCompression` / `compressWiki` / `minKBReduced` / `prTitle` / `prBody`
@@ -316,7 +316,7 @@ queued → scanning → optimizing → committing → pr_open
 | ------------------ | ---------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------- | ------------------------ | --------------------------------------------------------------- |
 | `.svg`             | **svgo**（纯 JS，无 wasm）                                                                                             | 同（svgo multipass）                                                  | MIT                      | 毫秒级，中位 ~42% 削减                                          |
 | `.jpg/.jpeg`       | mozjpeg `jpegtran -optimize -copy none` → **自建 wasm**（`tools/jpegtran-wasm`，IJG jpegsrc 10，§11-2 已闭环）         | `@jsquash/jpeg`（mozjpeg 编码器，q80）                                | IJG/BSD、Apache-2.0      | 有损 dec 12ms/MP + enc 117ms/MP ≈ **130ms/MP**（实测 3MP 样张） |
-| `.png`             | **oxipng**（MIT，Rust→wasm，`@jsquash/oxipng`）+ chunk 剥离，双候选取小（2026-11-17 接入）                             | pngquant/libimagequant wasm（**GPL-3**，见开放问题）或 `@jsquash/png` | MIT / GPL-3 / Apache-2.0 | 无损 50–300ms/MP；pngquant 50–150ms/MP                          |
+| `.png`             | **oxipng**（MIT，Rust→wasm，`@jsquash/oxipng`）+ chunk 剥离，双候选取小（2026-11-17 接入）                             | gifenc `quantize` 256/128 色两档 + `@jsquash/png` 编码取小（§9-R7）   | MIT×2                    | 无损 50–300ms/MP；有损 +量化 50–150ms/MP（渐变 −86.8%）         |
 | `.gif`             | **omggif 解码 + gifenc 重编码**（纯 JS、MIT×2；保色调色板 → 像素无损；2026-11-17 定稿，取代 gifsicle-wasm/GPL-2 路线） | `quantize` 128 色量化 + 与无损候选取小                                | MIT×2                    | 实测：注释型 783B→141B；aggressive −25%；400×400 ≈33ms          |
 | 大图 ≥8MP 或 ≥15MB | → §6.3 Containers                                                                                                      | 同                                                                    | —                        | —                                                               |
 
@@ -347,6 +347,40 @@ PNG 有损（b 路线，2026-11-17 落地）：gifenc `quantize`（MIT）调色�
 - 每张优化结果（非 SVG）重新解码一次，失败 → 丢弃该结果（保持原文件）
 - 与原版一致的语义：宁可少优化，不可损坏
 - P1 起就做（wasm 解码器已在包内，成本≈0）
+
+### 6.5 WebP：明确不支持（决策，2026-11-28）
+
+**结论**：`.webp` 不在支持格式内，而且不是"待办"，是**主动不做**。三层入口都拒绝它：
+事件白名单（`src/ingress/events.ts:14-20`）、Worker 分派（`src/optimize/dispatch.ts` 的
+`detectFormat()` → `unsupported`）、容器兜底（`container/server.mjs` 的
+`detectKind()`/`pickTool()` → `null`）。两条反向断言把语义钉住：
+`tests/ingress.test.ts:434`（`isImagePath("a.webp") === false`）、
+`tests/oversize.test.ts:110`（`detectKind("a.webp") === null`）。
+
+**为什么**：项目对每种格式只有两类动作——剥元数据、重编码（无损/有损）。WebP 是"已经被优化过的
+终点格式"，这两类动作在它身上都不成立——
+
+| 手段                           | 在 WebP 上                 | 结果                                                                  |
+| ------------------------------ | -------------------------- | --------------------------------------------------------------------- |
+| 有损 WebP 解码 → 无损重编码    | 像素摊平成 RGBA 再无损装箱 | 体积**几乎必然变大**（解压即膨胀），被 §6.4 契约丢弃                  |
+| 无损 WebP 无损重编码           | 已是 libwebp 最优产物      | 估算 0–3%（未实测），不值得单独一条 wasm 通道                         |
+| 剥 RIFF 元数据（EXIF/ICC/XMP） | 唯一安全且常有收益的动作   | 估算 1–5%（未实测），网页图常为 0                                     |
+| 有损重编码（libwebp qXX）      | 确实能显著变小             | 属用户自愿降质，只在 `aggressiveCompression` 下成立，不能当“优化”宣传 |
+
+**若将来要做**（下面两条互不替代）：Worker 侧接 `@jsquash/webp`（Apache-2.0；enc/dec 各一枚
+build-time `WebAssembly.Module`，§6.2 约束不变），另需 WebP 头解析（VP8/VP8L/VP8X）做 8MP 守卫；
+或只给大图加容器通道 `sharp().webp()`（`container/server.mjs` 的 `detectKind`/`pickTool` 加 case）。
+无论哪条，对外文案只能写 "metadata stripping only, gains are usually small"，**不得**写
+"WebP supported"。
+
+**明确不做**：PNG/JPEG → WebP 的格式转换。它要改扩展名与仓库内的引用路径，把"换字节的 PR"
+变成"改代码的 PR"，也超出 §1.1 对等清单的语义（对等的是"同格式优化"，不是"换格式"）。
+
+**复评触发条件**（满足任一再开）：① 真实安装仓里 `.webp` 占比显著；② 用户明确要求
+aggressive 档压 WebP；③ 上游 Imgbot 支持 WebP（对等清单随之变）。
+
+**文案口径**：README / `/docs/` / Marketplace listing / PR body 一律不出现 WebP。这一条比实现便宜得多，
+也是 2026-11-28 那次文案修正的直接教训。
 
 ---
 
