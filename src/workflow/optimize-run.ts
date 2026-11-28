@@ -1202,8 +1202,11 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
           const replayCandidates = scan.replayed.filter(
             (r) => baseTreeMap.get(r.path) !== r.resultHash, // base 已含产物（合并后）→ 无需重放
           );
-          const { planned: plannedReplays, stale: staleReplays } =
-            resolveReplays(replayCandidates, shardTips.tips);
+          const { planned: plannedReplays, stale: staleReplays } = resolveReplays(
+            replayCandidates,
+            baseTreeMap,
+            shardTips.tips,
+          );
           const droppedReplays = staleReplays.length;
           if (
             shouldAbortForTruncatedReplays(loaded.treeTruncated, droppedReplays)

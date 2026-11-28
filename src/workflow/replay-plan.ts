@@ -132,6 +132,7 @@ export interface ReplayResolution<T extends ReplayCandidate> {
  */
 export function resolveReplays<T extends ReplayCandidate>(
   candidates: readonly T[],
+  _baseTree: ReadonlyMap<string, string>,
   tips: readonly ShardTip[],
 ): ReplayResolution<T> {
   const mergedTip = new Map<string, string>();
