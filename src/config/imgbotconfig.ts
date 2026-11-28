@@ -26,10 +26,11 @@ export const DEFAULT_MIN_KB_REDUCED = 10;
 
 /** D19：单个 PR 最多装多少张图。
  *
- * 暂时回退到 500（= 旧上限）止血：分片合并路径仍有已知缺陷（§14.9），
- * 只有显式配置 `maxFilesPerPr` 的仓库才会分片。修好后改回 200。
+ * 默认 200（§14.5）：正文在长路径下先于张数爆掉，200 是"张数够多、正文仍安全"的点。
+ * 2026-11-28 曾临时回退到 500 止血（跨分片重放解析错，§14.11），已修复并通过真仓验证：
+ * 60 图 + maxFilesPerPr=50 → 合并第一片后新 PR 含 10 个残留文件 → 合并第二片后收敛无残留。
  */
-export const DEFAULT_MAX_FILES_PER_PR = 500;
+export const DEFAULT_MAX_FILES_PER_PR = 200;
 /** D19：配置下限——再小只会把 API 调用和 PR 数量炸开。 */
 export const MIN_FILES_PER_PR = 50;
 /** D19：配置上限——再大就撞 PR 正文长度上限（§14.2）。 */
