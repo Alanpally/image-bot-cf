@@ -71,6 +71,7 @@ import {
   buildImageStats,
   bytesToKb,
   chunk,
+  isShardBranch,
   isStaleBase,
   planPrShards,
   planShardReconcile,
@@ -1214,6 +1215,41 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
           // 旧 tip 树被 GitHub 截断（§9-R10）时，部分重放会找不到 oldSha 被丢弃，
           // 而 base 里是原图 → PR 里这些文件会**静默退回未优化版本**。
           // 截断对同一 base 快照是确定性的（重试无用），所以显式中止，不交出错误 PR。
+          // D18 P3：**重放要跨分片**。片数收缩时（合并掉一片），剩下产物存在别的
+          // `imgbot-N` tip 里；只读 `imgbot` 的树会把这些行当“不可达”丢掉（实测丢失 9 张）。
+          try {
+            const branches = await client.listRefsWithPrefix(
+              owner,
+              repo,
+              "heads/imgbot",
+            );
+            for (const branch of branches) {
+              if (!isShardBranch(branch) || branch === "imgbot") continue;
+              const sha = await client.getRefCommitSha(
+                owner,
+                repo,
+                `heads/${branch}`,
+              );
+              const author = await client.getCommitAuthor(owner, repo, sha);
+              if (author.name !== BOT_NAME) {
+                await patchRun(env, runId, { state: "aborted_by_human" });
+                return { status: "aborted" as const };
+              }
+              for (const blob of (
+                await client.getTreeRecursive(owner, repo, sha)
+              ).tree) {
+                if (!oldTipTree.has(blob.path)) {
+                  oldTipTree.set(blob.path, blob.sha);
+                }
+              }
+            }
+          } catch (error) {
+            console.warn(
+              `[OptimizeRun] ${params.repo}: merging shard tips failed`,
+              error,
+            );
+          }
+
           const replayCandidates = scan.replayed.filter(
             (r) => baseTreeMap.get(r.path) !== r.resultHash, // base 已含产物（合并后）→ 无需重放
           );
@@ -1228,7 +1264,24 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
             await patchRun(env, runId, { state: "failed", error: note });
             return { status: "failed" as const };
           }
-          // 非截断树下的缺失只是陈旧缓存行（产物不可达）：丢弃并由后续轮自愈。
+          // 非截断树下的缺失 = 陈旧缓存行（产物不可达）。**必须删掉**：否则正向行
+          // 会让后续每轮都判定“已优化但取不到 blob”，永远跳过（实测重推后 0 张被优化）。
+          const staleReplays = replayCandidates.filter(
+            (r) => !oldTipTree.has(r.path),
+          );
+          for (const r of staleReplays) {
+            await env.DB.prepare(
+              "DELETE FROM image_cache WHERE installation_id = ? AND repo = ? " +
+                "AND path = ? AND source_hash = ?",
+            )
+              .bind(installationId, params.repo, r.path, r.sourceHash)
+              .run();
+          }
+          if (staleReplays.length > 0) {
+            console.log(
+              `[OptimizeRun] ${params.repo}: dropped ${staleReplays.length} stale cache rows for re-optimization`,
+            );
+          }
           const plannedReplays = replayCandidates.filter((r) =>
             oldTipTree.has(r.path),
           );
