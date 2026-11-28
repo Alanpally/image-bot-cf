@@ -18,6 +18,7 @@ import {
   type ReplayGithub,
   type ShardTip,
 } from "../src/workflow/replay-plan";
+import { planPrShards, planShardReconcile } from "../src/workflow/logic";
 
 const BOT = "image-bot-cf[bot]";
 
@@ -172,11 +173,10 @@ describe("跨分片重放解析（D18 · §14.10）", () => {
     ];
     // 没有任何一片写过 056 的产物；result_hash 只是历史内容指纹。
     const onlyOriginal = new Map(BASE);
-    const plan = resolveReplays(
-      already,
-      baseOf(...already),
-      [tip("imgbot", onlyOriginal), tip("imgbot-2", onlyOriginal)],
-    );
+    const plan = resolveReplays(already, baseOf(...already), [
+      tip("imgbot", onlyOriginal),
+      tip("imgbot-2", onlyOriginal),
+    ]);
 
     expect(plan.planned).toEqual([]);
     expect(plan.stale).toHaveLength(1);
@@ -191,5 +191,27 @@ describe("跨分片重放解析（D18 · §14.10）", () => {
     ]);
 
     expect(plan.planned.map((p) => p.blobSha)).toEqual([optimized(0)]);
+  });
+
+  it("合并第一片后再规划：1 片 10 文件，分支收敛到 imgbot（imgbot-2 才可删）", () => {
+    const resolution = resolveReplays(REMAINING, baseOf(...REMAINING), [
+      tip("imgbot", IMGBOT),
+      tip("imgbot-2", IMGBOT_2),
+    ]);
+    const shards = planPrShards(
+      resolution.planned.map((r) => ({ path: r.path })),
+      50,
+    );
+
+    expect(shards).toHaveLength(1);
+    expect(shards[0].branch).toBe("imgbot");
+    expect(shards[0].items).toHaveLength(10);
+    // 内容已经搬到 imgbot，此时删 imgbot-2 才是安全的收敛。
+    expect(
+      planShardReconcile(
+        ["imgbot", "imgbot-2"],
+        shards.map((s) => s.branch),
+      ),
+    ).toEqual({ keep: ["imgbot"], remove: ["imgbot-2"] });
   });
 });
