@@ -108,10 +108,10 @@
               </p>
               <p>
                 Lossless by default; <code>aggressiveCompression</code> switches
-                to lossy variants where available. Oversized images (≥8MP or
-                ≥15MB) are handled by a separate container lane. Under the hood:
-                svgo for SVG, lossless recompression for PNG, Huffman
-                optimization plus metadata stripping for JPEG, and
+                JPEG, PNG and GIF to lossy. Oversized images (≥8MP or ≥15MB) are
+                handled by a separate container lane. Under the hood: svgo for
+                SVG, lossless recompression plus palette quantization for PNG,
+                Huffman optimization plus metadata stripping for JPEG, and
                 palette-preserving re-encoding for GIF.
               </p>
             </section>
@@ -292,11 +292,41 @@
                 private repositories may be enabled at once.
               </p>
               <ul class="dashboard-features">
-                <li><span aria-hidden="true">↗</span><span><strong>Open source</strong> — $0/month · unlimited public repositories · 0 private</span></li>
-                <li><span aria-hidden="true">↗</span><span><strong>Agency</strong> — $79/month · 3 private repositories</span></li>
-                <li><span aria-hidden="true">↗</span><span><strong>Enterprise</strong> — $199/month · 10 private repositories</span></li>
-                <li><span aria-hidden="true">↗</span><span><strong>Gold</strong> — $399/month · 25 private repositories</span></li>
-                <li><span aria-hidden="true">↗</span><span><strong>Platinum</strong> — $799/month · 100 private repositories</span></li>
+                <li>
+                  <span aria-hidden="true">↗</span
+                  ><span
+                    ><strong>Open source</strong> — $0/month · unlimited public
+                    repositories · 0 private</span
+                  >
+                </li>
+                <li>
+                  <span aria-hidden="true">↗</span
+                  ><span
+                    ><strong>Agency</strong> — $79/month · 3 private
+                    repositories</span
+                  >
+                </li>
+                <li>
+                  <span aria-hidden="true">↗</span
+                  ><span
+                    ><strong>Enterprise</strong> — $199/month · 10 private
+                    repositories</span
+                  >
+                </li>
+                <li>
+                  <span aria-hidden="true">↗</span
+                  ><span
+                    ><strong>Gold</strong> — $399/month · 25 private
+                    repositories</span
+                  >
+                </li>
+                <li>
+                  <span aria-hidden="true">↗</span
+                  ><span
+                    ><strong>Platinum</strong> — $799/month · 100 private
+                    repositories</span
+                  >
+                </li>
               </ul>
               <p class="docs-note">
                 Custom pull request titles and bodies are free for everyone in

@@ -511,7 +511,7 @@ CREATE TABLE settings (                  -- 仪表盘/手动覆盖项（分支�
 | R4  | ~~大图 OOM（128MB）~~ **已关闭（2026-11-17）**：守卫 + Containers 兜底双保险，3 张真仓巨图实测救回（−29.6%/−35.2%/−34.8%）                                                                                | ~~run 失败~~             | 尺寸守卫 + 容器通道 + 逐图 try/catch 隔离                                  | 15MP 夹具 + 真仓实测                 |
 | R5  | `compressWiki`：wiki 仓对 Git Data API 支持未知                                                                                                                                                           | 功能缺口                 | 实测；备选 isomorphic-git（官方支持 Workers）                              | P2 实测 `owner/repo.wiki`            |
 | R6  | wasm 编解码与原版二进制压缩率不完全一致                                                                                                                                                                   | 数字略有出入（契约不变） | 明示"变小才替换"；基准回归集对比                                           | 建 20 图基准集记录前后对比           |
-| R7  | ~~GPL 编解码（gifsicle GPL-2、libimagequant GPL-3）传染性~~ **已定案（2026-11-17）**：Worker bundle 零 copyleft（gifenc/omggif（MIT）顶替、pngquant 不采用）；gifsicle 仅容器独立进程（mere aggregation） | ~~开源合规~~             | LICENSES.md §3 决策记录 + THIRD_PARTY_NOTICES.md                           | 发布前清单大部完成（LICENSES.md §4） |
+| R7  | ~~GPL 编解码（gifsicle GPL-2、libimagequant GPL-3）传染性~~ **已定案（2026-11-17）**：Worker bundle 零 copyleft（gifenc/omggif（MIT）顶替、pngquant 不采用）；gifsicle 仅容器独立进程（mere aggregation） | ~~开源合规~~             | LICENSES.md §3 决策记录 + THIRD_PARTY_NOTICES.md                           | 发布前清单已闭环（LICENSES.md §4，2026-11-28 复查） |
 | R8  | `ignoredFiles` glob→regex 等价性                                                                                                                                                                          | 配置行为不一致           | 用原版 `Test/` 夹具移植测试向量                                            | 单测对拍                             |
 | R9  | webhook 投递重复/乱序                                                                                                                                                                                     | 重复 PR                  | `deliveries` 去重 + run 幂等 + DO 锁                                       | 混沌用例：双投递、乱序 push          |
 | R10 | 巨型 mono-repo tree `truncated`                                                                                                                                                                           | 扫描不全                 | 检测 truncated → 分目录递归                                                | 夹具仓模拟                           |
@@ -544,7 +544,7 @@ DoD：§1.1 清单除仪表盘/计费外全部勾掉；R3/R5 关闭。
 
 DoD：仪表盘操作与原版 `Web/` 行为对齐；多租户限额生效。
 
-**状态（2026-11-17）**：仪表盘已落地（`public/` SPA + `src/dashboard/` OAuth/REST，操作对齐原版、文案见 D9）；GitHub Marketplace/配额（可选）未做——按 D2/D3 全员无付费墙，`prTitle`/`prBody` 全功能开放，多租户限额延后至引入计费层时再议。
+**状态（2026-11-28）**：仪表盘已落地（`public/` SPA + `src/dashboard/` OAuth/REST，操作对齐原版、文案见 D9）；计费层已落地（D17：五档 → 私有仓上限，`BILLING_MODE` 缺省 `off`，listing 过审后再开，见 `src/quota.ts`）；Marketplace listing 文案已定稿、待 GitHub 审核公开（2026-11-28 公开页仍 404）。多租户限额**实现完毕**（D10/D16/D17），实际生效取决于 `BILLING_MODE`。
 
 ---
 
@@ -634,6 +634,6 @@ GET  /api/repos/{o}/{r}/stats           → {totals, recentRuns[], pulls[]}
 
 ### 13.7 已知弱点与待办
 
-1. **前端零自动化测试**（仅 `node --check` + 手动）——最大弱点；补法方向：playwright 级 e2e（mock API 层）。
+1. **前端 e2e 只覆盖 mock API**：`e2e/` 5 个 spec（369 行：登录/仪表盘/状态/响应式/文案）在 CI 跑，但后端是 `serve.mjs` 的 mock；对真实 Worker + D1 的前端链路没有覆盖（真后端只有 `tests/api.test.ts` 单测）。补法：一条打真实环境的最小链路（OAuth 会话 → repo 开关 → 手动触发）。
 2. `repos.default_branch_override` 死列清理（schema 迁移）。
 3. user token 在 D1 明文（平台静态加密）；如需应用层加密加 AES-GCM 即可，当前判定不必要。
