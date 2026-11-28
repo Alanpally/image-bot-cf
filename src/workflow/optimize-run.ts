@@ -253,6 +253,8 @@ interface CommitResult {
   commitSha?: string;
   /** D18：多片时每片的产出（单片时为空，沿用旧字段）。 */
   shards?: CommittedShard[];
+  /** 临时诊断：分片/重放计数（出现在 Workflow 步骤输出里，不落库）。 */
+  debug?: Record<string, number | string[]>;
 }
 
 /** D18：一片的提交结果。 */
@@ -1215,6 +1217,7 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
           // 旧 tip 树被 GitHub 截断（§9-R10）时，部分重放会找不到 oldSha 被丢弃，
           // 而 base 里是原图 → PR 里这些文件会**静默退回未优化版本**。
           // 截断对同一 base 快照是确定性的（重试无用），所以显式中止，不交出错误 PR。
+          let shardBranchesSeen: string[] = [];
           // D18 P3：**重放要跨分片**。片数收缩时（合并掉一片），剩下产物存在别的
           // `imgbot-N` tip 里；只读 `imgbot` 的树会把这些行当“不可达”丢掉（实测丢失 9 张）。
           try {
@@ -1223,6 +1226,7 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
               repo,
               "heads/imgbot",
             );
+            shardBranchesSeen = branches;
             for (const branch of branches) {
               if (!isShardBranch(branch) || branch === "imgbot") continue;
               const sha = await client.getRefCommitSha(
@@ -1288,8 +1292,16 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
 
           // D18：多片路径。按 `maxFilesPerPr` 切片；单片仓继续走下面的旧路径（零变化）。
           // 过滤后仍可能一场空（陈旧缓存行）：此时才是真正的 nochange。
+          const debug = {
+            optimized: optimized.length,
+            replayed: scan.replayed.length,
+            tipFiles: oldTipTree.size,
+            planned: plannedReplays.length,
+            stale: staleReplays.length,
+            branches: shardBranchesSeen,
+          };
           if (optimized.length === 0 && plannedReplays.length === 0) {
-            return { status: "skipped_nochange" as const };
+            return { status: "skipped_nochange" as const, debug };
           }
 
           const shardPlan = planPrShards(
@@ -1506,6 +1518,7 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
               status: "committed" as const,
               commitSha: committedShards[0].commitSha,
               shards: committedShards,
+              debug,
             };
           }
 
@@ -1662,7 +1675,7 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
           }
 
           await patchRun(env, runId, { commit_sha: newCommitSha });
-          return { status: "committed" as const, commitSha: newCommitSha };
+          return { status: "committed" as const, commitSha: newCommitSha, debug };
         },
       );
       commitSha = committed.commitSha ?? null;
