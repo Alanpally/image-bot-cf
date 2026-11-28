@@ -827,8 +827,11 @@ debug 是 `{"optimized":1,"replayed":10,"planned":10,"stale":0,"branches":["imgb
 3. 合并 #22（`4aa651e`）→ 下一轮 `skipped_nochange`、无 PR、`imgbot*` 分支零残留；
 4. 夹具清场（`e24e162`），master 回到干净状态。
 
-**已知残留（不在本次范围）**：合并后 base 里的 blob sha 与缓存 `source_hash` 不匹配，
-已被优化的图会被重新扫描一遍（`images_total` 因此 ~388），个别图能再压更小（041）→ 每次合并
-可能多出一个"只有 1–2 个文件"的 PR。契约不变（严格变小才替换），但噪音可优化：
-扫描时把"entry.sha 命中该 path 的任一 result_hash"当作已优化，或提交后补记一行
-`(path, result_blob_sha)` 的 no-op 缓存。属单 PR 路径，本次不改。
+**已知残留（已被 `e151b85` 修掉，2026-11-28 晚）**：合并后 base 里的 blob sha 与缓存
+`source_hash` 不匹配，已被优化的图会被重新扫描一遍（`images_total` 因此 ~388），个别图能再压
+更小（041）→ 每次合并可能多出一个"只有 1–2 个文件"的 PR。实测那一例是**无损**的再编码
+（4468→4466 bytes，像素 0 差异），所以没有累积降质，但每轮白付一遍全仓重压 + 冒出噪音 PR。
+修法：`scan-tree` 通过 `classifyScanEntry` 多认一种情况——`entry.sha` 命中该 path 任一
+`result_hash` 即判定为"base 已是我们自己的产物"，直接跳过；正/负向缓存行仍优先，所以用户把
+图还原成原图时照常重放。代价：换 codec 或改 `aggressiveCompression` 不再追溯重压已合并的图
+（与"未合并的图源 sha 命中即重放"保持一致，追溯重压应由独立开关承担）。
