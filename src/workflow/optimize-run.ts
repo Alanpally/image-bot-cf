@@ -66,6 +66,7 @@ import { checkPrivateQuota } from "./private-quota";
 import { resolveReplays, scanShardTips } from "./replay-plan";
 import {
   BATCH_SIZE,
+  classifyScanEntry,
   prPayloadOverflowNote,
   sha256Hex,
   splitCommitMessage,
@@ -84,6 +85,7 @@ import {
   tipViolatesGuard,
   withinContainerInputCap,
   withinPrBudget,
+  type CachedRow,
   type OptimizedImage,
 } from "./logic";
 
@@ -213,10 +215,12 @@ interface ScanResult {
   batches: TreeBlob[][];
   /** 参与扫描的图片数（忽略规则过滤后）。 */
   imagesTotal: number;
-  /** 命中 `image_cache` 而跳过的数量（§7.3，含正负向）。 */
+  /** 跳过扫描的数量（缓存命中含正负向 + 已是自己的产物）。 */
   cachedSkipped: number;
   /** 正向缓存命中（已优化且已提交）的统计，进 commit/open-pr 的全量口径。 */
   replayed: ReplayStat[];
+  /** base 里的内容已经是我们自己的产物（合并后）而跳过的数量（§7.3/§14.11）。 */
+  ownArtifactsSkipped: number;
 }
 
 interface SkippedImage {
@@ -898,43 +902,51 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
               "FROM image_cache WHERE installation_id = ? AND repo = ?",
           )
             .bind(installationId, params.repo)
-            .all<{
-              path: string;
-              source_hash: string;
-              result_hash: string | null;
-              source_size: number | null;
-              result_size: number | null;
-            }>();
+            .all<CachedRow>();
+          const rows = cached.results ?? [];
           const seen = new Map(
-            (cached.results ?? []).map((row) => [
-              cacheKey(row.path, row.source_hash),
-              row,
-            ]),
+            rows.map((row) => [cacheKey(row.path, row.source_hash), row]),
           );
+          // §7.3 补充：base 里的内容已经是**我们自己的产物**时也该跳过。
+          // 缓存键不含产物 sha，合并 PR 后这些文件从未命中 → 每次合并都把全仓已优化图
+          // 重压一遍（实测 60 张 ≈ 2 分钟的主要开销），个别还能再省几字节 →
+          // 冒出"只改 1 张图"的 PR。判定见 `classifyScanEntry`。
+          const ownArtifacts = new Map<string, Set<string>>();
+          for (const row of rows) {
+            if (row.result_hash === null) continue;
+            const set = ownArtifacts.get(row.path);
+            if (set) set.add(row.result_hash);
+            else ownArtifacts.set(row.path, new Set([row.result_hash]));
+          }
 
           const pending: TreeBlob[] = [];
           const replayed: ReplayStat[] = [];
+          let ownArtifactsSkipped = 0;
           for (const entry of candidates) {
-            const hit = seen.get(cacheKey(entry.path, entry.sha));
-            if (!hit) {
+            const verdict = classifyScanEntry(
+              entry.sha,
+              seen.get(cacheKey(entry.path, entry.sha)),
+              ownArtifacts.get(entry.path),
+            );
+            if (verdict.kind === "pending") {
               pending.push(entry);
               continue;
             }
-            if (
-              hit.result_hash !== null &&
-              hit.source_size !== null &&
-              hit.result_size !== null
-            ) {
-              replayed.push({
-                path: entry.path,
-                sourceHash: hit.source_hash,
-                resultHash: hit.result_hash,
-                beforeBytes: hit.source_size,
-                afterBytes: hit.result_size,
-                beforeKb: bytesToKb(hit.source_size),
-                afterKb: bytesToKb(hit.result_size),
-              });
+            if (verdict.kind === "own_artifact") {
+              ownArtifactsSkipped += 1;
+              continue;
             }
+            if (verdict.kind === "negative") continue;
+            const hit = verdict.row;
+            replayed.push({
+              path: entry.path,
+              sourceHash: hit.source_hash,
+              resultHash: hit.result_hash,
+              beforeBytes: hit.source_size,
+              afterBytes: hit.result_size,
+              beforeKb: bytesToKb(hit.source_size),
+              afterKb: bytesToKb(hit.result_size),
+            });
           }
           const batches = chunk(pending, BATCH_SIZE);
 
@@ -948,6 +960,7 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
             imagesTotal: candidates.length,
             cachedSkipped: candidates.length - pending.length,
             replayed,
+            ownArtifactsSkipped,
           };
         },
       );

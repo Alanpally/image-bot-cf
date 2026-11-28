@@ -5,6 +5,7 @@
  * 编排/DO 的 I/O 路径不在本文件（需 workerd harness，P2）。
  */
 import { describe, expect, it } from "vitest";
+import { readFileSync } from "node:fs";
 
 import {
   BATCH_SIZE,
@@ -18,6 +19,7 @@ import {
   shouldSkipDisabled,
   shouldSkipPrivateQuota,
   splitOwnerRepo,
+  classifyScanEntry,
   stagingRefForRun,
   sumSizes,
   thresholdGate,
@@ -25,6 +27,7 @@ import {
   withinContainerInputCap,
   withinPrBudget,
   TOTAL_STAT_NAME,
+  type CachedRow,
 } from "../src/workflow/logic";
 import { createPrBody } from "../src/ux/templates";
 
@@ -359,5 +362,69 @@ describe("D16 私有配额运行期闸门（shouldSkipPrivateQuota）", () => {
 
   it("公共仓库不受私有配额约束", () => {
     expect(shouldSkipPrivateQuota(false, true, 99, 0)).toBe(false);
+  });
+});
+
+describe("扫描判定（§7.3：源缓存 / 负向缓存 / 自己的产物）", () => {
+  const row = (over: Partial<CachedRow> = {}): CachedRow => ({
+    path: "img/a.png",
+    source_hash: "orig-a",
+    result_hash: "opt-a",
+    source_size: 4096,
+    result_size: 1024,
+    ...over,
+  });
+
+  it("没有任何缓存行、也不是产物 → 交给 optimize-batch", () => {
+    expect(classifyScanEntry("blob-a", undefined, undefined)).toEqual({
+      kind: "pending",
+    });
+  });
+
+  it("源 sha 命中正向行 → 重放（带统计）", () => {
+    const hit = row();
+    expect(classifyScanEntry("orig-a", hit, undefined)).toEqual({
+      kind: "replay",
+      row: hit,
+    });
+  });
+
+  it("源 sha 命中负向行 → 跳过（确定性 not_smaller）", () => {
+    expect(
+      classifyScanEntry("orig-a", row({ result_hash: null, result_size: null }), undefined),
+    ).toEqual({ kind: "negative" });
+  });
+
+  it("合并后：base 的 sha 就是我们的产物 → own_artifact（不重压、不开 PR）", () => {
+    // 缓存里没有 (path, 产物 sha) 这行 —— 这正是每次合并后重压全仓的来源。
+    expect(
+      classifyScanEntry("opt-a", undefined, new Set(["opt-a"])),
+    ).toEqual({ kind: "own_artifact" });
+  });
+
+  it("产物集合按 path 隔离：别的文件同内容不算", () => {
+    expect(classifyScanEntry("opt-b", undefined, new Set(["opt-a"]))).toEqual({
+      kind: "pending",
+    });
+  });
+
+  it("源行优先：源 sha 命中时不会被产物判定吞掉", () => {
+    // 用户把文件还原成原图 → 仍是重放，不是 own_artifact。
+    expect(
+      classifyScanEntry("orig-a", row(), new Set(["opt-a"])),
+    ).toMatchObject({ kind: "replay" });
+  });
+});
+
+describe("scan-tree 接线（§7.3 / §14.11）", () => {
+  const workflow = readFileSync("src/workflow/optimize-run.ts", "utf8");
+
+  it("扫描用 classifyScanEntry 判定，并建立自己的产物集合", () => {
+    const scanAt = workflow.indexOf('"scan-tree"');
+    const commitAt = workflow.indexOf('"commit"');
+    expect(scanAt).toBeGreaterThan(-1);
+    const scan = workflow.slice(scanAt, commitAt);
+    expect(scan).toContain("classifyScanEntry(");
+    expect(scan).toContain("ownArtifacts");
   });
 });

@@ -263,6 +263,79 @@ export function prPayloadOverflowNote(
 }
 
 /* -------------------------------------------------------------------------- */
+/* §7.3 扫描判定                                                               */
+/* -------------------------------------------------------------------------- */
+
+/** `image_cache` 行（扫描判定只需要这几列）。 */
+export interface CachedRow {
+  path: string;
+  source_hash: string;
+  result_hash: string | null;
+  source_size: number | null;
+  result_size: number | null;
+}
+
+/** 正向行：三列齐全（`classifyScanEntry` 已校验，消费方不必再判空）。 */
+export interface PositiveCachedRow extends CachedRow {
+  result_hash: string;
+  source_size: number;
+  result_size: number;
+}
+
+/** 一条树条目在扫描后的归属。 */
+export type ScanVerdict =
+  /** 从没优化过 → 进 optimize-batch。 */
+  | { kind: "pending" }
+  /** 正向缓存命中：产物在某个 `imgbot*` tip 里，进重放。 */
+  | { kind: "replay"; row: PositiveCachedRow }
+  /** 负向缓存命中（`not_smaller` / `decode_failed`）：确定性结论，跳过。 */
+  | { kind: "negative" }
+  /**
+   * base 里的内容**已经是我们自己的产物**（合并 PR 后的正常状态）：跳过。
+   *
+   * 缓存键是 `(path, source_hash)`，合并后被优化文件在 base 里的 blob sha 从没当过
+   * source → 未命中 → 会被当成"没优化过"整套重压一遍；每轮还可能有几字节收益 →
+   * 冒出一个"只改 1 张图"的 PR。这一判定把这种自产自销挡在入口。
+   */
+  | { kind: "own_artifact" };
+
+/**
+ * 判定一条树条目怎么处理（纯函数，`scan-tree` 步的唯一决策点）。
+ *
+ * 顺序即契约：
+ * 1. `(path, source_hash)` 命中且 `result_hash` 齐全 → 重放；
+ * 2. `(path, source_hash)` 命中且是负向行 → 跳过（确定性"不会更小"）；
+ * 3. 没命中，但 `entrySha` 等于该 path 任一历史 `result_hash` → 自己的产物，跳过；
+ * 4. 其余 → 交给 optimize-batch。
+ */
+export function classifyScanEntry(
+  entrySha: string,
+  sourceRow: CachedRow | undefined,
+  ownArtifacts: ReadonlySet<string> | undefined,
+): ScanVerdict {
+  if (sourceRow) {
+    if (
+      sourceRow.result_hash !== null &&
+      sourceRow.source_size !== null &&
+      sourceRow.result_size !== null
+    ) {
+      return {
+        kind: "replay",
+        row: {
+          ...sourceRow,
+          result_hash: sourceRow.result_hash,
+          source_size: sourceRow.source_size,
+          result_size: sourceRow.result_size,
+        },
+      };
+    }
+    return { kind: "negative" };
+  }
+  if (ownArtifacts?.has(entrySha)) return { kind: "own_artifact" };
+  return { kind: "pending" };
+}
+
+/* -------------------------------------------------------------------------- */
 /* D18/D19：巨仓分批 PR 的切片                                                 */
 /* -------------------------------------------------------------------------- */
 
