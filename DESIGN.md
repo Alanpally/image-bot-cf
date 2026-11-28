@@ -811,6 +811,16 @@ debug 是 `{"optimized":1,"replayed":10,"planned":10,"stale":0,"branches":["imgb
 顺带的护栏：分片 tip 树被截断（§9-R10）时与 base 树截断同等处理——有丢行就 `failed`，
 不删缓存行。
 
+> ⚠️ **②是错的，已被真仓打回**：分片分支的树是"该分支创建时的 base + 本片 commit"，所以
+> 外片路径在这棵树里是**更旧的 base 版本**，可能是未优化的原图。"与 base 不同"证明不了
+> "是我们的产物"——第一版修复在 PR #25 上把 `04x.png` 从 4468B 的产物回滚成 33939B 的原图。
+
+**最终判据（现行实现）**：候选 blob 必须同时满足
+① `≠ base 里的内容`；② 属于该 path 的**记账产物集合**（`image_cache` 全部 `result_hash`）；
+③ 字节数与缓存行 `afterBytes` 一致（两处都已知时）。任一不满足 → 陈旧行（删行 + 下一轮从
+base 重新优化），**绝不拿原图凑数**。实测坑：一条损坏的缓存行（`result_hash` 指向原图）能让
+② 通过，只靠 ③ 的大小交叉校验才拦得住。
+
 **可测性**：`commit` 步骤用的 GitHub client 抽成 `ReplayGithub`（4 个方法），
 `scanShardTips` / `resolveReplays` 由 `tests/replay-shards.test.ts` 用假 client 覆盖
 （8 条：跨片解析、单片回归、陈旧行、历史指纹回落、合并后再规划收敛）。
@@ -826,6 +836,19 @@ debug 是 `{"optimized":1,"replayed":10,"planned":10,"stale":0,"branches":["imgb
    `imgbot-2`/PR #21 被对账关闭并删分支；
 3. 合并 #22（`4aa651e`）→ 下一轮 `skipped_nochange`、无 PR、`imgbot*` 分支零残留；
 4. 夹具清场（`e24e162`），master 回到干净状态。
+
+**真仓验证（第二轮，修复"回滚"回归后 2026-11-28 23:1x–23:3x）**：
+
+1. 清场后重推同批夹具（字节相同 → blob sha 相同）→ 第一轮 run 只做陈旧行清理（`stale:60`，
+   `planned:0`，不交空 PR）；再触发一次 → 优化 10 张（041–050 早已是 base 里的产物，
+   被 own-artifact 规则正确跳过）→ PR #26 **恰好 10 个文件**（051–060，逐个与 base 不同），
+   **041 不在里面**；
+2. 合并 #26 → 下一轮 `skipped_nochange`、`images_optimized:0`、无 PR、`imgbot*` 零残留；
+   041 也没有再被"二次压缩"出一个 2 字节 PR；
+3. 夹具清场，master 无 `shard-fixture/`。
+
+**own-artifact 规则（`e151b85`）依据的测量**：那次"多出来的 2 字节文件"是 `041.png` 4468→4466，
+解码后像素 0 差异（504000 个通道值全等）——无损再编码，没有累积降质；但每轮白付一遍全仓重压。
 
 **已知残留（已被 `e151b85` 修掉，2026-11-28 晚）**：合并后 base 里的 blob sha 与缓存
 `source_hash` 不匹配，已被优化的图会被重新扫描一遍（`images_total` 因此 ~388），个别图能再压
