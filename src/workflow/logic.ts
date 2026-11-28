@@ -198,6 +198,22 @@ export function tipViolatesGuard(
 }
 
 /**
+ * R9（2026-11-28）：base 是否已过期。
+ *
+ * push 事件的 `base_sha` 来自 payload（`after`）。GitHub 手动 Redeliver 旧事件、或乱序
+ * 投递会让它落后于默认分支当前 head；此时若照常提交，`imgbot` 分支会建在旧树上，PR
+ * 相对新 master 就是一次**回滚**。宁可跳过，交给后到的事件或定时任务。
+ *
+ * 两个 sha 都已知且不相等才算过期；null/空 = 无法判定，不拦截（保守放行）。
+ */
+export function isStaleBase(
+  baseSha: string | null | undefined,
+  headSha: string | null | undefined,
+): boolean {
+  return Boolean(baseSha) && Boolean(headSha) && baseSha !== headSha;
+}
+
+/**
  * 超大图兜底闸门（§6.3）：字节数 ≤40MB 才值得送容器。
  *
  * dispatch 的 15MB 守卫只说明"WASM 跑不动"，不代表"容器能跑"：40MB 是容器侧的硬上限

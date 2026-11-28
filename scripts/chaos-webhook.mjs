@@ -11,9 +11,12 @@
  *                                       但不得开出第二个 PR）
  *   D. 签名错误的 D3                  → 401 `unauthorized`（fail-closed，且不落 deliveries）
  *
+ * 另有 `CHAOS_MODE=stale`（R9 后半 · 乱序/重投旧事件）：把 `after` 指向**上一个 commit**，
+ * 期望 run 以 `skipped_guard` + `error=stale_base` 收尾，且不建/不动 `imgbot` 分支。
+ *
  * **会触发真实 run**（每次都会扫一遍仓库，缓存命中则 `skipped_nochange`）。默认目标是
  * `AlanVane/org-notes`，可用 `CHAOS_REPO=owner/name`、`CHAOS_INSTALLATION_ID=…` 覆盖；
- * payload 只声明 `.imgbotconfig` 变更、`after` 指向当前 head，不产生新提交。
+ * payload 只声明 `.imgbotconfig` 变更、`after` 指向目标 commit，不产生新提交。
  *
  * 从不打印私钥/secret；只在最后打印三个 delivery id 供对账。
  */
@@ -73,15 +76,25 @@ async function gh(method, path, token) {
   return text ? JSON.parse(text) : null;
 }
 
+const MODE = process.env.CHAOS_MODE ?? "duplicate";
+
 const { token } = await gh("POST", `/app/installations/${INSTALLATION_ID}/access_tokens`);
 const ref = await gh("GET", `/repos/${OWNER}/${REPO}/git/ref/heads/master`, token);
 const headSha = ref?.object?.sha;
 if (!headSha) throw new Error("cannot resolve head sha");
 
+// stale 模式：取上一个 commit 当 `after`（= 旧事件的 base_sha）。
+let afterSha = headSha;
+if (MODE === "stale") {
+  const commits = await gh("GET", `/repos/${OWNER}/${REPO}/commits?per_page=2`, token);
+  afterSha = commits?.[1]?.sha;
+  if (!afterSha) throw new Error("no older commit found");
+}
+
 const payload = {
   ref: "refs/heads/master",
-  before: headSha,
-  after: headSha,
+  before: afterSha,
+  after: afterSha,
   created: false,
   deleted: false,
   forced: false,
@@ -116,14 +129,21 @@ async function deliver(label, deliveryId, signature) {
   return { status: res.status, text };
 }
 
-console.log(`target=${OWNER}/${REPO} head=${headSha}`);
-const d1 = randomUUID();
-const d2 = randomUUID();
-const d3 = randomUUID();
+console.log(`mode=${MODE} target=${OWNER}/${REPO} head=${headSha} after=${afterSha}`);
 
-await deliver("A first-delivery          ", d1, goodSig);
-await deliver("B same-delivery-again     ", d1, goodSig);
-await deliver("C new-delivery-same-payload", d2, goodSig);
-await deliver("D bad-signature           ", d3, "sha256=" + "0".repeat(64));
+if (MODE === "stale") {
+  const d = randomUUID();
+  await deliver("S stale-base", d, goodSig);
+  console.log(JSON.stringify({ mode: MODE, delivery: d, afterSha, headSha }));
+} else {
+  const d1 = randomUUID();
+  const d2 = randomUUID();
+  const d3 = randomUUID();
 
-console.log(JSON.stringify({ d1, d2, d3 }));
+  await deliver("A first-delivery          ", d1, goodSig);
+  await deliver("B same-delivery-again     ", d1, goodSig);
+  await deliver("C new-delivery-same-payload", d2, goodSig);
+  await deliver("D bad-signature           ", d3, "sha256=" + "0".repeat(64));
+
+  console.log(JSON.stringify({ d1, d2, d3 }));
+}

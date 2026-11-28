@@ -72,6 +72,7 @@ import {
   buildImageStats,
   bytesToKb,
   chunk,
+  isStaleBase,
   shouldAbortForTruncatedReplays,
   shouldSkipDisabled,
   splitOwnerRepo,
@@ -240,6 +241,8 @@ interface CommitResult {
     | "committed"
     | "skipped_nochange"
     | "skipped_threshold"
+    /** R9：base 落后于默认分支 head（乱序/重投旧事件），拒绝提交。 */
+    | "skipped_guard"
     | "aborted"
     /** 显式失败（负载超预算 / 截断树丢重放）：已 `patchRun` failed，不再抛错重试。 */
     | "failed";
@@ -1089,6 +1092,25 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
         STEP_CONFIG.commit,
         async () => {
           await this.heartbeat(runId, installationId, params.repo);
+
+          // R9（2026-11-28）：**过期 base 守卫**。push 的 base_sha 来自 payload；
+          // Redeliver 旧事件或乱序投递会把它钉在旧 commit 上 —— 照常提交会让 imgbot
+          // 分支建在旧树上，PR 相对新 master 就是一次回滚。宁可跳过，交给后到的事件
+          // 或 03:00 的定时任务（判据见 `isStaleBase`）。
+          const { client } = await githubContext(env, installationId);
+          const headNow = await client.getRefCommitSha(
+            owner,
+            repo,
+            loaded.baseRef,
+          );
+          if (isStaleBase(loaded.baseSha, headNow)) {
+            await patchRun(env, runId, {
+              state: "skipped_guard",
+              error: "stale_base",
+            });
+            return { status: "skipped_guard" as const };
+          }
+
           const summary = sumSizes(optimized);
 
           await patchRun(env, runId, {
@@ -1125,8 +1147,6 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
 
           // §2.2：commit message 逐字用模板（含 `*Total` 与 Signed-off-by 原样行，D6）
           const message = createCommitMessage(fullResults);
-
-          const { client } = await githubContext(env, installationId);
 
           // §2.1 人类改动中止：imgbot 分支 tip 非 bot 所为 → 中止（对照原版守卫）。
           // 同时确定提交父节点与其树（差分基线）；分支缺失则首建于 base。

@@ -260,6 +260,7 @@ Containers(beta): sharp/image_optim 处理 ≥8MP/15MB 大图 + GIF 1:1 兜底
 ```
 queued → scanning → optimizing → committing → pr_open
    │          │           │            │           └─(合并后)→ merged_cleanup → done
+   │          │           │            ├─(base 过期: 乱序/重投旧事件)→ skipped_guard(stale_base)
    │          │           │            └─(不足阈值)→ skipped_threshold → done
    │          │           └─(无优化结果)→ skipped_nochange → done
    │          └─(人类改过 imgbot)→ aborted_by_human
@@ -513,7 +514,7 @@ CREATE TABLE settings (                  -- 仪表盘/手动覆盖项（分支�
 | R6  | wasm 编解码与原版二进制压缩率不完全一致                                                                                                                                                                   | 数字略有出入（契约不变） | 明示"变小才替换"；基准回归集对比                                           | 建 20 图基准集记录前后对比           |
 | R7  | ~~GPL 编解码（gifsicle GPL-2、libimagequant GPL-3）传染性~~ **已定案（2026-11-17）**：Worker bundle 零 copyleft（gifenc/omggif（MIT）顶替、pngquant 不采用）；gifsicle 仅容器独立进程（mere aggregation） | ~~开源合规~~             | LICENSES.md §3 决策记录 + THIRD_PARTY_NOTICES.md                           | 发布前清单已闭环（LICENSES.md §4，2026-11-28 复查） |
 | R8  | `ignoredFiles` glob→regex 等价性                                                                                                                                                                          | 配置行为不一致           | 用原版 `Test/` 夹具移植测试向量                                            | 单测对拍                             |
-| R9  | webhook 投递重复/乱序                                                                                                                                                                                     | 重复 PR                  | `deliveries` 去重 + run 幂等 + DO 锁                                       | 双投递/伪造签名已实测（2026-11-28，`scripts/chaos-webhook.mjs`：202/`duplicate:true`/401，runs +2、pulls 不变）；乱序 push 未测 |
+| R9  | webhook 投递重复/乱序                                                                                                                                                                                     | 重复 PR                  | `deliveries` 去重 + run 幂等 + DO 锁                                       | 三方实测（2026-11-28，`scripts/chaos-webhook.mjs`）：双投递 202/`duplicate:true`；伪造签名 401；乱序（base 落后 head）→ `skipped_guard`/`stale_base`，不建 imgbot 分支、不开 PR |
 | R10 | 巨型 mono-repo tree `truncated`                                                                                                                                                                           | 扫描不全                 | 检测 truncated → 分目录递归                                                | 夹具仓模拟                           |
 
 ---
