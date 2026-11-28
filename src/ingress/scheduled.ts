@@ -517,29 +517,62 @@ async function recoverRepoPr(
   if (!split) return;
   const { owner, repo } = split;
 
-  // ① `heads/imgbot` 必须存在；404 即无事可做。
+  // D18 P3：分片后可能有多个 `imgbot*` 分支，逐个补 PR。
+  for (const branch of await listImgbotBranches(token, owner, repo)) {
+    await recoverBranchPr(token, entry, owner, repo, branch);
+  }
+}
+
+/** 列出该仓库的 `imgbot` / `imgbot-<n>` 分支（裸分支名）。 */
+async function listImgbotBranches(
+  token: string,
+  owner: string,
+  repo: string,
+): Promise<string[]> {
+  const res = await requestOrNull(
+    token,
+    repoPath(owner, repo, "/git/matching-refs/heads/imgbot"),
+  );
+  if (!res || !Array.isArray(res.body)) return [];
+  return (res.body as Array<{ ref?: unknown }>)
+    .map((item) =>
+      typeof item?.ref === "string"
+        ? item.ref.replace(/^refs\/heads\//, "")
+        : "",
+    )
+    .filter((name) => /^imgbot(-\d+)?$/.test(name));
+}
+
+async function recoverBranchPr(
+  token: string,
+  entry: { repo: string; defaultBranch: string | null },
+  owner: string,
+  repo: string,
+  branch: string,
+): Promise<void> {
+  // ① 分支必须存在；404 即无事可做。
   const refRes = await requestOrNull(
     token,
-    repoPath(owner, repo, `/git/ref/heads/${IMBOT_BRANCH}`),
+    repoPath(owner, repo, `/git/ref/heads/${branch}`),
   );
   if (!refRes) return;
 
-  // ② 已有 head=imgbot 的 open PR → 不重复开。
+  // ② 已有该 head 的 open PR → 不重复开。
   const openPulls = await listPulls(token, owner, repo, {
     state: "open",
-    head: `${owner}:${IMBOT_BRANCH}`,
+    head: `${owner}:${branch}`,
     per_page: "1",
   });
   if (openPulls.length > 0) return;
 
   // ③ tip 作者必须是 bot（人类动过的分支不碰，§2.1）。
-  const tip = await fetchTipCommit(token, owner, repo, IMBOT_BRANCH);
+  const tip = await fetchTipCommit(token, owner, repo, branch);
   if (!tip) return;
 
   // ④ 分支比最近一次 closed PR 旧 → 不重建（原版语义）。
   const closedPulls = await listPulls(token, owner, repo, {
     state: "closed",
-    head: `${owner}:${IMBOT_BRANCH}`,
+    head: `${owner}:${branch}`,
     sort: "updated",
     direction: "desc",
     per_page: "1",
@@ -580,7 +613,7 @@ async function recoverRepoPr(
     body: JSON.stringify({
       title: content.title,
       body: content.body,
-      head: IMBOT_BRANCH,
+      head: branch,
       base: baseRef,
     }),
   });

@@ -73,6 +73,7 @@ import {
   chunk,
   isStaleBase,
   planPrShards,
+  planShardReconcile,
   shouldAbortForTruncatedReplays,
   shouldSkipDisabled,
   splitOwnerRepo,
@@ -689,6 +690,8 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
     let imagesTotal = 0;
     let optimized: OptimizedImage[] = [];
     let commitSha: string | null = null;
+    /** D18 P3：本轮保留的分片分支（对账用）；空 = 本轮没有要留的片。 */
+    let plannedBranches: string[] = [];
     // 确定赋值：load-config 步成功后才有值；失败路径 cleanup 里用 `loaded?.` 安全访问
     let loaded!: LoadConfigResult;
 
@@ -1580,6 +1583,11 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
         },
       );
       commitSha = committed.commitSha ?? null;
+      plannedBranches = committed.shards
+        ? committed.shards.map((shard) => shard.branch)
+        : committed.status === "committed"
+          ? ["imgbot"]
+          : [];
 
       /* ---------------------------------------------------------------- */
       /* ⑥ open-pr：建/更新 PR（模板逐字复刻）→ D1 pulls 记账              */
@@ -1713,6 +1721,57 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
       await step.do("cleanup", STEP_CONFIG.cleanup, async () => {
         await this.heartbeat(runId, installationId, params.repo);
         await deleteStagingPrefix(env, runId);
+
+        // D18 P3（方案 A）：分片对账。失败不影响 run —— 下一轮会再来。
+        if (!failure && (terminalState === "pr_open" || terminalState === "skipped_nochange")) {
+          try {
+            const { client } = await githubContext(env, installationId);
+            const existingBranches = await client.listRefsWithPrefix(
+              owner,
+              repo,
+              "heads/imgbot",
+            );
+            const reconcile = planShardReconcile(existingBranches, plannedBranches);
+            for (const branch of reconcile.remove) {
+              const open = await client.findOpenPullByHead(
+                owner,
+                repo,
+                `heads/${branch}`,
+              );
+              if (open) {
+                await client
+                  .closePull(owner, repo, open.number)
+                  .catch(() => {});
+                // 记账同步：仪表盘不该继续显示“开着”
+                await env.DB.prepare(
+                  "UPDATE pulls SET state = 'closed', closed_at = ? " +
+                    "WHERE installation_id = ? AND repo = ? AND pr_number = ?",
+                )
+                  .bind(
+                    new Date().toISOString(),
+                    installationId,
+                    params.repo,
+                    open.number,
+                  )
+                  .run()
+                  .catch(() => {});
+              }
+              await client
+                .deleteRef(owner, repo, `heads/${branch}`)
+                .catch(() => {});
+            }
+            if (reconcile.remove.length > 0) {
+              console.log(
+                `[OptimizeRun] ${params.repo}: reconciled away ${reconcile.remove.join(", ")}`,
+              );
+            }
+          } catch (error) {
+            console.warn(
+              `[OptimizeRun] ${params.repo}: shard reconcile failed`,
+              error,
+            );
+          }
+        }
 
         const summary = sumSizes(optimized);
         const patch: RunPatch = {

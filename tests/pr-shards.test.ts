@@ -23,6 +23,7 @@ import {
   estimatePrBodyChars,
   isShardBranch,
   planPrShards,
+  planShardReconcile,
   shardBranch,
   shardForPullRequests,
 } from "../src/workflow/logic";
@@ -189,5 +190,34 @@ describe("workflow 接线（D18 P2）", () => {
     const openPr = workflow.slice(openPrAt);
     expect(openPr).toContain("shards && shards.length > 1");
     expect(openPr).toContain("findOpenPullByHead");
+  });
+});
+
+describe("分片对账（D18 P3 · 方案 A）", () => {
+  it("计划内保留、计划外清除，且不碰非分片分支", () => {
+    expect(
+      planShardReconcile(
+        ["imgbot", "imgbot-2", "imgbot-3", "feature/x", "imgbot-staging-1"],
+        ["imgbot", "imgbot-2"],
+      ),
+    ).toEqual({ keep: ["imgbot", "imgbot-2"], remove: ["imgbot-3"] });
+  });
+
+  it("所有片都合并完 → 全部清除（本轮没有要留的片）", () => {
+    expect(planShardReconcile(["imgbot", "imgbot-2"], []).remove).toEqual([
+      "imgbot",
+      "imgbot-2",
+    ]);
+  });
+
+  it("仓库里没有分片分支 → 无事可做", () => {
+    expect(planShardReconcile([], ["imgbot"]).remove).toEqual([]);
+  });
+
+  it("cleanup 步骤确实调用对账（接线断言）", () => {
+    const workflow = readFileSync("src/workflow/optimize-run.ts", "utf8");
+    const cleanupAt = workflow.indexOf('step.do("cleanup"');
+    expect(cleanupAt).toBeGreaterThan(-1);
+    expect(workflow.slice(cleanupAt)).toContain("planShardReconcile(");
   });
 });

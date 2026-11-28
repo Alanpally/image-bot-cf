@@ -714,4 +714,40 @@ export class GitDataClient {
     });
     return { number };
   }
+
+  /** 关闭 PR（分片对账用：该片已无内容）。 */
+  async closePull(
+    owner: string,
+    repo: string,
+    number: number,
+  ): Promise<{ number: number }> {
+    await this.request("PATCH", repoPath(owner, repo, `/pulls/${number}`), {
+      body: { state: "closed" },
+    });
+    return { number };
+  }
+
+  /**
+   * 列出以某前缀开头的 ref（返回**裸分支名**，如 `imgbot-2`）。
+   *
+   * D18 P3：分片对账要枚举 `imgbot*`，不能只查一个固定名字。
+   */
+  async listRefsWithPrefix(
+    owner: string,
+    repo: string,
+    prefix: string,
+  ): Promise<string[]> {
+    const out = await this.request(
+      "GET",
+      repoPath(owner, repo, `/git/matching-refs/${prefix}`),
+    );
+    const list = Array.isArray(out.body) ? out.body : [];
+    return list
+      .map((item) =>
+        typeof (item as { ref?: unknown })?.ref === "string"
+          ? (item as { ref: string }).ref.replace(/^refs\/heads\//, "")
+          : "",
+      )
+      .filter((name) => name.length > 0);
+  }
 }

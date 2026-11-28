@@ -19,7 +19,7 @@
 - [x] commit message / PR body / 分支名 / PR 标题**逐字复刻**（§2.2）
 - [x] `minKBReduced` 阈值（默认 10，≤0 表示无阈值）
 - [x] `.imgbotconfig` 全字段：`schedule` / `ignoredFiles` / `aggressiveCompression` / `compressWiki` / `minKBReduced` / `prTitle` / `prBody`
-- [x] 合并 PR（merge 或 squash，≤2 commits）后自动删除 `imgbot` 分支
+- [x] 合并 PR（merge 或 squash，≤2 commits）后删除对应分支：由下一轮 run 的分片对账完成（D18 P3；事件的 commit message 分不出是哪一片）
 - [x] 人类 push 到 `imgbot` 分支 → 中止运行（"branch has been modified by the user"）
 - [x] 人类改坏 `imgbot` 分支后卡死 → 定时巡检恢复 PR（原版 30 分钟毒队列巡检）
 - [x] `schedule: daily|weekly|monthly` 定期重优化
@@ -762,12 +762,13 @@ A 的“够用”没有依据）；② 接受 `imgbot-2` 这类分支与多个 P
 | ---- | -------------------------------------------------------------------------- | ----------------------------------------------------------- |
 | P1   | 分片计算：按（≤`maxFilesPerPr` 图 且 正文 ≤60k 字符）切分 `optimized + plannedReplays`，路径序稳定 | 单测覆盖长路径提前切片、恰好边界、单片小仓行为不变（✅ 2026-11-28） |
 | P2   | commit/open-pr 循环：每片 `base + 单 commit`，分支 `imgbot`/`imgbot-2`…，重放从各片 tip 树合并查找 | 代码已落地（2026-11-28，✅ 单测 + 接线断言）；**真仓 800 图验证待做**，且 P3 完成前不部署 |
-| P3   | 收尾按片：`pulls` 主键含分支、合并删对应分支、巡检扫多分支、仪表盘多行     | 合并其一 → 只删该分支，另一 PR 不受影响，巡检不复活已合并片 |
+| P3   | 对账（方案 A）：每轮列 `imgbot*` 分支与本轮计划比对，计划外的关 PR + 删分支；webhook 不再盲删；巡检按 `imgbot(-n)?` 逐分支补 PR | 单测 4 条 + 接线断言（✅ 2026-11-28）；真仓验证仍待做                                     |
 | P4   | 文案：`/docs/`、README、listing（“可能开多个 PR”）                         | 三处口径一致，与新阈值一致                                  |
 
-**已知缺口（P3 未完成前不部署）**：合并某一分片 PR 后，`imgbot-N` 分支不会被删
-（web 合并判定只看 commit message，分不出是哪一片），且片数缩水后旧片不会自动关 PR ——
-这两条都在 P3，必须先于上线。
+**P3 之后的收尾语义**：合并不再触发“盲删 imgbot”；改由下一轮 run 在 cleanup 里对账——
+列 `imgbot*` 分支、与本轮计划比对，计划外的关 PR + 删分支。合并 push 本身会触发一轮 run
+（PR 内容都是图片），因此对账紧随合并发生；事件丢失/手动关 PR 也会在下一轮收敛。
+**尚未部署**：多片路径还没有真仓跑过（需要 >200 张待优化图片的夹具）。
 
 **回滚**：P1/P2 落地后若真仓表现不佳，可用 env 开关退回“单片 + `skipped_payload`”；
 `pulls` 多出的行和已开的多 PR 可人工关闭，不需要回滚数据。

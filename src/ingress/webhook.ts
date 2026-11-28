@@ -19,11 +19,7 @@ import {
   verifyWebhookSignature,
 } from "../github/webhook";
 import {
-  IMBOT_BRANCH,
-  getWebMergeTarget,
-  isDefaultWebMerge,
   mapEventToRuns,
-  type WebMergeTarget,
 } from "./events";
 
 const SIGNATURE_HEADER = "x-hub-signature-256";
@@ -108,20 +104,9 @@ export async function handleWebhook(
 
     if (!event) return json({ ok: true, queued: 0 }, 202);
 
-    // ⑤ 合并删分支（§2.1）：202 应答后异步执行，失败只记日志。
-    if (event === "push" && isDefaultWebMerge(payload)) {
-      const target = getWebMergeTarget(payload);
-      if (target) {
-        const task = deleteImgbotBranch(env, target).catch((error) => {
-          console.error(
-            `webhook: failed to delete refs/heads/${IMBOT_BRANCH} for ${target.repo}`,
-            error,
-          );
-        });
-        if (ctx) ctx.waitUntil(task);
-        else void task;
-      }
-    }
+    // ⑤ 合并删分支：交给下一轮 run 的**分片对账**（D18 P3）。
+    // 分片下 commit message 都一样，事件里也没有分支名（squash 会拍平历史），
+    // 因此不再在这里盲删 `imgbot` —— 盲删会误伤其它分片的 PR。
 
     return json({ ok: true, queued: descriptors.length }, 202);
   } catch (error) {
@@ -236,38 +221,3 @@ function asId(value: unknown): number | null {
       : null;
 }
 
-/**
- * 删除 `refs/heads/imgbot`（§2.1 合并后清理）。
- * 404 静默（可能已删/已被 webhook 重投），其余失败抛给调用方的 catch。
- */
-async function deleteImgbotBranch(
-  env: Env,
-  target: WebMergeTarget,
-): Promise<void> {
-  const slash = target.repo.indexOf("/");
-  if (slash <= 0 || slash === target.repo.length - 1) return;
-  const owner = target.repo.slice(0, slash);
-  const repo = target.repo.slice(slash + 1);
-
-  const { token } = await getInstallationToken({
-    installationId: target.installationId,
-    appId: env.GITHUB_APP_ID,
-    privateKeyPem: env.GITHUB_PRIVATE_KEY,
-  });
-
-  const res = await githubRequest({
-    token,
-    path:
-      `/repos/${encodeURIComponent(owner)}/` +
-      `${encodeURIComponent(repo)}/git/refs/heads/${IMBOT_BRANCH}`,
-    init: { method: "DELETE" },
-  });
-
-  // 404：分支已不存在（重复投递/已清理），视为成功。
-  if (res.status === 404) return;
-  if (!res.ok) {
-    throw new Error(
-      `GitHub DELETE refs/heads/${IMBOT_BRANCH} for ${target.repo} failed: ${res.status}`,
-    );
-  }
-}

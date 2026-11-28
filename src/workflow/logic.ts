@@ -433,3 +433,36 @@ export function splitCommitMessage(message: string): {
     body: message.slice(idx + 1).replace(/^\n+|\n+$/g, ""),
   };
 }
+
+/* -------------------------------------------------------------------------- */
+/* D18 P3：分片分支对账                                                        */
+/* -------------------------------------------------------------------------- */
+
+export interface ShardReconcilePlan {
+  /** 本轮计划内、要保留的分支。 */
+  keep: string[];
+  /** 仓库里多出来的旧分片分支：关 PR + 删分支。 */
+  remove: string[];
+}
+
+/**
+ * 分片分支对账（D18 P3 · 方案 A）。
+ *
+ * 不去猜“刚才合并了哪一片”（squash 合并会把分支历史拍平，事件里也没有分支名），
+ * 而是每轮拿仓库现状和本轮计划对一遍：
+ *   - 计划内 → 保留；
+ *   - 计划外 → 关 PR + 删分支（这一片已经没有内容了）。
+ *
+ * 幂等：事件丢失、用户手动关 PR、部署期间漏事件，下一轮都会收敛。
+ * 只会处理 `imgbot` / `imgbot-<n>`，其它分支一律不碰。
+ */
+export function planShardReconcile(
+  existing: readonly string[],
+  planned: readonly string[],
+): ShardReconcilePlan {
+  const shardBranches = existing.filter(isShardBranch);
+  return {
+    keep: shardBranches.filter((branch) => planned.includes(branch)),
+    remove: shardBranches.filter((branch) => !planned.includes(branch)),
+  };
+}
