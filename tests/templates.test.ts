@@ -5,6 +5,7 @@ import {
   createPrBody,
   createPrTitle,
   DEFAULT_PR_TITLE,
+  SKIPS_TAG,
   DOCS_URL,
   EMPTY_BODY_MESSAGE,
   formatN0,
@@ -14,6 +15,7 @@ import {
   MARKETPLACE_URL,
   parseCommitMessage,
   parseStats,
+  renderSkipReportBody,
   REPO_URL,
   roundHalfToEven,
   SIGN_OFF,
@@ -374,5 +376,111 @@ describe("Stats.ParseStats（commit body → ImageStat[]）", () => {
 
   it("脏数据返回 null", () => {
     expect(parseStats("[ImgBot] Optimize images\n\nnope")).toBeNull();
+  });
+});
+
+describe("PR body「未优化」披露（§2.2 D20）", () => {
+  const stats: ImageStat[] = [
+    { name: "Total", before: "200.00kb", after: "100.00kb", percent: 50 },
+    { name: "a.png", before: "200.00kb", after: "100.00kb", percent: 50 },
+  ];
+  const summary = {
+    entries: [
+      {
+        path: "wallpaper/big.jpg",
+        reason: "too_large" as const,
+        sizeBytes: 15 * 1024 * 1024,
+      },
+      {
+        path: "wallpaper/noise.png",
+        reason: "out_of_memory" as const,
+        sizeBytes: 7_300_000,
+      },
+    ],
+    omitted: 3,
+    noGain: 4,
+    deferred: 2,
+    beyondScanCap: 1,
+  };
+
+  it("无跳过：正文与不带折叠段时逐字一致", () => {
+    const plain = createPrBody(stats);
+    expect(createPrBody(stats, undefined, { skips: null })).toBe(plain);
+    expect(plain).not.toContain("Not optimized");
+  });
+
+  it("有跳过：明细表后展开折叠段，异常项逐条 + 计数", () => {
+    const body = createPrBody(stats, undefined, { skips: summary });
+    expect(body).toContain("Not optimized: 12 images");
+    expect(body).toContain(
+      "| wallpaper/big.jpg | too large for the inline optimizer (over 8 MP or 15 MB) | 15.0 MB |",
+    );
+    expect(body).toContain(
+      "| wallpaper/noise.png | exceeded the Worker memory limit | 7.0 MB |",
+    );
+    expect(body).toContain("…and 3 more not shown.");
+    expect(body).toContain("4 images are already as small as we can make them.");
+    expect(body).toContain("2 images are deferred to a later run");
+    expect(body).toContain("1 image was beyond the scan cap");
+    // 折叠段在明细表之后、页脚之前
+    expect(body.indexOf("Not optimized")).toBeGreaterThan(
+      body.indexOf("| **Total :** |"),
+    );
+    expect(body.indexOf("Not optimized")).toBeLessThan(body.indexOf("[📝 docs]"));
+  });
+
+  it("自定义 prBody：只有放 `{skipped_details}` 才展示", () => {
+    const withTag = createPrBody(stats, { prBody: `x\n${SKIPS_TAG}\ny` }, {
+      skips: summary,
+    });
+    expect(withTag).toContain("Not optimized: 12 images");
+    expect(withTag).not.toContain(SKIPS_TAG);
+
+    const withoutTag = createPrBody(stats, { prBody: "x\ny" }, { skips: summary });
+    expect(withoutTag).toBe("x\ny");
+  });
+
+  it("路径很长时按字符预算截断，不撑破正文上限", () => {
+    const longPath = "deep/".repeat(40) + "x.jpg"; // ~206 chars
+    const skips = {
+      entries: Array.from({ length: 50 }, (_, i) => ({
+        path: `${i}-${longPath}`,
+        reason: "too_large" as const,
+        sizeBytes: 1024,
+      })),
+      omitted: 0,
+      noGain: 0,
+      deferred: 0,
+      beyondScanCap: 0,
+    };
+    const body = createPrBody(stats, undefined, { skips });
+    expect(body).toContain("more not shown");
+    expect(body.length).toBeLessThan(6_000);
+  });
+
+  it("digest issue 正文复用同一张表 + 自动维护声明（D21）", () => {
+    const body = renderSkipReportBody(summary);
+    expect(body).toContain(
+      "Some images in this repository could not be optimized by ImageBot.",
+    );
+    expect(body).toContain("| wallpaper/big.jpg | too large");
+    expect(body).toContain("This issue is maintained automatically");
+    expect(renderSkipReportBody(null)).toBe("");
+    expect(
+      renderSkipReportBody({
+        entries: [],
+        omitted: 0,
+        noGain: 0,
+        deferred: 0,
+        beyondScanCap: 0,
+      }),
+    ).toBe("");
+  });
+
+  it("无统计时不残留裸标签", () => {
+    const body = createPrBody(null, { prBody: `a${SKIPS_TAG}b` }, {
+      skips: summary,
+    });
+    expect(body).not.toContain(SKIPS_TAG);
   });
 });

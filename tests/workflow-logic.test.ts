@@ -12,8 +12,11 @@ import {
   MAX_PR_IMAGES,
   MAX_PR_TOTAL_BYTES,
   buildImageStats,
+  buildSkipSummary,
   bytesToKb,
   chunk,
+  isMemoryLimitError,
+  planOptimizeUnits,
   prPayloadOverflowNote,
   shouldAbortForTruncatedReplays,
   shouldSkipDisabled,
@@ -69,6 +72,79 @@ describe("chunk（§5.3 每块 ≤10 图）", () => {
     expect(() => chunk([1], 0)).toThrow(RangeError);
     expect(() => chunk([1], -1)).toThrow(RangeError);
     expect(() => chunk([1], 1.5)).toThrow(RangeError);
+  });
+});
+
+describe("planOptimizeUnits（§14.16 内存隔离：张数 + 源字节双闸门）", () => {
+  const img = (size: number, path = `img-${size}.png`) => ({
+    path,
+    sha: "sha",
+    size,
+  });
+
+  it("小图只受张数约束（与 chunk 行为一致）", () => {
+    const small = Array.from({ length: 25 }, (_, i) => img(1_000, `s${i}.png`));
+    expect(planOptimizeUnits(small).map((unit) => unit.length)).toEqual([
+      10, 10, 5,
+    ]);
+  });
+
+  it("4 张 7.3MB 高熵 PNG 各自独占单元（原 OOM 夹具）", () => {
+    const big = Array.from({ length: 4 }, (_, i) =>
+      img(7_300_000, `noise-${i}.png`),
+    );
+    const units = planOptimizeUnits(big);
+    expect(units.map((unit) => unit.length)).toEqual([1, 1, 1, 1]);
+    expect(units.flat()).toEqual(big);
+  });
+
+  it("单张超预算 → 独占一个单元，不丢不死循环", () => {
+    const units = planOptimizeUnits([
+      img(1_000, "a.png"),
+      img(20 * 1024 * 1024, "huge.png"),
+      img(1_000, "b.png"),
+    ]);
+    expect(units.map((unit) => unit.map((e) => e.path))).toEqual([
+      ["a.png"],
+      ["huge.png"],
+      ["b.png"],
+    ]);
+  });
+
+  it("源字节预算先到 → 提前收口（3MB × 3 → 2 + 1）", () => {
+    const three = Array.from({ length: 3 }, (_, i) => img(3_000_000, `p${i}`));
+    expect(
+      planOptimizeUnits(three).map((unit) => unit.map((e) => e.path)),
+    ).toEqual([["p0", "p1"], ["p2"]]);
+  });
+
+  it("保持输入顺序（块序 = 步骤序号，重放依赖确定性）", () => {
+    const entries = [img(1), img(9_000_000), img(2), img(3)];
+    expect(planOptimizeUnits(entries).flat()).toEqual(entries);
+  });
+
+  it("拒绝非法参数", () => {
+    expect(() => planOptimizeUnits([img(1)], { maxFiles: 0 })).toThrow(
+      RangeError,
+    );
+    expect(() => planOptimizeUnits([img(1)], { maxSourceBytes: 0 })).toThrow(
+      RangeError,
+    );
+  });
+});
+
+describe("isMemoryLimitError（§14.16：只认内存墙，不吞其它故障）", () => {
+  it("workerd 杀进程的错误文本", () => {
+    expect(isMemoryLimitError(new Error("Worker exceeded memory limit."))).toBe(
+      true,
+    );
+    expect(isMemoryLimitError(new RangeError("out of memory"))).toBe(true);
+  });
+
+  it("普通故障不误判", () => {
+    expect(isMemoryLimitError(new Error("boom"))).toBe(false);
+    expect(isMemoryLimitError({ code: 1102 })).toBe(false);
+    expect(isMemoryLimitError(undefined)).toBe(false);
   });
 });
 
@@ -394,15 +470,19 @@ describe("扫描判定（§7.3：源缓存 / 负向缓存 / 自己的产物）",
 
   it("源 sha 命中负向行 → 跳过（确定性 not_smaller）", () => {
     expect(
-      classifyScanEntry("orig-a", row({ result_hash: null, result_size: null }), undefined),
+      classifyScanEntry(
+        "orig-a",
+        row({ result_hash: null, result_size: null }),
+        undefined,
+      ),
     ).toEqual({ kind: "negative" });
   });
 
   it("合并后：base 的 sha 就是我们的产物 → own_artifact（不重压、不开 PR）", () => {
     // 缓存里没有 (path, 产物 sha) 这行 —— 这正是每次合并后重压全仓的来源。
-    expect(
-      classifyScanEntry("opt-a", undefined, new Set(["opt-a"])),
-    ).toEqual({ kind: "own_artifact" });
+    expect(classifyScanEntry("opt-a", undefined, new Set(["opt-a"]))).toEqual({
+      kind: "own_artifact",
+    });
   });
 
   it("产物集合按 path 隔离：别的文件同内容不算", () => {
@@ -444,13 +524,17 @@ describe("mapLimit（commit 步重放取 blob 的并发闸门）", () => {
   it("同时进行的调用不超过 limit", async () => {
     let inFlight = 0;
     let peak = 0;
-    await mapLimit(Array.from({ length: 20 }, (_, i) => i), 3, async () => {
-      inFlight += 1;
-      peak = Math.max(peak, inFlight);
-      await new Promise((resolve) => setTimeout(resolve, 1));
-      inFlight -= 1;
-      return null;
-    });
+    await mapLimit(
+      Array.from({ length: 20 }, (_, i) => i),
+      3,
+      async () => {
+        inFlight += 1;
+        peak = Math.max(peak, inFlight);
+        await new Promise((resolve) => setTimeout(resolve, 1));
+        inFlight -= 1;
+        return null;
+      },
+    );
     expect(peak).toBeLessThanOrEqual(3);
     expect(peak).toBeGreaterThan(1);
   });
@@ -504,5 +588,65 @@ describe("跳过结论是否入库（§7.3：不缓存就会每轮重试）", ()
 
   it("unsupported 不缓存（格式支持会演进）", () => {
     expect(isDefinitiveSkip("unsupported")).toBe(false);
+  });
+});
+
+describe("buildSkipSummary（§2.2 D20：PR body「未优化」披露口径）", () => {
+  const skip = (
+    path: string,
+    reason: "too_large" | "out_of_memory" | "decode_failed" | "not_smaller",
+    sizeBytes = 1024,
+  ) => ({ path, reason, sizeBytes });
+
+  it("没有任何跳过 → null（正文与上游模板逐字一致）", () => {
+    expect(buildSkipSummary([])).toBeNull();
+  });
+
+  it("not_smaller 只计数，异常项逐条", () => {
+    const summary = buildSkipSummary(
+      [
+        skip("a.png", "not_smaller"),
+        skip("b.jpg", "too_large", 15 * 1024 * 1024),
+        skip("c.jpg", "out_of_memory", 7_300_000),
+        skip("d.gif", "decode_failed"),
+      ],
+      { noGain: 3, deferred: 2, beyondScanCap: 1 },
+    );
+    expect(summary).not.toBeNull();
+    expect(summary!.entries.map((e) => e.path)).toEqual([
+      "b.jpg",
+      "c.jpg",
+      "d.gif",
+    ]);
+    expect(summary!.noGain).toBe(4); // 本轮 1 张 + 历史负向 3 张
+    expect(summary!.deferred).toBe(2);
+    expect(summary!.beyondScanCap).toBe(1);
+    expect(summary!.omitted).toBe(0);
+  });
+
+  it("异常项超过上限只留前 N 条 + omitted 计数", () => {
+    const many = Array.from({ length: 60 }, (_, i) =>
+      skip(`big-${i}.jpg`, "too_large"),
+    );
+    const summary = buildSkipSummary(many, { limit: 50 });
+    expect(summary!.entries).toHaveLength(50);
+    expect(summary!.omitted).toBe(10);
+    expect(summary!.entries[0].path).toBe("big-0.jpg");
+  });
+
+  it("只有计数类信息也会生成（不丢 not_smaller / 延后 / 截断）", () => {
+    expect(buildSkipSummary([], { noGain: 0, deferred: 5 })).toEqual({
+      entries: [],
+      omitted: 0,
+      noGain: 0,
+      deferred: 5,
+      beyondScanCap: 0,
+    });
+    expect(buildSkipSummary([], { beyondScanCap: 20 })).not.toBeNull();
+  });
+
+  it("拒绝非法上限", () => {
+    expect(() => buildSkipSummary([], { limit: -1 })).toThrow(RangeError);
+    expect(() => buildSkipSummary([], { limit: 1.5 })).toThrow(RangeError);
   });
 });

@@ -82,6 +82,40 @@ export type SkipReason =
   "not_smaller" | "too_large" | "decode_failed" | "unsupported" | "ignored";
 
 /**
+ * 单张"没优化成"的结论（§2.2 D20：PR body 披露给仓库维护者）。
+ *
+ * `out_of_memory` 不是 codec 的结论（它是步级隔离在 128MB 墙后补记的），
+ * 但维护者只关心"为什么这张没被处理"，所以收敛到同一个口径。
+ */
+export interface SkippedImageInfo {
+  path: string;
+  reason: SkipReason | "out_of_memory";
+  /** 源文件字节数（渲染 Detail 尺寸列）。 */
+  sizeBytes?: number;
+  /** 兜底通道诊断标签（容器工具名/错误码），仅排查用，不进 PR 正文。 */
+  tool?: string;
+}
+
+/**
+ * PR body "未优化"折叠段的汇总（本轮口径）。
+ *
+ * `entries` 只装**异常项**（大图/内存墙/解码失败/不支持），`noGain` 这类
+ * "正常但没收益"的只给一行计数——大图仓可能有上千张，逐条列会撑爆正文预算。
+ */
+export interface SkipSummary {
+  /** 异常项（已按披露上限截断）。 */
+  entries: SkippedImageInfo[];
+  /** 超出披露上限、未逐条列出的张数。 */
+  omitted: number;
+  /** 本轮"已是最优/无明显收益"的张数（含 image_cache 缓存结论）。 */
+  noGain: number;
+  /** 因波次预算留到下一轮的张数。 */
+  deferred: number;
+  /** 超出扫描上限、根本没被检查的张数。 */
+  beyondScanCap: number;
+}
+
+/**
  * §6 优化契约：optimized 非空当且仅当 严格变小 且 再解码校验通过。
  * 任何异常路径都必须回到 skipped，绝不产出损坏或变大的文件。
  */

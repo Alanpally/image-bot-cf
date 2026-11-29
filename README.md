@@ -17,6 +17,7 @@ Optimized images mean smaller files without sacrificing quality. Lossless compre
 - Optimizes `<repo>.wiki` alongside the repo when `compressWiki: true`
 - Deletes a shard branch once its PR is merged, and closes/deletes shards that no longer carry content (no leftover branches, no duplicate PRs); aborts politely if a human pushes to one of those branches
 - Dashboard (GitHub OAuth) for repo toggles, default-branch override, manual "Request new optimization", and per-repo stats
+- Tells you what it could **not** optimize: a folded "Not optimized" section in every PR body, plus one per-repository issue (`ImageBot report: images that could not be optimized`) that updates only when the list changes and closes itself once everything can be optimized
 
 The contract with every optimization: **only strictly smaller files replace the originals**, and every result is decode-validated first. When in doubt, it keeps your original.
 
@@ -56,7 +57,7 @@ Place it at the repository root (all fields optional):
 - `minKBReduced`: minimum total KB saved to open/update a PR (default 10; `0` or `null` = no threshold)
 - `aggressiveCompression`: switch JPEG/PNG/GIF to lossy variants
 - `maxFilesPerPr`: images per pull request (default **200**, clamped to 50–500). A 450-image run with the default opens three PRs (200 / 200 / 50); they can be merged in any order, one at a time
-- `prTitle` / `prBody`: replace the PR title and body wholesale; `{optimization_ratio}` and `{optimization_details}` still expand at runtime — free on every plan
+- `prTitle` / `prBody`: replace the PR title and body wholesale; `{optimization_ratio}`, `{optimization_details}` and `{skipped_details}` still expand at runtime — free on every plan. `{skipped_details}` is the "not optimized" block: it is already placed in the built-in body, and a custom body shows it only if you include the tag
 - Limits per PR: `maxFilesPerPr` images **and** 10 MB of source bytes (every optimized file is strictly smaller than its original, so this bounds the payload). One run opens at most 20 PRs; anything beyond that is **deferred to a later run** rather than squeezed into oversized PRs. Each shard only reports its own files (`*Total` is that shard's total). Images that stay above the 10 MB budget after optimization are delivered through a separate upload path, so those commits are not GitHub-signed (no Verified badge) — they still merge normally. A file that cannot fit in a single PR even alone is reported through `skipped_payload` with the numbers (narrow it with `ignoredFiles` or raise `minKBReduced`)
 
 ## Development
@@ -74,7 +75,7 @@ Real-repo end-to-end verification (maintainers): push a `.imgbotconfig` change o
 
 ## Self-hosting
 
-1. Create a GitHub App: repository permissions **Contents: read & write**, **Pull requests: read & write**, **Metadata: read**; subscribe to `push`, `pull_request`, `installation`, `installation_repositories`; generate a webhook secret and a PKCS#1 private key; enable OAuth credentials for the dashboard.
+1. Create a GitHub App: repository permissions **Contents: read & write**, **Pull requests: read & write**, **Issues: read & write**, **Metadata: read**; subscribe to `push`, `pull_request`, `installation`, `installation_repositories`; generate a webhook secret and a PKCS#1 private key; enable OAuth credentials for the dashboard.
 2. Copy `.dev.vars.example` → `.dev.vars` for local work; set remote secrets with `npx wrangler secret put <NAME>` (`GITHUB_APP_ID`, `GITHUB_PRIVATE_KEY`, `GITHUB_WEBHOOK_SECRET`, `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET`). Set `GITHUB_APP_SLUG` in `wrangler.jsonc` `vars` for the dashboard/PR install link. Optional: `QUOTA_DAILY_RUNS` caps runs started per installation per UTC day (`0` = unlimited).
 3. `npx wrangler deploy` — also builds the `container/` Docker image used for oversized images.
 4. Point the App's webhook at `https://<your-domain>/api/hook`.

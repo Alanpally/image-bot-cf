@@ -87,6 +87,20 @@
                 smaller files replace the originals, and every result is
                 decode-validated first.
               </p>
+              <p>
+                Images that cannot be optimized are never silently dropped.
+                Every pull request ends with a folded
+                <strong>Not optimized</strong> section, and one issue per
+                repository —
+                <code
+                  >ImageBot report: images that could not be optimized</code
+                >
+                — keeps the current list. The issue is rewritten only when the
+                list changes (a stable set of uncompressible files is not
+                repeated), and it closes itself once everything can be
+                optimized; images that are already as small as possible are
+                summarized as a count.
+              </p>
             </section>
 
             <section
@@ -260,10 +274,27 @@
                   <dt><code>prBody</code></dt>
                   <dd>
                     <p>
-                      Custom PR body with <code>{optimization_ratio}</code> and
-                      <code>{optimization_details}</code> magic tags.
+                      Custom PR body with <code>{optimization_ratio}</code>,
+                      <code>{optimization_details}</code> and
+                      <code>{skipped_details}</code> magic tags.
+                      <code>{skipped_details}</code> expands to the "not
+                      optimized" block (empty when nothing was skipped).
                       <strong>Free for everyone in this build.</strong> Accepts
                       any string written in GitHub markdown.
+                    </p>
+                    <p>
+                      This field <strong>replaces the built-in body
+                      wholesale</strong> — the footer and the details table only
+                      appear if your template includes the matching tag. In
+                      practice: <code>{optimization_ratio}</code> is the "saved
+                      by **N%**" sentence, <code>{optimization_details}</code>
+                      is the Before/After table, and
+                      <code>{skipped_details}</code> is the "not optimized"
+                      block. Omit a tag and that section simply disappears.
+                      The same title/body is used on every pull request,
+                      including each shard (<code>imgbot-2</code>, …). To keep
+                      the default layout and just add the skip report, put
+                      <code>{skipped_details}</code> at the end of your body.
                     </p>
                   </dd>
                 </div>
@@ -402,6 +433,14 @@
                 <li>
                   <span aria-hidden="true">↗</span
                   ><span
+                    ><strong>Issues: read &amp; write</strong> — to publish a
+                    single per-repository report of images that could not be
+                    optimized</span
+                  >
+                </li>
+                <li>
+                  <span aria-hidden="true">↗</span
+                  ><span
                     ><strong>Metadata: read</strong> — to list repository
                     details</span
                   >
@@ -445,7 +484,7 @@
   "minKBReduced": 10,
   "maxFilesPerPr": 200,
   "prTitle": "[ImgBot] Optimize images",
-  "prBody": "Saved {optimization_ratio}\n\n{optimization_details}"
+  "prBody": "Saved {optimization_ratio}\n\n{optimization_details}\n\n{skipped_details}"
 }</code></pre>
             </section>
           </article>

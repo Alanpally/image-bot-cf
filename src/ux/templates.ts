@@ -15,7 +15,12 @@
  *   `4.6` → 5（显示）
  */
 
-import type { CompressionResult, ImageStat } from "../types";
+import type {
+  CompressionResult,
+  ImageStat,
+  SkippedImageInfo,
+  SkipSummary,
+} from "../types";
 
 /** §2.1 / §2.2 PR 与 commit 的标题（原版 `KnownGitHubs.CommitMessageTitle`） */
 export const COMMIT_MESSAGE_TITLE = "[ImgBot] Optimize images";
@@ -32,6 +37,11 @@ export const TOTAL_TITLE = "*Total";
 /** §2.2 magic tags（`prBody` 覆盖模板同样支持） */
 export const RATIO_TAG = "{optimization_ratio}";
 export const DETAILS_TAG = "{optimization_details}";
+/**
+ * D20：本轮"没优化成"的折叠段。默认模板在明细表后展开；自定义 `prBody` 想展示
+ * 就自己放这个标签。无跳过时替换为空串 —— 无跳过的正文与上游模板逐字一致。
+ */
+export const SKIPS_TAG = "{skipped_details}";
 
 /** §2.2 无统计时的兜底文案（原版末尾还补两个换行） */
 export const EMPTY_BODY_MESSAGE =
@@ -281,6 +291,9 @@ function buildPrBodyTemplate(footerLine: string): string {
     `${RATIO_TAG}\n` +
     "\n" +
     `${DETAILS_TAG}\n` +
+    // 紧跟明细块：`prDetailsBlock` 已以 `---\n` 收尾，标签替换成空串时输出与
+    // 上游模板逐字一致（标签本身不占一行）。
+    `${SKIPS_TAG}` +
     `${footerLine}\n` +
     "\n" +
     "<i>~image-bot-cf</i>\n"
@@ -319,12 +332,15 @@ function prDetailsBlock(imageStats: readonly ImageStat[]): string {
 function replacePrMagicTags(
   imageStats: readonly ImageStat[] | null | undefined,
   prBody: string,
+  skips?: SkipSummary | null,
 ): string {
   if (!imageStats || imageStats.length === 0) {
     return prBody
       .split(RATIO_TAG)
       .join("Your image file size has been reduced!")
       .split(DETAILS_TAG)
+      .join("")
+      .split(SKIPS_TAG)
       .join("");
   }
 
@@ -344,7 +360,140 @@ function replacePrMagicTags(
     body = body.split(DETAILS_TAG).join(prDetailsBlock(imageStats));
   }
 
+  if (body.includes(SKIPS_TAG)) {
+    body = body.split(SKIPS_TAG).join(renderSkipDetails(skips));
+  }
+
   return body;
+}
+
+/**
+ * D20：「未优化」折叠段。枚举文案只在这里维护，控制器/编排层不重复。
+ *
+ * 计数与条目分两类：异常项逐条（上限由 `buildSkipSummary` 收口），
+ * `not_smaller`/延后/截断只给一行——维护者要的是"为什么没动"，不是全量清单。
+ */
+function renderSkipDetails(skips: SkipSummary | null | undefined): string {
+  const total = skipTotal(skips);
+  if (!skips || total === 0) return "";
+  return (
+    "<details>\n" +
+    "<summary>\n" +
+    `Not optimized: ${total} image${total === 1 ? "" : "s"}\n` +
+    "</summary>\n" +
+    "\n" +
+    renderSkipContent(skips) +
+    "\n</details>\n\n"
+  );
+}
+
+/**
+ * D21：digest issue 的正文（每仓一条，结论变了才重写）。
+ *
+ * 比 PR 折叠段多一段解释与"自动维护"声明；表格/计数与 PR body 共用同一份渲染。
+ */
+export function renderSkipReportBody(
+  skips: SkipSummary | null | undefined,
+): string {
+  const total = skipTotal(skips);
+  if (!skips || total === 0) return "";
+  return (
+    "Some images in this repository could not be optimized by ImageBot.\n\n" +
+    renderSkipContent(skips) +
+    "\nThis issue is maintained automatically: it is updated when this list " +
+    "changes, and closed when every image can be optimized.\n"
+  );
+}
+
+/** 折叠段/issue 共用：总条数（含未逐条列出的计数类）。 */
+function skipTotal(skips: SkipSummary | null | undefined): number {
+  if (!skips) return 0;
+  return (
+    skips.entries.length +
+    skips.omitted +
+    skips.noGain +
+    skips.deferred +
+    skips.beyondScanCap
+  );
+}
+
+/** 表格 + 计数行（不含 `<details>` 外壳）。全空返回空串。 */
+function renderSkipContent(skips: SkipSummary): string {
+  let out = "";
+
+  if (skips.entries.length > 0) {
+    out += "| File | Reason | Size |\n";
+    out += "|:--|:--|:--|\n";
+    // 字符预算兜底：路径可以很长，50 条逐条打可能在极端情况下顶破 GitHub 的
+    // 65,536 正文字符上限（commit 步的 60k 预算是按明细表估的，不含这一段）。
+    let rows = "";
+    let shown = 0;
+    for (const entry of skips.entries) {
+      const row =
+        `| ${entry.path} | ${skipReasonCopy(entry)} | ` +
+        `${entry.sizeBytes != null ? formatBytes(entry.sizeBytes) : ""} |\n`;
+      if (rows.length + row.length > MAX_SKIP_BLOCK_CHARS) break;
+      rows += row;
+      shown += 1;
+    }
+    out += rows;
+    const remaining = skips.entries.length - shown + skips.omitted;
+    if (remaining > 0) {
+      out += `\n…and ${remaining} more not shown.\n`;
+    }
+  }
+
+  if (skips.noGain > 0 || skips.deferred > 0 || skips.beyondScanCap > 0) {
+    // 没有表格时不要留一个前导空行（折叠段/issue 正文都会多出空白）。
+    if (out.length > 0) out += "\n";
+  }
+  if (skips.noGain > 0) {
+    out +=
+      `- ${skips.noGain} image${skips.noGain === 1 ? " is" : "s are"} ` +
+      "already as small as we can make them.\n";
+  }
+  if (skips.deferred > 0) {
+    out +=
+      `- ${skips.deferred} image${skips.deferred === 1 ? " is" : "s are"} ` +
+      "deferred to a later run (per-run delivery budget).\n";
+  }
+  if (skips.beyondScanCap > 0) {
+    out +=
+      `- ${skips.beyondScanCap} image${skips.beyondScanCap === 1 ? " was" : "s were"} ` +
+      "beyond the scan cap and were not examined.\n";
+  }
+
+  return out;
+}
+
+/** 跳过原因的人类可读文案（PR body / issue 都用英文，与上游模板一致）。 */
+function skipReasonCopy(entry: SkippedImageInfo): string {
+  switch (entry.reason) {
+    case "too_large":
+      return "too large for the inline optimizer (over 8 MP or 15 MB)";
+    case "out_of_memory":
+      return "exceeded the Worker memory limit";
+    case "decode_failed":
+      return "could not be decoded (corrupt or truncated file)";
+    case "unsupported":
+      return "unsupported format";
+    case "ignored":
+      return "excluded by .imgbotconfig";
+    case "not_smaller":
+      return "already optimally compressed";
+  }
+}
+
+/** 折叠段表格的字符上限（给 GitHub 65,536 正文上限留余量）。 */
+const MAX_SKIP_BLOCK_CHARS = 4_000;
+
+/** 紧凑字节格式化（表格里用，`7.3 MB` / `812 KB`）。 */
+function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes < 0) return "";
+  if (bytes >= 1024 * 1024) {
+    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  }
+  return `${Math.max(1, Math.round(bytes / 1024))} KB`;
 }
 
 /** PR body 生成选项（与 `prTitle`/`prBody` 覆盖分开，不参与配置解析）。 */
@@ -354,6 +503,10 @@ export interface PrBodyOptions {
    * 空串/缺省 = 继续用 {@link MARKETPLACE_URL}。`prBody` 覆盖路径不受影响。
    */
   marketplaceUrl?: string | null;
+  /**
+   * D20：本轮"没优化成"的结论。缺省/null = 不展开折叠段（无跳过的正文与上游逐字一致）。
+   */
+  skips?: SkipSummary | null;
 }
 
 /**
@@ -376,7 +529,7 @@ export function createPrBody(
     body = settings.prBody;
   }
 
-  return replacePrMagicTags(imageStats, body);
+  return replacePrMagicTags(imageStats, body, options?.skips);
 }
 
 /* -------------------------------------------------------------------------- */

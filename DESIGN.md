@@ -50,6 +50,8 @@
 | D17 | 计费层（2026-11-18）：Marketplace 套餐驱动私有仓配额——五档对齐原版现价（OSS \$0/0、Agency \$79/3、Enterprise \$199/10、Gold \$399/25、Platinum \$799/100，价格为展示元数据；D2 不变：prTitle/prBody 免费）；`marketplace_purchase` webhook（**挂在 listing 页而非 App 设置**，官方文档定案）→ `marketplace_purchases` 表；`effectivePrivateCap` 解析链 = 套餐映射 > FREE_PRIVATE_CAP(0) > env（自托管）；run 级执行补齐 D16（`is_private` 列 + RunDescriptor.private 三处喂入）                                                | 事件不重投（官方）→ 配额判错向免费档保守收敛，对账 API 留作后续；BILLING_MODE 缺省 off = 线上零变化，listing 上线后开启                                                  |
 | D18 | 巨仓分批 PR（2026-11-28 决定）：单 PR 超过阈值（≤500 图且正文 ≤60k 字符）时拆成多个 PR（`imgbot`、`imgbot-2`…），每片仍 base + 单 commit；各片不要求同时合并，各自统计本片                                                                                                                                                                                                                                                                                                                                                     | 单 PR 受 65,536 字符正文上限约束（实测 800 行 @60 字符路径 = 78,969），提高上限覆盖不了长路径；上游只有单 PR，属可见偏差                                                 |
 | D19 | `.imgbotconfig` 新增 `maxFilesPerPr`（2026-11-28）：单 PR 最多多少张图，默认 200，夹到 [50,500]；超出部分由 D18 的分片消化                                                                                                                                                                                                                                                                                                                                                                                                     | 上游没有该字段（上游固定单 PR）；不给用户这个旋钮，就只能拿一个全局常量赌所有仓库的 PR 长度                                                                              |
+| D20 | PR body 追加「未优化」披露折叠段（2026-11-29 用户决策）：本轮跳过里**异常项**（`too_large`/`out_of_memory`/`decode_failed`/`unsupported`）逐条列出（上限 50 条且渲染 ≤4k 字符 + “+N more”），`not_smaller`/波次延后/扫描截断只给一行计数；无跳过时正文字节不变。实现为 magic tag `{skipped_details}`（默认模板已含，自定义 `prBody` 想展示需自己放）。commit message 不放：`parseStats` 遇未知行整段返回 null | 原版只列成功项 → 维护者看不到「为什么这张没动」，大图/内存墙会被误读成产品质量问题（§14.16） |
+| D21 | 每仓一条 **digest issue**（2026-11-29 用户决策）：把「哪些图片没能优化」写到仓库 Issues 列表（异常项逐条、`not_smaller`/延后/截断只计数；结论没变不重写、清零自动关、复发重开）。App 新增 `Issues: read & write` | Check Run 挂在 commit 上，休眠仓（最近没有新 commit）等于不可见（§14.17）；issue 常驻且只在我们自己发起的 run 里写，是唯一覆盖「无 PR、无新 commit」的仓库内渠道 |
 
 > **D17 附注（2026-11-28）**：付费档已撤下（仅剩 `Open source` 免费档）；依据与加回前置条件见 §P3「已撤下全部付费档」。
 
@@ -135,6 +137,10 @@ Details
 - 明细表首行是**单图特例**（只一行、无 Total）；多图时**第 0 条统计是 Total**，逐行从第 1 条打起，末尾空行 + `| **Total :** | ...`（Percent 用 `N2`）
 - 无统计时（异常兜底）body = `Beep boop. Optimizing your images is my life. https://imgbot.net/ for more information.`
 - `prBody` 覆盖 + magic tags `{optimization_ratio}` `{optimization_details}`（D2：不设付费墙）
+- **D20**：另有 `{skipped_details}` —— 本轮"没优化成"的折叠段（异常项逐条 + 计数）。默认模板已含；
+  无跳过时替换为空串，正文与上游模板逐字一致。自定义 `prBody` 不写这个标签就不展示。
+- **D21**：同样的内容另有一条**每仓 digest issue**（§14.17）——PR 是审阅现场，issue 是常驻状态；
+  无 PR / 休眠仓只能靠后者被看见。
 - 页脚四链接 + Optimole 落款按 D7 换为本项目身份，**排版结构不变**
 
 ### 2.3 `.imgbotconfig` 语义（`Common/RepoConfiguration.cs`）
@@ -298,7 +304,7 @@ queued → scanning → optimizing → committing → pr_open
 | `init-run`               | D1 建 run 行、DO 抢锁（抢不到→防抖合并进现有 run）                                                                                                                                                                  | 3    | 30s                    | 幂等：`run_id` 已存在则直接成功                        |
 | `load-config`            | 取 `.imgbotconfig` blob 并解析（§2.3）                                                                                                                                                                              | 3    | 1min                   | 无文件 = 全默认                                        |
 | `scan-tree`              | 递归 tree → 过滤扩展名/忽略规则 → 与 `image_cache` 比对 → 待优化清单                                                                                                                                                | 3    | 5min                   | 输出 R2 key 清单（**步返回 ≤1MiB**，大清单分页为多步） |
-| `optimize-batch-{chunk}` | 每块 ≤10 图：取 blob→R2→按格式派发编解码→仅保留变小者→**结果入 R2（`.opt`）+ 记统计**（不再逐图建 blob，入库收敛到 commit 步）                                                                                      | 2    | 10min，`cpu_ms:300000` | 并发=1；块内逐图 try/catch；>8MP/15MB 路由 §6.3        |
+| `optimize-batch-{chunk}` | 每块 ≤10 图且 ≤8MB 源字节（§14.16）：取 blob→R2→按格式派发编解码→仅保留变小者→**结果入 R2（`.opt`）+ 记统计**（不再逐图建 blob，入库收敛到 commit 步）；整块失败 → `optimize-image-{i}-{j}` 单图兜底 | 2    | 10min，`cpu_ms:300000` | 并发=1；块内逐图 try/catch（只兜 JS 异常，OOM 靠步级隔离）；>8MP/15MB 路由 §6.3        |
 | `commit`                 | 人类守卫（tip 非 bot → `aborted_by_human`）→ 暂存分支重建 commit（D5 终稿）→ **GraphQL `createCommitOnBranch`（GitHub 自动 PGP 签名，§4.3-A）**→ imgbot 一次性 force 落位；步首过 `minKBReduced` 阈值门（全量口径） | 3    | 5min                   | 失败重试需幂等（先查 ref 当前 sha 是否已是产物）       |
 | `open-pr`                | 阈值判断 → 创建/更新 PR（模板 §2.2）→ D1 记 `pulls`                                                                                                                                                                 | 3    | 5min                   | 与 `commit` 同为幂等关键路径                           |
 | `cleanup`                | R2 清暂存（TTL 双保险）、run 终态、释锁                                                                                                                                                                             | 3    | 1min                   | —                                                      |
@@ -938,12 +944,13 @@ base 重新优化），**绝不拿原图凑数**。实测坑：一条损坏的�
 合并第 1 个 → 剩余 2 张重打包成 2 个 PR（`imgbot-3` 被对账关掉）、`images_optimized: 0`
 （已合并的那张被 own-artifact 识别，另两张走重放）。清理后：无分支、无夹具、`skipped_nochange`。
 
-**同一轮发现的另一个限制（未修）**：4 张 2.56MP / 7.3MB 的**噪声** PNG 让 `optimize-batch`
+**同一轮发现的另一个限制（已修 ②，2026-11-29，见 §14.16）**：4 张 2.56MP / 7.3MB 的**噪声** PNG 让 `optimize-batch`
 步直接 `Worker exceeded memory limit`（run `failed`）。这类图既没过 8MP 也没过 15MB 的容器闸门，
 却在高熵 PNG 上把 128MB 打满。真实图片几乎不会这样（2.56MP 的 PNG 通常 <2MB），所以优先级低；
-真要修，两个方向：
-① 容器闸门改成"估算解码内存"（`width × height × 4 + 候选缓冲`），而不是只看像素/字节；
-② `optimize-batch` 里对单张失败做隔离（现在一张 OOM 会带走整个 run）。
+两个方向：
+① 容器闸门改成"估算解码内存"（`width × height × 4 + 候选缓冲`），而不是只看像素/字节（**仍未做**）；
+② `optimize-batch` 里对单张失败做隔离（~~现在一张 OOM 会带走整个 run~~ → §14.16：源字节切块 +
+单图兜底步，run 不再被一张图判死）。
 
 ### 14.14 大图交付：超预算分片改走 REST 通道（2026-11-29）
 
@@ -1005,3 +1012,98 @@ UHD 照片的产物基本仍在 10MB 以上。`createCommitOnBranch` 的 envelop
 
 **结论**：分片、跨片重放、对账、多轮交付、REST 大图通道在真仓上形成了闭环——1153 张里
 1145 张有确定结论（1139 产物 + 6 压不动），剩下 8 张只是等下次运行把结论落库。
+
+### 14.16 单图 OOM 不再带走整批（2026-11-29）
+
+**症状**（§14.13 未修项 ②）：`optimize-batch` 里 4 张 7.3MB 高熵 PNG 把 128MB 打满，
+workerd 直接杀掉 isolate → run `failed`。**块内 `try/catch` 拦不到 OOM**：OOM 不是 JS 异常，
+进程已经没了，那一步里所有图的中间结果一起丢。
+
+**修法（两层，缺一不可）**：
+
+1. **切块按源字节收口**（`planOptimizeUnits`，`OPTIMIZE_UNIT_SOURCE_BYTES = 8MB` + 10 张/块）：
+   把"一个步骤最多扛几张"压到 ~2 张 4MB 图；单张就超预算的图独占一块（不丢、不死循环）。
+   原夹具 4 × 7.3MB → 4 个单图块。
+2. **块级失败 → 单图兜底步骤**：`optimize-batch-{i}` 在编排层用 `try/catch` 包住；块失败后把
+   块内每张图重跑成独立步骤 `optimize-image-{i}-{j}`（`STEP_CONFIG.optimizeSingle`，重试 1 次）。
+   OOM 只杀那一个 isolate，其余图照常进 PR。**只有错误文本确认是内存墙**
+   （`isMemoryLimitError`）才把该图记为跳过；GitHub 5xx / R2 写失败等原样抛——不吞真故障。
+
+**为什么"整块失败"可以安全重跑**：块内每张图都是同一个幂等动作（取 blob → 优化 → 覆盖写同一
+R2 key），单图步骤的步名由 `{块序, 图序}` 决定（确定性，无时间戳）；已成功的块结果被 Workflow
+记忆化，重放不会重复执行。
+
+**平台语义（已核对官方文档，2026-11-29）**：
+- `try/catch` 包住 `step.do` 是 Workflows 官方支持的"步骤失败不连带实例"的方式
+  （<https://developers.cloudflare.com/workflows/build/sleeping-and-retrying/#catch-workflow-errors>）；
+  失败步会被持久化，重放时**直接重抛，不再执行步体**。
+- OOM（1102）没有任何"不可重试"标记 → 引擎按普通失败重试到 `retries.limit`，耗尽后才把错误
+  抛给编排层（这也是把 `optimizeBatch`/`optimizeSingle` 的重试次数压低的原因）。
+- 跨重放错误只保留 `{name, message}`，**类身份丢失** → 内存墙只能按错误文本判定
+  （`isMemoryLimitError`），`instanceof` 只能当优化项，不能当判据。
+- 步数预算：Free 1,024 / Paid 10,000 步每实例。兜底只在整块真失败时展开，量级与当轮图片数同级
+  （`bing-wallpaper` 那类 1–2 张/片的仓每波只有 20–40 步），远未逼近上限。
+
+**可观测**：内存墙跳过的图**不写缓存**（估算路由落地后可能还能救，见下），两处可见：
+① `runs.error`（`out_of_memory: N image(s) skipped: …`，仪表盘）；② **PR body 的
+「Not optimized」折叠段**（§2.2 D20）——客户仓库的维护者看得到"哪张、为什么、多大"，
+不必登录我们的仪表盘。下一轮仍会重试它。
+
+**代价**：真被内存墙咬住的那张图，每轮仍要付"块级 3 次 + 单图 2 次"的失败尝试（都是秒级被杀）；
+这是有意为之——宁可下轮再试，也不把"这台机器现在压不动"写成永久结论（与 §14.15 的
+`isDefinitiveSkip` 口径一致）。
+
+**没做的（仍是 §14.13 ①）**：更准的前置判据是"估算解码内存"（`width × height × 4 + 候选缓冲`，
+文件头就能读宽高），源字节只是高熵图的代理指标——**扁平小 PNG 解码后仍可能很大**。落地后可以
+把这些图提前路由到容器通道，而不是先撞内存墙再跳过。
+
+**测试**：`planOptimizeUnits` 的双闸门/超预算独占/顺序保持/参数校验；`isMemoryLimitError`
+只认内存墙不误吞其它错误；`pr-shards` 的接线断言钉住 `planOptimizeUnits(`、
+`optimize-image-${i}-${j}`、`STEP_CONFIG.optimizeSingle`。
+
+### 14.17 每仓 digest issue：无 PR / 休眠仓的可见性（2026-11-29）
+
+**要解决的问题**：§14.16/D20 把跳过结论写进了 PR body，但"没有 PR"恰恰是最常见的状态——
+全仓压不动（`skipped_nochange`）、收益没过阈值、或者仓库最近根本没有新 commit（只有安装 backfill
+和每日 schedule 会跑）。这些场景下维护者什么都看不到。
+
+**为什么不是 Check Run**：check 挂在某个 commit 上，休眠仓没人翻 commit = 静默；而 `neutral`
+结论本来就不发通知。issue 常驻 Issues 列表，是唯一覆盖"无 PR、无新 commit"的仓库内渠道。
+代价是新增 `Issues: read & write` 权限（安装需重新批准一次），以及一套小状态机。
+
+**状态机**（`src/workflow/report.ts` 纯函数 `decideReportAction`）：
+
+| 本轮异常项 | 已有 issue | 结论 |
+| --- | --- | --- |
+| 无 | 无 | `none`（一个 API 调用都不发） |
+| 无 | 开着 | `close` |
+| 无 | 已关 | `none` |
+| 有 | 无 | `create` |
+| 有 | 开着、指纹变了 | `update` |
+| 有 | 开着、指纹一致 | `none`（典型稳态：同一批大图不重复写） |
+| 有 | 已关（我们关的或维护者手动关的） | `update`（正文 + `state=open` 一起 PATCH） |
+
+**指纹**只覆盖**异常集合**（`path + reason` 排序后拼接，再 sha256）与披露截断/扫描截断数；
+`not_smaller`、波次延后这类每轮波动的计数**不进指纹**，否则 issue 会被每轮重写。
+
+**找回 issue**：优先用 D1 `repos.report_issue_number`；编号失效（维护者删了 issue）时按固定标题
+`ImageBot report: images that could not be optimized` 在 issue 列表里兜底找（跳过带
+`pull_request` 字段的条目），找不到才新建 —— 同一标题不会出现第二条。标题与正文的格式见
+`renderSkipReportBody`（与 PR body 折叠段共用同一套表格渲染）。
+
+**失败隔离**：上报步骤整体 `try/catch`，GitHub/D1 故障只记日志，绝不让 run 变 `failed`；
+步骤本身仍有 2 次重试覆盖网络抖动。
+
+**D1 迁移**（老库需手动执行，`db/schema.sql` 已含新列）：
+
+```sql
+ALTER TABLE repos ADD COLUMN report_issue_number INTEGER;
+ALTER TABLE repos ADD COLUMN report_issue_state TEXT;   -- open | closed
+ALTER TABLE repos ADD COLUMN report_fingerprint TEXT;
+```
+
+**已知限制**：
+- 仓库**禁用了 Issues** → `POST /issues` 返回 410，只落日志（该仓这类信息仍只能靠 PR body）；
+- 标题兜底只翻前 3 页（300 条）issue，正常一页即命中；
+- 有 PR 的 run 里同一批跳过会同时出现在 PR body 和 issue 里——PR 是审阅现场、issue 是常驻状态，
+  刻意保留两份。

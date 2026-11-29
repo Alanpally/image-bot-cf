@@ -5,7 +5,12 @@
  * KB 换算、PR 统计组装。任何 I/O（D1 / R2 / GitHub）都留在 optimize-run.ts。
  */
 
-import type { ImageStat, SkipReason } from "../types";
+import type {
+  ImageStat,
+  SkipReason,
+  SkippedImageInfo,
+  SkipSummary,
+} from "../types";
 import { MAX_CONTAINER_INPUT_BYTES } from "../container/limits";
 import { DEFAULT_MAX_FILES_PER_PR } from "../config/imgbotconfig";
 import { formatN2, formatPercent } from "../ux/templates";
@@ -49,6 +54,77 @@ export function chunk<T>(
     out.push(entries.slice(i, i + size));
   }
   return out;
+}
+
+/**
+ * `optimize-*` 步骤的**源字节**预算（§6.2 内存墙，§14.16）。
+ *
+ * OOM 在 workerd 里不是可捕获异常：进程被直接杀掉，块内 `try/catch` 一行都跑不到，
+ * 于是整个批次的中间结果一起丢（§14.13 实测：4 张 2.56MP / 7.3MB 高熵 PNG 打满 128MB）。
+ * 按源字节切块把"一个步骤最多扛几张"压到 ~2 张 4MB 图；真正的兜底是编排层的
+ * 单图重跑步骤（`optimize-image-*`）。
+ */
+export const OPTIMIZE_UNIT_SOURCE_BYTES = 8 * 1024 * 1024;
+
+/**
+ * 切 `optimize-*` 单元：同时受**张数**（`maxFiles`，默认 `BATCH_SIZE`）与
+ * **源字节**（`maxSourceBytes`，默认 `OPTIMIZE_UNIT_SOURCE_BYTES`）约束，谁先到谁收口。
+ *
+ * 单张就超预算的图**独占一个单元**（不丢文件、不死循环），它的 OOM 只会影响自己。
+ * 顺序保持输入顺序（块序即步骤序号，重放语义依赖确定性）。
+ */
+export function planOptimizeUnits<T extends { size: number }>(
+  entries: readonly T[],
+  options: { maxFiles?: number; maxSourceBytes?: number } = {},
+): T[][] {
+  const maxFiles = options.maxFiles ?? BATCH_SIZE;
+  const maxSourceBytes = options.maxSourceBytes ?? OPTIMIZE_UNIT_SOURCE_BYTES;
+  if (!Number.isInteger(maxFiles) || maxFiles < 1) {
+    throw new RangeError(
+      `maxFiles must be a positive integer, got ${maxFiles}`,
+    );
+  }
+  if (!(maxSourceBytes > 0)) {
+    throw new RangeError(
+      `maxSourceBytes must be a positive number, got ${maxSourceBytes}`,
+    );
+  }
+
+  const units: T[][] = [];
+  let current: T[] = [];
+  let bytes = 0;
+  for (const entry of entries) {
+    const full =
+      current.length > 0 &&
+      (current.length >= maxFiles || bytes + entry.size > maxSourceBytes);
+    if (full) {
+      units.push(current);
+      current = [];
+      bytes = 0;
+    }
+    current.push(entry);
+    bytes += entry.size;
+  }
+  if (current.length > 0) units.push(current);
+  return units;
+}
+
+/**
+ * 步骤失败是不是 128MB 内存墙（§14.16）。
+ *
+ * 平台只给出错误文本（workerd 杀进程后没有结构化 code 可用），所以做保守匹配：
+ * 认不出来的一律按普通错误处理（原样抛，run 失败），绝不把未知故障当成"这张图跳过"。
+ */
+export function isMemoryLimitError(err: unknown): boolean {
+  const message =
+    err instanceof Error
+      ? err.message
+      : typeof err === "string"
+        ? err
+        : JSON.stringify(err ?? "");
+  return /exceeded memory limit|out of memory|memory limit exceeded/i.test(
+    message,
+  );
 }
 
 /**
@@ -597,6 +673,59 @@ export function isDefinitiveSkip(
   if (reason === "not_smaller" || reason === "decode_failed") return true;
   if (reason === "too_large") return containerTool === "error:not_smaller";
   return false;
+}
+
+/** §2.2 D20：PR body 里逐条披露的异常项上限（正文预算 60k 字符，只留摘要）。 */
+export const MAX_SKIP_DETAILS = 50;
+
+/**
+ * 汇总本轮"没优化成"的结论，供 PR body 披露（§2.2 D20）。
+ *
+ * 口径：
+ * - **异常项**（`too_large` / `out_of_memory` / `decode_failed` / `unsupported`）逐条列出，
+ *   超过 `limit` 只留前 N 条 + `omitted` 计数；
+ * - **`not_smaller`** 只计数（含 `image_cache` 里的历史负向结论）——大图仓动辄上千张，
+ *   逐条列会撞正文预算，而且"压不动"不是缺陷；
+ * - `deferred` / `beyondScanCap` 同样只计数：它们没被处理，但也不是失败。
+ *
+ * 全零返回 `null`（PR body 不出现折叠段，模板与上游逐字一致）。
+ */
+export function buildSkipSummary(
+  entries: readonly SkippedImageInfo[],
+  extras: {
+    noGain?: number;
+    deferred?: number;
+    beyondScanCap?: number;
+    limit?: number;
+  } = {},
+): SkipSummary | null {
+  const limit = extras.limit ?? MAX_SKIP_DETAILS;
+  if (!Number.isInteger(limit) || limit < 0) {
+    throw new RangeError(`limit must be a non-negative integer, got ${limit}`);
+  }
+
+  const notSmaller = entries.filter((e) => e.reason === "not_smaller").length;
+  const exceptional = entries.filter((e) => e.reason !== "not_smaller");
+  const noGain = (extras.noGain ?? 0) + notSmaller;
+  const deferred = extras.deferred ?? 0;
+  const beyondScanCap = extras.beyondScanCap ?? 0;
+
+  if (
+    exceptional.length === 0 &&
+    noGain === 0 &&
+    deferred === 0 &&
+    beyondScanCap === 0
+  ) {
+    return null;
+  }
+
+  return {
+    entries: exceptional.slice(0, limit),
+    omitted: Math.max(0, exceptional.length - limit),
+    noGain,
+    deferred,
+    beyondScanCap,
+  };
 }
 
 /**
