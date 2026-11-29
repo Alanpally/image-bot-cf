@@ -29,9 +29,44 @@ export const MAX_PR_IMAGES = 500;
 /**
  * PR 负载预算（§4.3）：单 PR 的**原始文件字节**上限（additions 含重放）。
  *
- * 口径 = 待提交文件的字节数（不是 base64 长度），与实测可用的 GraphQL envelope 对齐。
+ * 这是**切片预算**（决定一个 PR 装多少文件，管的是审阅体验），不是传输上限。
+ * 传输上限见 {@link GRAPHQL_PRODUCT_CEILING}。
  */
 export const MAX_PR_TOTAL_BYTES = 10 * 1024 * 1024;
+
+/**
+ * 单片**产物**字节还能走 GraphQL 通道的上限（§14.19 实测重定）。
+ *
+ * 三个数字来自 2026-11-29 的探针（Worker 发送端，不是本机）：
+ * - GitHub 硬上限：**45MB payload**（40MB 源 → 55.9MB body，原文
+ *   `The request payload cannot be larger than 45MB`）；
+ * - 31MB body（22MB 图）实测 200 + `verified: true`；42MB body 返回 504（服务端超时区）；
+ * - 本机测到的 499 是**上行超过 ~10s** 被边缘掐断（1.3MB body @110KB/s 即 499），与体积无关。
+ *
+ * 取 20MB 产物（body ≈ 26.7MB）：距 45MB 有 40% 余量、避开 42MB 的 504 区；同时 128MB
+ * 内存墙下 peak ≈ 3× body ≈ 80MB（base64 + JSON string + UTF-8 编码）。
+ * 超这个上限才降级到 REST（无 GitHub 签名 → 无 Verified 徽章）。
+ */
+export const GRAPHQL_PRODUCT_CEILING = 20 * 1024 * 1024;
+
+/**
+ * GraphQL 提交失败能否**降级到 REST** 而不是判死整轮（§14.19）。
+ *
+ * 只放过"通道问题"（payload 超限 / 边缘中断 / 服务端 5xx / 限速），语义错误
+ * （401/403/404/422）照旧抛出——它们换条通道也不会变好。
+ */
+export function recoverableCommitFailure(
+  status: number,
+  message = "",
+): boolean {
+  if (status >= 500) return true;
+  if (status === 408 || status === 413 || status === 429 || status === 499) {
+    return true;
+  }
+  return /payload|too large|timeout|timed out|error code: 11\d\d/i.test(
+    message,
+  );
+}
 
 /** §2.2 PR 明细表总计行的名字（原版 `*Total` 解析后 `name` = `Total`）。 */
 export const TOTAL_STAT_NAME = "Total";
@@ -337,11 +372,12 @@ export async function mapLimit<T, R>(
 }
 
 /**
- * 单片交付路径（§14.14）：
+ * 单片交付路径（§14.14 / §14.19）：
  * - `graphql`：`createCommitOnBranch` —— GitHub 自动 PGP 签名，PR 带 Verified 徽章（R1）；
  * - `rest`：`createBlob` + `createTreeWithShas` + `createCommit` —— 请求体里只有 blob sha，
- *   内容单独上传，因此**不受 GraphQL envelope 的 10MB 限制**；代价是该 commit 没有 GitHub
- *   签名（无 Verified 徽章）。专供"压缩后仍 >10MB"的大图，否则这类文件永远送不出去。
+ *   内容单独上传，因此不受 GraphQL payload 限制；代价是该 commit 没有 GitHub 签名
+ *   （无 Verified 徽章），只留给"产物 > {@link GRAPHQL_PRODUCT_CEILING}"或 GraphQL 通道
+ *   反复失败的极端兜底。
  */
 export type DeliveryRoute = "graphql" | "rest";
 
@@ -350,7 +386,7 @@ export function deliveryRoute(
   imageCount: number,
   totalBytes: number,
   maxCount: number = MAX_PR_IMAGES,
-  maxBytes: number = MAX_PR_TOTAL_BYTES,
+  maxBytes: number = GRAPHQL_PRODUCT_CEILING,
 ): DeliveryRoute {
   return withinPrBudget(imageCount, totalBytes, maxCount, maxBytes)
     ? "graphql"

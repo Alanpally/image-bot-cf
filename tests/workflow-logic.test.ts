@@ -9,6 +9,7 @@ import { readFileSync } from "node:fs";
 
 import {
   BATCH_SIZE,
+  GRAPHQL_PRODUCT_CEILING,
   MAX_PR_IMAGES,
   MAX_PR_TOTAL_BYTES,
   buildImageStats,
@@ -24,6 +25,7 @@ import {
   splitOwnerRepo,
   classifyScanEntry,
   deliveryRoute,
+  recoverableCommitFailure,
   isDefinitiveSkip,
   mapLimit,
   stagingRefForRun,
@@ -553,19 +555,53 @@ describe("mapLimit（commit 步重放取 blob 的并发闸门）", () => {
   });
 });
 
-describe("交付通道选择（§14.14：GraphQL 安全区 vs REST blob 通道）", () => {
-  it("在预算内 → graphql（保留 Verified 徽章）", () => {
-    expect(deliveryRoute(10, 5 * 1024 * 1024)).toBe("graphql");
-    expect(deliveryRoute(500, 10 * 1024 * 1024)).toBe("graphql");
+describe("交付通道选择（§14.14 / §14.19：GraphQL 安全区 vs REST blob 通道）", () => {
+  it("常量按实测口径：切片预算 10MB，GraphQL 产物上限 20MB", () => {
+    expect(MAX_PR_TOTAL_BYTES).toBe(10 * 1024 * 1024);
+    expect(GRAPHQL_PRODUCT_CEILING).toBe(20 * 1024 * 1024);
   });
 
-  it("超字节预算 → rest（大图唯一的交付方式）", () => {
-    expect(deliveryRoute(1, 10 * 1024 * 1024 + 1)).toBe("rest");
-    expect(deliveryRoute(1, 25 * 1024 * 1024)).toBe("rest");
+  it("在 GraphQL 上限内 → graphql（保留 Verified 徽章）", () => {
+    expect(deliveryRoute(10, 5 * 1024 * 1024)).toBe("graphql");
+    expect(deliveryRoute(500, 10 * 1024 * 1024)).toBe("graphql");
+    // §14.19：单文件超切片预算、但仍在 GitHub 能力内 → 仍然是 graphql
+    expect(deliveryRoute(1, 10 * 1024 * 1024 + 1)).toBe("graphql");
+    expect(deliveryRoute(2, 16.6 * 1024 * 1024)).toBe("graphql");
+    expect(deliveryRoute(1, GRAPHQL_PRODUCT_CEILING)).toBe("graphql");
+  });
+
+  it("超产物上限 → rest（极端大图才降级）", () => {
+    expect(deliveryRoute(1, GRAPHQL_PRODUCT_CEILING + 1)).toBe("rest");
+    expect(deliveryRoute(1, 30 * 1024 * 1024)).toBe("rest");
   });
 
   it("超张数上限 → rest（极端：单片 >500 个文件）", () => {
     expect(deliveryRoute(501, 1024)).toBe("rest");
+  });
+});
+
+describe("GraphQL 提交失败可否降级 REST（§14.19 fail-open）", () => {
+  it("通道问题：5xx / 边缘 499 / 413 / 限速 → 可降级", () => {
+    expect(recoverableCommitFailure(500)).toBe(true);
+    expect(recoverableCommitFailure(502)).toBe(true);
+    expect(recoverableCommitFailure(504)).toBe(true);
+    expect(recoverableCommitFailure(499)).toBe(true);
+    expect(recoverableCommitFailure(413)).toBe(true);
+    expect(recoverableCommitFailure(429)).toBe(true);
+    // GitHub 的 payload 溢出走 GraphQL errors，被包成 502 + 原文
+    expect(
+      recoverableCommitFailure(
+        502,
+        "GraphQL createCommitOnBranch failed: The request payload cannot be larger than 45MB",
+      ),
+    ).toBe(true);
+  });
+
+  it("语义错误：换通道也不会变好 → 不降级", () => {
+    expect(recoverableCommitFailure(401)).toBe(false);
+    expect(recoverableCommitFailure(403)).toBe(false);
+    expect(recoverableCommitFailure(404)).toBe(false);
+    expect(recoverableCommitFailure(422)).toBe(false);
   });
 });
 

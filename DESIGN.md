@@ -50,8 +50,8 @@
 | D17 | 计费层（2026-11-18）：Marketplace 套餐驱动私有仓配额——五档对齐原版现价（OSS \$0/0、Agency \$79/3、Enterprise \$199/10、Gold \$399/25、Platinum \$799/100，价格为展示元数据；D2 不变：prTitle/prBody 免费）；`marketplace_purchase` webhook（**挂在 listing 页而非 App 设置**，官方文档定案）→ `marketplace_purchases` 表；`effectivePrivateCap` 解析链 = 套餐映射 > FREE_PRIVATE_CAP(0) > env（自托管）；run 级执行补齐 D16（`is_private` 列 + RunDescriptor.private 三处喂入）                                                | 事件不重投（官方）→ 配额判错向免费档保守收敛，对账 API 留作后续；BILLING_MODE 缺省 off = 线上零变化，listing 上线后开启                                                  |
 | D18 | 巨仓分批 PR（2026-11-28 决定）：单 PR 超过阈值（≤500 图且正文 ≤60k 字符）时拆成多个 PR（`imgbot`、`imgbot-2`…），每片仍 base + 单 commit；各片不要求同时合并，各自统计本片                                                                                                                                                                                                                                                                                                                                                     | 单 PR 受 65,536 字符正文上限约束（实测 800 行 @60 字符路径 = 78,969），提高上限覆盖不了长路径；上游只有单 PR，属可见偏差                                                 |
 | D19 | `.imgbotconfig` 新增 `maxFilesPerPr`（2026-11-28）：单 PR 最多多少张图，默认 200，夹到 [50,500]；超出部分由 D18 的分片消化                                                                                                                                                                                                                                                                                                                                                                                                     | 上游没有该字段（上游固定单 PR）；不给用户这个旋钮，就只能拿一个全局常量赌所有仓库的 PR 长度                                                                              |
-| D20 | PR body 追加「未优化」披露折叠段（2026-11-29 用户决策）：本轮跳过里**异常项**（`too_large`/`out_of_memory`/`decode_failed`/`unsupported`）逐条列出（上限 50 条且渲染 ≤4k 字符 + “+N more”），`not_smaller`/波次延后/扫描截断只给一行计数；无跳过时正文字节不变。实现为 magic tag `{skipped_details}`（默认模板已含，自定义 `prBody` 想展示需自己放）。commit message 不放：`parseStats` 遇未知行整段返回 null | 原版只列成功项 → 维护者看不到「为什么这张没动」，大图/内存墙会被误读成产品质量问题（§14.16） |
-| D21 | 每仓一条 **digest issue**（2026-11-29 用户决策）：把「哪些图片没能优化」写到仓库 Issues 列表（异常项逐条、`not_smaller`/延后/截断只计数；结论没变不重写、清零自动关、复发重开）。App 新增 `Issues: read & write` | Check Run 挂在 commit 上，休眠仓（最近没有新 commit）等于不可见（§14.17）；issue 常驻且只在我们自己发起的 run 里写，是唯一覆盖「无 PR、无新 commit」的仓库内渠道 |
+| D20 | PR body 追加「未优化」披露折叠段（2026-11-29 用户决策）：本轮跳过里**异常项**（`too_large`/`out_of_memory`/`decode_failed`/`unsupported`）逐条列出（上限 50 条且渲染 ≤4k 字符 + “+N more”），`not_smaller`/波次延后/扫描截断只给一行计数；无跳过时正文字节不变。实现为 magic tag `{skipped_details}`（默认模板已含，自定义 `prBody` 想展示需自己放）。commit message 不放：`parseStats` 遇未知行整段返回 null                                                                                                                  | 原版只列成功项 → 维护者看不到「为什么这张没动」，大图/内存墙会被误读成产品质量问题（§14.16）                                                                             |
+| D21 | 每仓一条 **digest issue**（2026-11-29 用户决策）：把「哪些图片没能优化」写到仓库 Issues 列表（异常项逐条、`not_smaller`/延后/截断只计数；结论没变不重写、清零自动关、复发重开）。App 新增 `Issues: read & write`                                                                                                                                                                                                                                                                                                               | Check Run 挂在 commit 上，休眠仓（最近没有新 commit）等于不可见（§14.17）；issue 常驻且只在我们自己发起的 run 里写，是唯一覆盖「无 PR、无新 commit」的仓库内渠道         |
 
 > **D17 附注（2026-11-28）**：付费档已撤下（仅剩 `Open source` 免费档）；依据与加回前置条件见 §P3「已撤下全部付费档」。
 
@@ -250,7 +250,7 @@ Containers(beta): sharp/image_optim 处理 ≥8MP/15MB 大图 + GIF 1:1 兜底
 2. `GraphQL createCommitOnBranch`（`fileChanges.additions: [{path, contents: base64}]`，`expectedHeadOid` = base 头）——`contents` 强制 Base64（文本/二进制同规）
 3. `POST /pulls` 或 `PATCH /pulls/{n}`（原地更新 body）
 
-> 历史注记：早期方案是 `createTree` 内联 content（二进制不安全）→ 逐图 `POST /git/blobs` + tree 引用（N+4 次写调用）；GraphQL 方案把这些全部收敛为 **1 次内容调用**。唯一残留风险：超大 PR 的单请求体体积（~15MB 级实测未触顶，极限待观测）。
+> 历史注记：早期方案是 `createTree` 内联 content（二进制不安全）→ 逐图 `POST /git/blobs` + tree 引用（N+4 次写调用）；GraphQL 方案把这些全部收敛为 **1 次内容调用**。唯一残留风险是单请求体体积——2026-11-29 实测定性（§14.19）：GitHub 硬上限 **45MB payload**，31MB body（22MB 图）仍是 `verified: true`；而本机测到的 499 是**上行超过 ~10s** 被边缘掐断，与体积无关。
 
 ### 4.3 提交签名与 Verified 徽章（P1 决策门）
 
@@ -261,6 +261,10 @@ Containers(beta): sharp/image_optim 处理 ≥8MP/15MB 大图 + GIF 1:1 兜底
 | C. REST 不签名                        | 无徽章；"Require signed commits" 规则下会被拒 | 无限制                                           | 零成本                   | 仅当 A/B 都不可行（不满足"相同体验"） |
 
 **定案（2026-11-17）：A**。真仓探针 + 真实流水线双重实测：`verified: true, reason: "valid"`（GitHub 亲签 PGP，committer=GitHub、author=`{app}[bot]`）；`FileAddition.contents` 强制 Base64、二进制逐字节保真（60KB PNG 实测）；文本与二进制同规。B 保留为备胎（openpgp.js + 密钥管理），C 否决。
+
+> 2026-11-29 补（§14.19）：通道选择**不再是徽章代价的主要来源**。GraphQL 的产物上限从
+> 自设的 10MB 抬到实测安全的 20MB（`GRAPHQL_PRODUCT_CEILING`），大图分片回到 GitHub 亲签
+> 通道；REST 只留给 >20MB 的极端产物和 GraphQL 通道反复失败的兜底（fail-open）。
 
 ---
 
@@ -299,15 +303,15 @@ queued → scanning → optimizing → committing → pr_open
 
 ### 5.3 Workflow `OptimizeRun` 步骤（步名确定性，勿用时间戳）
 
-| 步                       | 内容                                                                                                                                                                                                                | 重试 | 超时                   | 注意                                                   |
-| ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---- | ---------------------- | ------------------------------------------------------ |
-| `init-run`               | D1 建 run 行、DO 抢锁（抢不到→防抖合并进现有 run）                                                                                                                                                                  | 3    | 30s                    | 幂等：`run_id` 已存在则直接成功                        |
-| `load-config`            | 取 `.imgbotconfig` blob 并解析（§2.3）                                                                                                                                                                              | 3    | 1min                   | 无文件 = 全默认                                        |
-| `scan-tree`              | 递归 tree → 过滤扩展名/忽略规则 → 与 `image_cache` 比对 → 待优化清单                                                                                                                                                | 3    | 5min                   | 输出 R2 key 清单（**步返回 ≤1MiB**，大清单分页为多步） |
-| `optimize-batch-{chunk}` | 每块 ≤10 图且 ≤8MB 源字节（§14.16）：取 blob→R2→按格式派发编解码→仅保留变小者→**结果入 R2（`.opt`）+ 记统计**（不再逐图建 blob，入库收敛到 commit 步）；整块失败 → `optimize-image-{i}-{j}` 单图兜底 | 2    | 10min，`cpu_ms:300000` | 并发=1；块内逐图 try/catch（只兜 JS 异常，OOM 靠步级隔离）；>8MP/15MB 路由 §6.3        |
-| `commit`                 | 人类守卫（tip 非 bot → `aborted_by_human`）→ 暂存分支重建 commit（D5 终稿）→ **GraphQL `createCommitOnBranch`（GitHub 自动 PGP 签名，§4.3-A）**→ imgbot 一次性 force 落位；步首过 `minKBReduced` 阈值门（全量口径） | 3    | 5min                   | 失败重试需幂等（先查 ref 当前 sha 是否已是产物）       |
-| `open-pr`                | 阈值判断 → 创建/更新 PR（模板 §2.2）→ D1 记 `pulls`                                                                                                                                                                 | 3    | 5min                   | 与 `commit` 同为幂等关键路径                           |
-| `cleanup`                | R2 清暂存（TTL 双保险）、run 终态、释锁                                                                                                                                                                             | 3    | 1min                   | —                                                      |
+| 步                       | 内容                                                                                                                                                                                                                | 重试 | 超时                   | 注意                                                                            |
+| ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---- | ---------------------- | ------------------------------------------------------------------------------- |
+| `init-run`               | D1 建 run 行、DO 抢锁（抢不到→防抖合并进现有 run）                                                                                                                                                                  | 3    | 30s                    | 幂等：`run_id` 已存在则直接成功                                                 |
+| `load-config`            | 取 `.imgbotconfig` blob 并解析（§2.3）                                                                                                                                                                              | 3    | 1min                   | 无文件 = 全默认                                                                 |
+| `scan-tree`              | 递归 tree → 过滤扩展名/忽略规则 → 与 `image_cache` 比对 → 待优化清单                                                                                                                                                | 3    | 5min                   | 输出 R2 key 清单（**步返回 ≤1MiB**，大清单分页为多步）                          |
+| `optimize-batch-{chunk}` | 每块 ≤10 图且 ≤8MB 源字节（§14.16）：取 blob→R2→按格式派发编解码→仅保留变小者→**结果入 R2（`.opt`）+ 记统计**（不再逐图建 blob，入库收敛到 commit 步）；整块失败 → `optimize-image-{i}-{j}` 单图兜底                | 2    | 10min，`cpu_ms:300000` | 并发=1；块内逐图 try/catch（只兜 JS 异常，OOM 靠步级隔离）；>8MP/15MB 路由 §6.3 |
+| `commit`                 | 人类守卫（tip 非 bot → `aborted_by_human`）→ 暂存分支重建 commit（D5 终稿）→ **GraphQL `createCommitOnBranch`（GitHub 自动 PGP 签名，§4.3-A）**→ imgbot 一次性 force 落位；步首过 `minKBReduced` 阈值门（全量口径） | 3    | 5min                   | 失败重试需幂等（先查 ref 当前 sha 是否已是产物）                                |
+| `open-pr`                | 阈值判断 → 创建/更新 PR（模板 §2.2）→ D1 记 `pulls`                                                                                                                                                                 | 3    | 5min                   | 与 `commit` 同为幂等关键路径                                                    |
+| `cleanup`                | R2 清暂存（TTL 双保险）、run 终态、释锁                                                                                                                                                                             | 3    | 1min                   | —                                                                               |
 
 > 块大小 10 图、每步 5min CPU：按实测 ~130ms/MP（有损 JPEG）/ ~50-300ms/MP（PNG），一块 ≈ 数秒 CPU，余量充足；巨仓 = 多块，墙钟不限。
 
@@ -880,23 +884,25 @@ base 重新优化），**绝不拿原图凑数**。实测坑：一条损坏的�
 
 **结果（全部通过）**：
 
-| 阶段 | 结果 |
-| --- | --- |
-| 首次运行 | 843 张扫描、840 张优化（3 张 not_smaller/unsupported）→ **5 个 PR**：200/200/200/200/40 |
-| 合并第一片 | 剩余 640 张**跨片重放**重新打包成 4 个 PR；`imgbot-5` 关闭 + 分支删除 |
-| 逐字节核对 | 4 个 PR 共 640 个文件，**640 个字节与 base 不同**，0 个未变、0 个变大 |
-| 全部合并 | 再跑一轮 `skipped_nochange`、`images_optimized:0`、`imgbot*` 零残留、无 open PR |
-| 收益 | 840 张图标 8.74MB → 7.08MB（**-1.58MB / -19%**） |
+| 阶段       | 结果                                                                                    |
+| ---------- | --------------------------------------------------------------------------------------- |
+| 首次运行   | 843 张扫描、840 张优化（3 张 not_smaller/unsupported）→ **5 个 PR**：200/200/200/200/40 |
+| 合并第一片 | 剩余 640 张**跨片重放**重新打包成 4 个 PR；`imgbot-5` 关闭 + 分支删除                   |
+| 逐字节核对 | 4 个 PR 共 640 个文件，**640 个字节与 base 不同**，0 个未变、0 个变大                   |
+| 全部合并   | 再跑一轮 `skipped_nochange`、`images_optimized:0`、`imgbot*` 零残留、无 open PR         |
+| 收益       | 840 张图标 8.74MB → 7.08MB（**-1.58MB / -19%**）                                        |
 
 **新发现 A（已修，`c24d8e3c`）**：`commit` 步逐张串行取重放 blob（每张一次 GitHub 请求）
-+ 逐条串行写 `image_cache`，200 张/片 ≈ 100s；640 条重放直接把 5 分钟步骤超时撑爆，
-重试再超时 → run 永远完不成（真仓实测 300s 超时）。修法：`mapLimit(8)` 并发取 blob
-（内存上界 = 单片 10MB 预算）+ D1 `batch()` 按 100 条分组写 + commit 步预算提到 10 分钟。
-实测同一步骤 **300s 超时 → 56s**。
+
+- 逐条串行写 `image_cache`，200 张/片 ≈ 100s；640 条重放直接把 5 分钟步骤超时撑爆，
+  重试再超时 → run 永远完不成（真仓实测 300s 超时）。修法：`mapLimit(8)` 并发取 blob
+  （内存上界 = 单片 10MB 预算）+ D1 `batch()` 按 100 条分组写 + commit 步预算提到 10 分钟。
+  实测同一步骤 **300s 超时 → 56s**。
 
 **新发现 B（未修，需要设计）**：交付天花板是**字节**不是张数——单 PR 10MB × 20 片 ≈ 200MB/次。
 `bing-wallpaper/` 1.46GB 因此永远 `skipped_payload`；更细的问题是**单张压缩后 >10MB 的图
 即使独占一片也交付不了**。要支持这类仓需要：
+
 1. 分片按**估算产物字节**切（现在是张数 + 正文字符，字节只在提交前事后检查）；
 2. **多轮交付**：每轮只发 ≤20 片，未发的留到下一轮（需要"本轮预算"语义 + 巡检推进）；
 3. 单张超预算的策略（提高单 PR 上限需重新实测 GraphQL payload；或走 slim 通道/跳过并明示）。
@@ -908,11 +914,11 @@ base 重新优化），**绝不拿原图凑数**。实测坑：一条损坏的�
 
 **能不能保留按张数交付？** 能，而且不是"二选一"：三个上限**同时生效、谁先到谁收口**。
 
-| 闸门 | 值 | 管什么 |
-| --- | --- | --- |
-| 张数 `maxFilesPerPr` | 默认 200（50–500，用户可见） | 一个 PR 最多几个文件（审阅体验） |
-| 源字节 `PR_SOURCE_BYTES_BUDGET` | 10MB（= 单 PR 产物预算） | 这个 PR 能不能真的送出去 |
-| 正文 `PR_BODY_CHAR_BUDGET` | 60k 字符 | GitHub 的正文长度 |
+| 闸门                            | 值                           | 管什么                           |
+| ------------------------------- | ---------------------------- | -------------------------------- |
+| 张数 `maxFilesPerPr`            | 默认 200（50–500，用户可见） | 一个 PR 最多几个文件（审阅体验） |
+| 源字节 `PR_SOURCE_BYTES_BUDGET` | 10MB（= 单 PR 产物预算）     | 这个 PR 能不能真的送出去         |
+| 正文 `PR_BODY_CHAR_BUDGET`      | 60k 字符                     | GitHub 的正文长度                |
 
 小图仓：张数先到 → **行为与之前完全一致**（默认 200 张/PR）。大图仓：字节先到 → 200 张用不满，
 一个 PR 可能只有 1–2 张。`maxFilesPerPr` 从"唯一上限"变成"上限之一"，语义（最多几张）没变。
@@ -959,6 +965,7 @@ UHD 照片的产物基本仍在 10MB 以上。`createCommitOnBranch` 的 envelop
 旧行为是整个 run `skipped_payload`，**一张大图就能判死整轮**，与"处理全部图片"的目标直接冲突。
 
 **方案**：按单片载荷选通道（`deliveryRoute`）。
+
 - 预算内 → `graphql`（`createCommitOnBranch`，GitHub 自动签名，PR 带 Verified 徽章，R1 原样）；
 - 超预算 → `rest`：`createBlob` 逐张上传内容（单个 blob 上限 100MB）→ `createTreeWithShas`
   （请求体里只有 blob sha）→ `createCommit` → force 分支。**请求体与图片字节数无关**，
@@ -968,7 +975,13 @@ UHD 照片的产物基本仍在 10MB 以上。`createCommitOnBranch` 的 envelop
 **代价**：REST commit 不是 GitHub 签名的 → 那个 PR（仅大图分片）没有 Verified 徽章。
 这是 R1"一律 Verified"的显式例外，换来的是大图可以被交付。
 
+> 2026-11-29 修正（§14.19）：这条"例外"覆盖的范围被实测缩小了一个数量级。当时的 10MB 是
+> **自设**预算而非 GitHub 限制——45MB 才是硬上限，31MB body 实测仍 `verified: true`。现在
+> 产物 20MB 以内一律走 GraphQL（含 10.4/11.5/11.6/16.6/16.6MB 那 5 片），REST 只剩
+> ">20MB 产物"与"GraphQL 通道 fail-open"两种触发条件。
+
 **行为变化**：
+
 1. 大图不再让整轮 `skipped_payload`；`skipped_payload` 只剩"分片张数本身就超上限"这种不可达分支。
 2. 分片仍按源字节 10MB 切，所以大图通常独占一片 → PR 里就 1–2 个文件。
 3. 提交里若记录的 `result_size` 与实际 blob 有出入（陈旧行），graphql 路径的超限检查会**改走 REST**，
@@ -979,6 +992,7 @@ UHD 照片的产物基本仍在 10MB 以上。`createCommitOnBranch` 的 envelop
 
 **真仓验证（2026-11-29，`AlanVane/pictures` 全仓放开）**：删掉临时的 `.imgbotconfig`（不再排除
 壁纸目录）后跑第 1 波：
+
 - 1153 张里 840 张图标已是 base 里的产物（own-artifact 跳过），待处理 ≈310 张 → 本轮切片 20 片、
   **优化并交付 27 张**，其余延后（片数预算）；
 - 20 个 PR，其中 **15 个走 GraphQL（commit 已验证）**、**5 个走 REST（未签名）**，
@@ -994,12 +1008,12 @@ UHD 照片的产物基本仍在 10MB 以上。`createCommitOnBranch` 的 envelop
 
 **全仓终态**（`AlanVane/pictures`，1153 张）：
 
-| 目录 | 总数 | 已是我们的产物 | 压不动（负向） | 未处理 |
-| --- | --- | --- | --- | --- |
-| `icons/` | 818 | 818 | 0 | 0 |
-| `bing-wallpaper/` | 273 | 265 | 0 | 8 |
-| `wallpaper/` | 37 | 34 | 3 | 0 |
-| `logo/` | 25 | 22 | 3 | 0 |
+| 目录              | 总数 | 已是我们的产物 | 压不动（负向） | 未处理 |
+| ----------------- | ---- | -------------- | -------------- | ------ |
+| `icons/`          | 818  | 818            | 0              | 0      |
+| `bing-wallpaper/` | 273  | 265            | 0              | 8      |
+| `wallpaper/`      | 37   | 34             | 3              | 0      |
+| `logo/`           | 25   | 22             | 3              | 0      |
 
 体积：**1494.7MB → 1329.3MB（省 165.4MB，11.1%）**。共 9 波、约 230 个 PR（每波 13–20 个），
 每波都做了"逐字节确实变小"抽查（unchanged=0 / bigger=0）。
@@ -1034,6 +1048,7 @@ R2 key），单图步骤的步名由 `{块序, 图序}` 决定（确定性，无
 记忆化，重放不会重复执行。
 
 **平台语义（已核对官方文档，2026-11-29）**：
+
 - `try/catch` 包住 `step.do` 是 Workflows 官方支持的"步骤失败不连带实例"的方式
   （<https://developers.cloudflare.com/workflows/build/sleeping-and-retrying/#catch-workflow-errors>）；
   失败步会被持久化，重放时**直接重抛，不再执行步体**。
@@ -1073,15 +1088,15 @@ R2 key），单图步骤的步名由 `{块序, 图序}` 决定（确定性，无
 
 **状态机**（`src/workflow/report.ts` 纯函数 `decideReportAction`）：
 
-| 本轮异常项 | 已有 issue | 结论 |
-| --- | --- | --- |
-| 无 | 无 | `none`（一个 API 调用都不发） |
-| 无 | 开着 | `close` |
-| 无 | 已关 | `none` |
-| 有 | 无 | `create` |
-| 有 | 开着、指纹变了 | `update` |
-| 有 | 开着、指纹一致 | `none`（典型稳态：同一批大图不重复写） |
-| 有 | 已关（我们关的或维护者手动关的） | `update`（正文 + `state=open` 一起 PATCH） |
+| 本轮异常项 | 已有 issue                       | 结论                                       |
+| ---------- | -------------------------------- | ------------------------------------------ |
+| 无         | 无                               | `none`（一个 API 调用都不发）              |
+| 无         | 开着                             | `close`                                    |
+| 无         | 已关                             | `none`                                     |
+| 有         | 无                               | `create`                                   |
+| 有         | 开着、指纹变了                   | `update`                                   |
+| 有         | 开着、指纹一致                   | `none`（典型稳态：同一批大图不重复写）     |
+| 有         | 已关（我们关的或维护者手动关的） | `update`（正文 + `state=open` 一起 PATCH） |
 
 **指纹**只覆盖**异常集合**（`path + reason` 排序后拼接，再 sha256）与披露截断/扫描截断数；
 `not_smaller`、波次延后这类每轮波动的计数**不进指纹**，否则 issue 会被每轮重写。
@@ -1103,6 +1118,7 @@ ALTER TABLE repos ADD COLUMN report_fingerprint TEXT;
 ```
 
 **已知限制**：
+
 - 仓库**禁用了 Issues** → `POST /issues` 返回 410，只落日志（该仓这类信息仍只能靠 PR body）；
 - 标题兜底只翻前 3 页（300 条）issue，正常一页即命中；
 - 有 PR 的 run 里同一批跳过会同时出现在 PR body 和 issue 里——PR 是审阅现场、issue 是常驻状态，
@@ -1145,10 +1161,11 @@ ALTER TABLE repos ADD COLUMN report_fingerprint TEXT;
 混合波次里"已一致"的片依旧会走 `open-pr` 的 `findOpenPullByHead` + `updatePullBody`。
 
 **测试**：`shardMatchesTip` 七例（一致/缺路径/sha 不同/tip 残留图片/额外非图片/base 移动/空 overlay）
-+ `pr-shards` 的接线断言（跳过判定必须先于 `deliverShardViaRest`）。
-**真仓验证未做**：判据是纯数据比对，且"跳过后 PR 不被对账关掉"依赖上面的 `plannedBranches` 修正；
-下一次慢合并窗口（20 片开着再触发一轮）应在 `workflows instances describe` 里看到
-`shard imgbot-N content already at tip` 且 PR 列表不变。
+
+- `pr-shards` 的接线断言（跳过判定必须先于 `deliverShardViaRest`）。
+  **真仓验证未做**：判据是纯数据比对，且"跳过后 PR 不被对账关掉"依赖上面的 `plannedBranches` 修正；
+  下一次慢合并窗口（20 片开着再触发一轮）应在 `workflows instances describe` 里看到
+  `shard imgbot-N content already at tip` 且 PR 列表不变。
 
 **为什么不再往前走（2026-11-29 决定：接受现状）**：还有一类重传是"内容与 tip 一致、但 tip 落后于新 base"
 时的重建（典型：别的 PR 先合并）。理论上可以跳过，但 PR 会一直显示落后 base，仓库一旦要求
@@ -1157,3 +1174,61 @@ ALTER TABLE repos ADD COLUMN report_fingerprint TEXT;
 而"重建时不传字节"（`createTreeWithShas` 复用已有 blob）受限于 GraphQL 通道强制带内容：
 零重传与 Verified 徽章在现有 API 下不能兼得（R1 的例外见 §14.14），故维持"重建走 GraphQL、
 带 Verified、按字节重传"。真要再优化，先加 `staleTip` 计数拿数据再谈。
+
+### 14.19 GraphQL 载荷上限实测（2026-11-29）：45MB 硬顶 + 10s 上行超时
+
+**起因**：`pictures` 全仓那一轮有 5 个 PR 没有 Verified 徽章（§14.14 的显式例外）。产物
+10.4 / 11.5 / 16.6 / 16.6 / 11.6MB → `deliveryRoute` 判 `rest`。问题是：**这个 10MB 门槛
+是自设的**，从来没有实测过 GitHub 侧的上限。
+
+**探针**（`scripts/probe-graphql-limit.mjs`）：建非默认分支（`refs/heads/{default_branch}`
+以外 → `src/ingress/events.ts` 直接忽略，不触发 run），按体积升序打
+`createCommitOnBranch`，首次失败即停，收尾删分支。
+
+**第一轮结论错了三次，值得记下来**：
+
+1. 本机（Node + curl 都一样）12MB 源 → **499**，且 1MB 源也 499 —— 一度以为是 ~2MB 的
+   体积上限。实际是**脚本 bug**：`branch` 字段该写 `repositoryNameWithOwner`，写错时
+   GraphQL 把整个 `input` 回显进 `extensions.value`，错误响应本身就巨大。
+2. 修正字段后 2.0MB body 过、2.4MB body 499，看着像 ~2.5MB 的天花板。
+3. **节流实验推翻体积假设**：2.0MB body @400KB/s（约 5s）→ 200；1.3MB body @110KB/s
+   （约 12s）→ 499，且 `size_upload` 只发出 660KB/1.3MB。→ **GitHub 边缘对请求体上传有
+   约 10s 的耐心**，超时即掐断（返回 499，`server=github.com`、`content-length: 0`）。
+
+**权威数据必须由 Worker 发送**（生产路径的发送方就是 Worker，本机上行 ~230KB/s 会
+系统性地把结论压到 2MB 以下）。用一个一次性 Worker（部署 → 打点 → 删除）测得：
+
+| 源体积 | body | 结果 |
+| --- | --- | --- |
+| 1MB | 1.4MB | 200，`verified: true` |
+| 6MB | 8.4MB | 200，`verified: true` |
+| 12MB | 16.8MB | 200，`verified: true` |
+| 17MB | 23.8MB | 200，`verified: true` |
+| 22MB | 30.8MB | 200，`verified: true` |
+| 30MB | 41.9MB | **504**（GitHub 服务端处理超时，可重试区） |
+| 40MB | 55.9MB | **`The request payload cannot be larger than 45MB`** |
+| 50MB | 56MB+ | **Cloudflare 1102**（发送端先撞内存/CPU，GitHub 上限还没到） |
+
+**定案**：
+
+- `GRAPHQL_PRODUCT_CEILING = 20MB`（产物字节）。body ≈ 26.7MB：距 45MB 硬顶 40% 余量、
+  避开 42MB 的 504 区；内存峰值 ≈ 3× body ≈ 80MB（base64 串 + JSON string + UTF-8 编码），
+  在 128MB 墙以内但需要真仓确认（探针在 ~60MB 时通过 31MB body）。
+- `MAX_PR_TOTAL_BYTES = 10MB` **不动**，它现在是纯粹的**切片预算**（PR 装多少文件、审阅体验），
+  不再冒充传输上限。两个常量分工写在 `src/workflow/logic.ts`。
+- **fail-open**（`recoverableCommitFailure` + `commitOnBranchWithRetry`）：GraphQL 提交遇
+  5xx / 499 / 504 / 413 / 429（含"payload 超限"被包成 502 的情形）→ **内联重试一次**，
+  仍失败就降级 REST 通道交付，不判 run failed。语义错误（401/403/404/422）照旧上抛。
+  两个提交点（多片循环 + 单 PR 路径）都接线。
+
+**副作用清单**：`deliveryRoute` 默认上限改成 ceiling；`optimize-run` 的提交期重检
+（陈旧 `result_size`）同步用 ceiling；`stale-base-guard` 的结构断言从
+`createCommitOnBranch(` 换成 `commitOnBranchWithRetry(`（守卫顺序契约不变）。
+
+**未做/待验证**：
+
+- 真仓验证：`pictures` 重跑，预期那 5 片全部 graphql + Verified；同时观察 commit 步是否
+  OOM（若 OOM，回落 14MB，只覆盖 3 片）。
+- 20MB 是**单个 PR 的总产物**口径；一张 20MB 图独占一片时 body 26.7MB，仍在安全区。真出现
+  >20MB 的单图，仍然只有 REST（无徽章）这一条路——那时才需要自签（§4.3 备胎 B / SSH 签名）。
+- 探针脚本保留，但**本机只能验证 ≤2MB**（10s 上行超时）；要重定上限必须用 Worker 发送。
