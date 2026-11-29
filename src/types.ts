@@ -205,6 +205,11 @@ export interface Env {
   /** P3 仪表盘 OAuth（App 页 OAuth credentials 生成）。 */
   GITHUB_CLIENT_ID: string;
   GITHUB_CLIENT_SECRET: string;
+  /**
+   * 可选：GitHub REST 基址覆盖（缺省 `https://api.github.com`）。
+   * 只用于本地 e2e / GitHub Enterprise；OAuth 端点仍是 github.com。
+   */
+  GITHUB_API_BASE?: string;
   /** P3 仪表盘 "Install now" 直达安装页（可选；缺省前端兜底到 GitHub 安装管理页）。 */
   GITHUB_APP_SLUG?: string;
   /**

@@ -19,6 +19,7 @@ import {
   runScheduleSweep,
 } from "./ingress/scheduled";
 import { withSecurityHeaders } from "./security";
+import { configureGithubApiBase } from "./github/http";
 import {
   DEAD_LETTER_QUEUE,
   handleDeadLetterBatch,
@@ -35,6 +36,8 @@ export default {
     env: Env,
     ctx: ExecutionContext,
   ): Promise<Response> {
+    // 本地 e2e / GHES 可把 REST 基址指到假服务；未配置时保持 api.github.com。
+    configureGithubApiBase(env.GITHUB_API_BASE);
     // P0 加固：API / OAuth / 静态资产的**所有**响应统一挂安全头。
     return withSecurityHeaders(await dispatch(request, env, ctx));
   },

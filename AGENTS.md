@@ -8,6 +8,7 @@ Imgbot（GitHub 图片优化机器人）在 Cloudflare 上的完整重建：GitH
 
 ```bash
 npm run typecheck && npm test     # 完成判据：两者零错（别写死数量，以输出为准）
+npm run e2e && npm run e2e:real   # 前端：mock API 套件 + 真 Worker/真 D1 套件（本地，无需凭据）
 npx wrangler deploy               # 同时构建 container/ 的 Docker 镜像（首次较慢）
 ```
 

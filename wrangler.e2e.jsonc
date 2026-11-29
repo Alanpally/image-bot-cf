@@ -1,0 +1,55 @@
+{
+  // Local-only e2e Worker: real D1 + DO + Workflows, no containers/R2/queues.
+  // GitHub is redirected to e2e/real/mock-github.mjs; the App key is generated
+  // per run by e2e/real/prepare.mjs and passed via --var (never committed).
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "image-bot-cf-e2e",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-11-01",
+  "compatibility_flags": [
+    "nodejs_compat"
+  ],
+  "assets": {
+    "directory": "./public",
+    "binding": "ASSETS",
+    "not_found_handling": "single-page-application"
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "image-bot-e2e",
+      "database_id": "00000000-0000-0000-0000-000000000000"
+    }
+  ],
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "REPO_LOCK",
+        "class_name": "RepoLock"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": [
+        "RepoLock"
+      ]
+    }
+  ],
+  "workflows": [
+    {
+      "name": "optimize-run-e2e",
+      "binding": "OPTIMIZE",
+      "class_name": "OptimizeRun"
+    }
+  ],
+  "vars": {
+    "GITHUB_API_BASE": "http://127.0.0.1:4199",
+    "GITHUB_APP_ID": "1",
+    "GITHUB_WEBHOOK_SECRET": "e2e-webhook-secret",
+    "GITHUB_CLIENT_ID": "e2e-client-id",
+    "GITHUB_CLIENT_SECRET": "e2e-client-secret",
+    "PUBLIC_BASE_URL": "http://127.0.0.1:8788"
+  }
+}

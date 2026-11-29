@@ -656,7 +656,7 @@ GET  /api/repos/{o}/{r}/stats           → {totals, recentRuns[], pulls[]}
 
 ### 13.7 已知弱点与待办
 
-1. **前端 e2e 只覆盖 mock API**：`e2e/` 5 个 spec（369 行：登录/仪表盘/状态/响应式/文案）在 CI 跑，但后端是 `serve.mjs` 的 mock；对真实 Worker + D1 的前端链路没有覆盖（真后端只有 `tests/api.test.ts` 单测）。补法：一条打真实环境的最小链路（OAuth 会话 → repo 开关 → 手动触发）。
+1. ~~**前端 e2e 只覆盖 mock API**~~（2026-11-30 已补）：`e2e/` 的 5 个 spec 仍是 mock（快、无依赖），另加 `e2e/real/` + `playwright.real.config.ts` 的真实链路——`wrangler dev` 起真 Worker、真 D1（`db/schema.sql` + 种子 session），只有 GitHub 是假的（`GITHUB_API_BASE` 指向 `e2e/real/mock-github.mjs`）。3 条：会话 → repo 列表（读 D1）、开关写 D1 并跨刷新保持、手动触发拿到 202 + `started:true`。`npm run e2e:real`，CI 已接线。仍不覆盖：真实 OAuth 回调、真实 GitHub、远程 D1（这些留给部署后人工验收）。
 2. user token 在 D1 明文（平台静态加密）；如需应用层加密加 AES-GCM 即可，当前判定不必要。
 
 ---

@@ -47,3 +47,6 @@ jobs:
 
       - name: Frontend e2e (mocked APIs)
         run: npm run e2e
+
+      - name: Real Worker + D1 e2e
+        run: npm run e2e:real

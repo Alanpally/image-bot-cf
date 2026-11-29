@@ -22,8 +22,22 @@ export type FetchLike = (
   init?: RequestInit,
 ) => Promise<Response>;
 
-export const GITHUB_API_BASE = "https://api.github.com";
+/**
+ * GitHub REST 基址。默认 api.github.com；`configureGithubApiBase()` 可在启动时
+ * 改指本机假服务（e2e / GHES）。因为 ESM 的 `export let` 是活绑定，所有
+ * `import { GITHUB_API_BASE }` 的调用点都会读到新值，无需逐个传参。
+ * 生产未配置 `GITHUB_API_BASE` → 恢复默认，行为不变。
+ */
+export let GITHUB_API_BASE = "https://api.github.com";
 export const GITHUB_API_VERSION = "2022-11-28";
+
+/** 仅设置一次（Worker 入口）。空值/空白 → 恢复默认。 */
+export function configureGithubApiBase(base?: string | null): void {
+  const trimmed = typeof base === "string" ? base.trim() : "";
+  GITHUB_API_BASE = trimmed
+    ? trimmed.replace(/\/+$/, "")
+    : "https://api.github.com";
+}
 
 /** 分页上限：100 条/页 × 10 页，足够覆盖当前规模且防止死循环。 */
 export const MAX_PAGES = 10;
