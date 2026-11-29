@@ -5,7 +5,7 @@
  * KB 换算、PR 统计组装。任何 I/O（D1 / R2 / GitHub）都留在 optimize-run.ts。
  */
 
-import type { ImageStat } from "../types";
+import type { ImageStat, SkipReason } from "../types";
 import { MAX_CONTAINER_INPUT_BYTES } from "../container/limits";
 import { DEFAULT_MAX_FILES_PER_PR } from "../config/imgbotconfig";
 import { formatN2, formatPercent } from "../ux/templates";
@@ -578,6 +578,25 @@ export function trimShards<T>(
     else keptFromTail.push(shard);
   }
   return { shards: [...head, ...keptFromTail], deferred };
+}
+
+/**
+ * 是否把这次跳过写入负向缓存（"确定性不会再变小"）。
+ *
+ * 判据的核心是**这个结论还会不会变**：
+ * - `not_smaller` / `decode_failed`：确定性结论，缓存（否则每轮重试，白烧 CPU）；
+ * - `too_large` 且容器给出了 `error:not_smaller`：容器原生工具链也压不动 → 同样是确定性结论，
+ *   必须缓存（真仓实测：8 张 UHD 图因此每轮被重新送去容器）；
+ * - `too_large` 其它情况（容器未配置/超时/5xx）：环境相关，**不缓存**，下一轮重试；
+ * - `unsupported`：格式支持会演进，不缓存。
+ */
+export function isDefinitiveSkip(
+  reason: SkipReason,
+  containerTool?: string,
+): boolean {
+  if (reason === "not_smaller" || reason === "decode_failed") return true;
+  if (reason === "too_large") return containerTool === "error:not_smaller";
+  return false;
 }
 
 /**

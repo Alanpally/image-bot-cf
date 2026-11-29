@@ -75,6 +75,7 @@ import {
   bytesToKb,
   chunk,
   deliveryRoute,
+  isDefinitiveSkip,
   isStaleBase,
   mapLimit,
   planWave,
@@ -1230,9 +1231,10 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
                     reason,
                     tool: containerTool,
                   });
-                  // 负向缓存（§7.3）：确定性"不会更小"结论入库，免得每轮重试；
-                  // unsupported 不缓存（格式支持会演进）；too_large 不缓存（环境相关）
-                  if (reason === "not_smaller" || reason === "decode_failed") {
+                  // 负向缓存（§7.3）：确定性"不会更小"结论入库，免得每轮重试。
+                  // 注意：`too_large` 若是容器给出的 `error:not_smaller`，同样是确定性结论——
+                  // 不缓存会让这些大图每轮被重新送去容器（真仓实测 8 张 UHD 图）。
+                  if (isDefinitiveSkip(reason, containerTool)) {
                     await env.DB.prepare(IMAGE_CACHE_UPSERT)
                       .bind(
                         installationId,

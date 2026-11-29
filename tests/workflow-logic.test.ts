@@ -21,6 +21,7 @@ import {
   splitOwnerRepo,
   classifyScanEntry,
   deliveryRoute,
+  isDefinitiveSkip,
   mapLimit,
   stagingRefForRun,
   sumSizes,
@@ -481,5 +482,27 @@ describe("交付通道选择（§14.14：GraphQL 安全区 vs REST blob 通道�
 
   it("超张数上限 → rest（极端：单片 >500 个文件）", () => {
     expect(deliveryRoute(501, 1024)).toBe("rest");
+  });
+});
+
+describe("跳过结论是否入库（§7.3：不缓存就会每轮重试）", () => {
+  it("确定性结论：not_smaller / decode_failed → 缓存", () => {
+    expect(isDefinitiveSkip("not_smaller")).toBe(true);
+    expect(isDefinitiveSkip("decode_failed")).toBe(true);
+  });
+
+  it("容器说压不动（too_large + error:not_smaller）→ 也要缓存", () => {
+    expect(isDefinitiveSkip("too_large", "error:not_smaller")).toBe(true);
+  });
+
+  it("容器故障 / 未配置 → 不缓存（下一轮重试）", () => {
+    expect(isDefinitiveSkip("too_large")).toBe(false);
+    expect(isDefinitiveSkip("too_large", "error:no_binding")).toBe(false);
+    expect(isDefinitiveSkip("too_large", "error:http_502")).toBe(false);
+    expect(isDefinitiveSkip("too_large", "mozjpeg")).toBe(false);
+  });
+
+  it("unsupported 不缓存（格式支持会演进）", () => {
+    expect(isDefinitiveSkip("unsupported")).toBe(false);
   });
 });
