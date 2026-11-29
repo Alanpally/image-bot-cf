@@ -74,6 +74,8 @@ import {
   hasExceptionalSkips,
 } from "./report";
 import {
+  GRAPHQL_PRODUCT_CEILING,
+  MAX_PR_IMAGES,
   MAX_PR_SHARDS,
   PR_SOURCE_BYTES_BUDGET,
   classifyScanEntry,
@@ -90,6 +92,7 @@ import {
   mapLimit,
   planOptimizeUnits,
   planWave,
+  recoverableCommitFailure,
   trimShards,
   planPrShards,
   planShardReconcile,
@@ -129,7 +132,8 @@ const MAX_SCAN_ENTRIES = 2000;
 const MAX_ERROR_LENGTH = 500;
 /**
  * 重放取 blob 的并发度（`commit` 步）。每张一次 GitHub 请求；串行时 200 张/片 ≈ 1 分钟，
- * 640 条重放会把 5 分钟步骤超时撑爆（真实仓库实测）。内存上界 = 单片 10MB 预算。
+ * 640 条重放会把 5 分钟步骤超时撑爆（真实仓库实测）。内存上界 = 单片产物上限
+ *（§14.19 起为 {@link GRAPHQL_PRODUCT_CEILING}）。
  */
 const REPLAY_FETCH_CONCURRENCY = 8;
 
@@ -294,7 +298,7 @@ interface CommitResult {
     | "skipped_threshold"
     /** R9：base 落后于默认分支 head（乱序/重投旧事件），拒绝提交。 */
     | "skipped_guard"
-    /** 单 PR 载荷超预算（>500 图或 >10MB）：用户配置问题，不计 failed。 */
+    /** 单 PR 载荷超预算（>500 图 / 单文件超 GraphQL 产物上限）：用户配置问题，不计 failed。 */
     | "skipped_payload"
     | "aborted"
     /** 显式失败（负载超预算 / 截断树丢重放）：已 `patchRun` failed，不再抛错重试。 */
@@ -381,13 +385,7 @@ async function saveReportState(
       "report_issue_state = excluded.report_issue_state, " +
       "report_fingerprint = excluded.report_fingerprint",
   )
-    .bind(
-      installationId,
-      repo,
-      state.number,
-      state.state,
-      state.fingerprint,
-    )
+    .bind(installationId, repo, state.number, state.state, state.fingerprint)
     .run();
 }
 
@@ -511,8 +509,8 @@ async function backfillImageCache(args: {
 /**
  * 走 REST 通道交付一片（§14.14）：blob 单独上传、commit 请求体只带 sha。
  *
- * 用途：压缩后仍 >10MB 的大图（GraphQL `createCommitOnBranch` 的 envelope 装不下）。
- * 代价：该 commit 没有 GitHub 自动签名 → PR 没有 Verified 徽章（R1 的例外，仅大图分片）。
+ * 用途：产物超过 {@link GRAPHQL_PRODUCT_CEILING}、或 GraphQL 通道重试后仍失败（§14.19 的
+ * fail-open）。代价：该 commit 没有 GitHub 自动签名 → PR 没有 Verified 徽章。
  * 重放不重传：它们的 blob 已经在仓库里（`blobSha` 直接引用）。
  */
 async function deliverShardViaRest(args: {
@@ -583,6 +581,39 @@ async function deliverShardViaRest(args: {
 /* -------------------------------------------------------------------------- */
 /* GitHub 辅助                                                                 */
 /* -------------------------------------------------------------------------- */
+
+/** `createCommitOnBranch` 的入参形状（避免在调用点重复声明）。 */
+type CommitOnBranchInput = Parameters<GitDataClient["createCommitOnBranch"]>[2];
+
+/**
+ * GraphQL 提交 + **一次内联重试**（§14.19）。
+ *
+ * 边缘 499/504 这类"通道抖动"重传一次常常就过；不叠到 Workflow 步重试上——那会重跑整步
+ * （重读 staged blob、重编码 base64），大图场景等于再烧一次 CPU/内存，还可能直接 OOM。
+ * 只在 {@link recoverableCommitFailure} 认为可重试时才重传，语义错误立刻上抛。
+ */
+async function commitOnBranchWithRetry(
+  client: GitDataClient,
+  owner: string,
+  repo: string,
+  input: CommitOnBranchInput,
+): Promise<string> {
+  try {
+    return await client.createCommitOnBranch(owner, repo, input);
+  } catch (err) {
+    if (
+      !(err instanceof GithubApiError) ||
+      !recoverableCommitFailure(err.status, err.message)
+    ) {
+      throw err;
+    }
+    console.warn(
+      `[OptimizeRun] ${repo}: graphql commit failed (${err.status}), ` +
+        `retrying once: ${err.message.slice(0, 120)}`,
+    );
+    return await client.createCommitOnBranch(owner, repo, input);
+  }
+}
 
 interface GithubContext {
   client: GitDataClient;
@@ -1782,7 +1813,14 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
                 }
                 // 记录的 result_size 与实际 blob 可能略有出入（陈旧行）：真超了就改走 REST，
                 // 不把整轮判死（§14.14：大图必须能被交付）。
-                if (!withinPrBudget(additions.length, bytes)) {
+                if (
+                  !withinPrBudget(
+                    additions.length,
+                    bytes,
+                    MAX_PR_IMAGES,
+                    GRAPHQL_PRODUCT_CEILING,
+                  )
+                ) {
                   console.warn(
                     `[OptimizeRun] ${params.repo}: shard ${plan.branch} payload ` +
                       `${bytes} bytes > budget, falling back to the REST path`,
@@ -1797,13 +1835,35 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
                   await client.updateRef(owner, repo, staging, loaded.baseSha, {
                     force: true,
                   });
-                  newSha = await client.createCommitOnBranch(owner, repo, {
-                    branchName: staging,
-                    headline,
-                    body,
-                    additions,
-                    expectedHeadOid: loaded.baseSha,
-                  });
+                  try {
+                    newSha = await commitOnBranchWithRetry(
+                      client,
+                      owner,
+                      repo,
+                      {
+                        branchName: staging,
+                        headline,
+                        body,
+                        additions,
+                        expectedHeadOid: loaded.baseSha,
+                      },
+                    );
+                  } catch (err) {
+                    // §14.19 fail-open：通道问题（payload/边缘/5xx）重试后仍失败就换 REST，
+                    // 不能让一次边缘抖动把整轮判成 failed。
+                    if (
+                      !(err instanceof GithubApiError) ||
+                      !recoverableCommitFailure(err.status, err.message)
+                    ) {
+                      throw err;
+                    }
+                    console.warn(
+                      `[OptimizeRun] ${params.repo}: shard ${plan.branch} graphql ` +
+                        `commit failed (${err.status}), falling back to REST: ` +
+                        err.message.slice(0, 120),
+                    );
+                    route = "rest";
+                  }
                   await client.deleteRef(owner, repo, staging).catch(() => {});
                 }
               }
@@ -1882,7 +1942,7 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
           }
 
           // §14.14：单片载荷超 GraphQL envelope 时改走 REST（blob 单独上传，请求体只带 sha），
-          // 否则"压缩后仍 >10MB"的文件永远送不出去——那与"处理全部图片"的目标冲突。
+          // 否则超过 GraphQL 产物上限的文件永远送不出去——那与"处理全部图片"的目标冲突。
           const projectedCount = optimized.length + plannedReplays.length;
           const projectedBytes =
             optimized.reduce((sum, image) => sum + image.afterBytes, 0) +
@@ -1964,7 +2024,7 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
           // "head oid 不符"——此时 imgbot tip 若已是同一 message（bot 所为）则直接采用
           let newCommitSha: string;
           try {
-            newCommitSha = await client.createCommitOnBranch(owner, repo, {
+            newCommitSha = await commitOnBranchWithRetry(client, owner, repo, {
               branchName: stagingRef,
               headline,
               body,
@@ -1990,6 +2050,48 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
               } else {
                 throw err;
               }
+            } else if (
+              err instanceof GithubApiError &&
+              recoverableCommitFailure(err.status, err.message)
+            ) {
+              // §14.19 fail-open：GitHub 侧通道问题（payload 超限 / 边缘 499 / 504）不该
+              // 判死整轮 —— 换 REST 通道交付，代价只是这个 commit 没有 Verified 徽章。
+              console.warn(
+                `[OptimizeRun] ${params.repo}: graphql commit failed ` +
+                  `(${err.status}), falling back to REST: ` +
+                  err.message.slice(0, 120),
+              );
+              await client.deleteRef(owner, repo, stagingRef).catch(() => {});
+              const delivered = await deliverShardViaRest({
+                client,
+                env,
+                runId,
+                owner,
+                repo,
+                baseSha: loaded.baseSha,
+                branch: "imgbot",
+                images: optimized,
+                replays: plannedReplays,
+                stats: fullResults,
+              });
+              await backfillImageCache({
+                env,
+                client,
+                owner,
+                repo,
+                installationId,
+                repoFullName: params.repo,
+                commitSha: delivered.commitSha,
+                images: optimized,
+                replays: delivered.included,
+              });
+              await patchRun(env, runId, { commit_sha: delivered.commitSha });
+              return {
+                status: "committed" as const,
+                commitSha: delivered.commitSha,
+                deferredFresh: planned.deferred.length,
+                debug,
+              };
             } else {
               throw err;
             }
@@ -2223,9 +2325,7 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
             if (action === "none") return;
 
             const { client } = await githubContext(env, installationId);
-            const body = skipSummary
-              ? renderSkipReportBody(skipSummary)
-              : "";
+            const body = skipSummary ? renderSkipReportBody(skipSummary) : "";
 
             if (action === "close" && row?.report_issue_number != null) {
               try {

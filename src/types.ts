@@ -65,7 +65,7 @@ export type RunState =
   | "skipped_nochange"
   | "skipped_guard"
   /**
-   * 单 PR 载荷超预算（>500 图或 >10MB）：**用户配置问题，不是故障**，不计 failed。
+   * 单 PR 载荷超预算（>500 图 / 单文件超 GraphQL 产物上限）：**用户配置问题，不是故障**，不计 failed。
    * 收尾附 `error: pr_payload_too_large: …`（含实际数量与上限）。
    */
   | "skipped_payload"

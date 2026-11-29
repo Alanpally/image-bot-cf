@@ -49,7 +49,12 @@ describe("commit 步骤的守卫接线", () => {
     expect(guardAt).toBeGreaterThan(-1);
 
     // 顺序即契约：守卫必须在任何分支/提交写操作**之前**。
-    for (const write of ["ensureRef(", "updateRef(", "createCommitOnBranch("]) {
+    // §14.19 起 GraphQL 提交统一走 `commitOnBranchWithRetry`，两个名字都认。
+    for (const write of [
+      "ensureRef(",
+      "updateRef(",
+      "commitOnBranchWithRetry(",
+    ]) {
       const at = block.indexOf(write);
       expect(at).toBeGreaterThan(-1);
       expect(guardAt).toBeLessThan(at);
