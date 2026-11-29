@@ -20,6 +20,7 @@ import {
   shouldSkipPrivateQuota,
   splitOwnerRepo,
   classifyScanEntry,
+  deliveryRoute,
   mapLimit,
   stagingRefForRun,
   sumSizes,
@@ -464,5 +465,21 @@ describe("mapLimit（commit 步重放取 blob 的并发闸门）", () => {
 
   it("非法并发度直接拒绝", async () => {
     await expect(mapLimit([1], 0, async () => 1)).rejects.toThrow(RangeError);
+  });
+});
+
+describe("交付通道选择（§14.14：GraphQL 安全区 vs REST blob 通道）", () => {
+  it("在预算内 → graphql（保留 Verified 徽章）", () => {
+    expect(deliveryRoute(10, 5 * 1024 * 1024)).toBe("graphql");
+    expect(deliveryRoute(500, 10 * 1024 * 1024)).toBe("graphql");
+  });
+
+  it("超字节预算 → rest（大图唯一的交付方式）", () => {
+    expect(deliveryRoute(1, 10 * 1024 * 1024 + 1)).toBe("rest");
+    expect(deliveryRoute(1, 25 * 1024 * 1024)).toBe("rest");
+  });
+
+  it("超张数上限 → rest（极端：单片 >500 个文件）", () => {
+    expect(deliveryRoute(501, 1024)).toBe("rest");
   });
 });

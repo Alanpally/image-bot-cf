@@ -69,12 +69,12 @@ import {
   MAX_PR_SHARDS,
   PR_SOURCE_BYTES_BUDGET,
   classifyScanEntry,
-  prPayloadOverflowNote,
   sha256Hex,
   splitCommitMessage,
   buildImageStats,
   bytesToKb,
   chunk,
+  deliveryRoute,
   isStaleBase,
   mapLimit,
   planWave,
@@ -379,6 +379,133 @@ class RepoDisabledSignal extends Error {
     super(reason);
     this.name = "RepoDisabledSignal";
   }
+}
+
+/* -------------------------------------------------------------------------- */
+/* commit 步的两条交付通道                                                      */
+/* -------------------------------------------------------------------------- */
+
+/** 正向缓存回填：以新 commit 树里的真实 blob sha 记账（graphql / rest 两条通道共用）。 */
+async function backfillImageCache(args: {
+  env: Env;
+  client: GitDataClient;
+  owner: string;
+  repo: string;
+  installationId: number;
+  repoFullName: string;
+  commitSha: string;
+  images: readonly OptimizedImage[];
+  replays: readonly ReplayStat[];
+}): Promise<void> {
+  const tree = await args.client.getTreeRecursive(
+    args.owner,
+    args.repo,
+    args.commitSha,
+  );
+  const shaByPath = new Map(tree.tree.map((blob) => [blob.path, blob.sha]));
+  const nowIso = new Date().toISOString();
+  // 每条一张一个 D1 语句，串行 200 次 ≈ 数十秒；按批提交（仍按 100 条分组规避单请求上限）。
+  const writes = [
+    ...args.images.map((image) =>
+      args.env.DB.prepare(IMAGE_CACHE_UPSERT).bind(
+        args.installationId,
+        args.repoFullName,
+        image.path,
+        image.sourceSha,
+        shaByPath.get(image.path) ?? image.resultHash,
+        image.beforeBytes,
+        image.afterBytes,
+        nowIso,
+      ),
+    ),
+    ...args.replays.map((r) =>
+      args.env.DB.prepare(IMAGE_CACHE_UPSERT).bind(
+        args.installationId,
+        args.repoFullName,
+        r.path,
+        r.sourceHash,
+        shaByPath.get(r.path) ?? r.resultHash,
+        r.beforeBytes,
+        r.afterBytes,
+        nowIso,
+      ),
+    ),
+  ];
+  for (const group of chunk(writes, 100)) {
+    await args.env.DB.batch(group);
+  }
+}
+
+/**
+ * 走 REST 通道交付一片（§14.14）：blob 单独上传、commit 请求体只带 sha。
+ *
+ * 用途：压缩后仍 >10MB 的大图（GraphQL `createCommitOnBranch` 的 envelope 装不下）。
+ * 代价：该 commit 没有 GitHub 自动签名 → PR 没有 Verified 徽章（R1 的例外，仅大图分片）。
+ * 重放不重传：它们的 blob 已经在仓库里（`blobSha` 直接引用）。
+ */
+async function deliverShardViaRest(args: {
+  client: GitDataClient;
+  env: Env;
+  runId: string;
+  owner: string;
+  repo: string;
+  baseSha: string;
+  branch: string;
+  images: readonly OptimizedImage[];
+  replays: readonly (ReplayStat & { blobSha: string })[];
+  stats: readonly CompressionResult[];
+}): Promise<{ commitSha: string; included: ReplayStat[] }> {
+  const entries: Array<{ path: string; sha: string }> = [];
+  for (const image of args.images) {
+    const staged = await args.env.STAGING.get(
+      stagingKey(args.runId, image.path, "opt"),
+    );
+    if (!staged) {
+      throw new Error(`missing staged result for ${image.path}`);
+    }
+    const bytes = new Uint8Array(await staged.arrayBuffer());
+    entries.push({
+      path: image.path,
+      sha: await args.client.createBlob(args.owner, args.repo, bytes),
+    });
+  }
+  for (const r of args.replays) {
+    entries.push({ path: r.path, sha: r.blobSha });
+  }
+  const baseTreeSha = await args.client.getTreeRootSha(
+    args.owner,
+    args.repo,
+    args.baseSha,
+  );
+  const treeSha = await args.client.createTreeWithShas(
+    args.owner,
+    args.repo,
+    baseTreeSha,
+    entries,
+  );
+  const commitSha = await args.client.createCommit(args.owner, args.repo, {
+    message: createCommitMessage(args.stats),
+    treeSha,
+    parentSha: args.baseSha,
+    author: BOT_AUTHOR,
+  });
+  const branchRef = `heads/${args.branch}`;
+  const created = await args.client.ensureRef(
+    args.owner,
+    args.repo,
+    branchRef,
+    commitSha,
+  );
+  if (!created.created) {
+    await args.client.updateRef(args.owner, args.repo, branchRef, commitSha, {
+      force: true,
+    });
+  }
+  console.log(
+    `[OptimizeRun] ${args.repo}: shard ${args.branch} delivered via REST ` +
+      `(${args.images.length} new + ${args.replays.length} replays, unsigned commit)`,
+  );
+  return { commitSha, included: [...args.replays] };
 }
 
 /* -------------------------------------------------------------------------- */
@@ -1398,64 +1525,18 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
               const replays = plan.items
                 .filter((item) => item.kind === "replay")
                 .map((item) => item.replay);
+              if (images.length + replays.length === 0) continue;
 
-              const additions: Array<{
-                path: string;
-                contentsBase64: string;
-              }> = [];
-              const included: ReplayStat[] = [];
-              let bytes = 0;
-              for (const image of images) {
-                const staged = await env.STAGING.get(
-                  stagingKey(runId, image.path, "opt"),
-                );
-                if (!staged) {
-                  throw new Error(`missing staged result for ${image.path}`);
-                }
-                const buffer = new Uint8Array(await staged.arrayBuffer());
-                bytes += buffer.length;
-                additions.push({
-                  path: image.path,
-                  contentsBase64: toBase64(buffer),
-                });
-              }
-              // 重放取 blob 是每张一次 GitHub 请求：串行时 200 张/片 ≈ 1 分钟，
-              // 640 条重放直接把 5 分钟步骤超时撑爆（真实仓库实测）。
-              // 并发 8 有内存上界：单片产物预算 10MB，8 个并发最坏也只是这 10MB 的一部分。
-              const replayPayloads = await mapLimit(
-                replays,
-                REPLAY_FETCH_CONCURRENCY,
-                async (r) => {
-                  const blob = await client.getBlobRaw(owner, repo, r.blobSha);
-                  return {
-                    path: r.path,
-                    contentsBase64: toBase64(blob),
-                    size: blob.length,
-                  };
-                },
+              const plannedBytes =
+                images.reduce((sum, image) => sum + image.afterBytes, 0) +
+                replays.reduce((sum, r) => sum + r.afterBytes, 0);
+              let route = deliveryRoute(
+                images.length + replays.length,
+                plannedBytes,
               );
-              for (let i = 0; i < replays.length; i += 1) {
-                const payload = replayPayloads[i];
-                bytes += payload.size;
-                additions.push({
-                  path: payload.path,
-                  contentsBase64: payload.contentsBase64,
-                });
-                included.push(replays[i]);
-              }
-              if (additions.length === 0) continue;
-              // 单片仍受体积墙约束（单文件 >10MB 之类），超了就整轮跳过
-              if (!withinPrBudget(additions.length, bytes)) {
-                const note = prPayloadOverflowNote(additions.length, bytes);
-                await patchRun(env, runId, {
-                  state: "skipped_payload",
-                  error: note.slice(0, MAX_ERROR_LENGTH),
-                });
-                return { status: "skipped_payload" as const };
-              }
 
               const shardStats: CompressionResult[] = [
-                ...included.map((r) => ({
+                ...replays.map((r) => ({
                   title: `*${r.path}`,
                   sizeBeforeKb: r.beforeKb,
                   sizeAfterKb: r.afterKb,
@@ -1466,21 +1547,101 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
                   sizeAfterKb: image.afterKb,
                 })),
               ];
-              const shardMessage = createCommitMessage(shardStats);
-              const { headline, body } = splitCommitMessage(shardMessage);
 
-              const staging = stagingRefForRun(`${runId}-s${index}`);
-              await client.ensureRef(owner, repo, staging, loaded.baseSha);
-              await client.updateRef(owner, repo, staging, loaded.baseSha, {
-                force: true,
-              });
-              const newSha = await client.createCommitOnBranch(owner, repo, {
-                branchName: staging,
-                headline,
-                body,
-                additions,
-                expectedHeadOid: loaded.baseSha,
-              });
+              let newSha: string;
+              let included: ReplayStat[] = [];
+              if (route === "graphql") {
+                const additions: Array<{
+                  path: string;
+                  contentsBase64: string;
+                }> = [];
+                let bytes = 0;
+                for (const image of images) {
+                  const staged = await env.STAGING.get(
+                    stagingKey(runId, image.path, "opt"),
+                  );
+                  if (!staged) {
+                    throw new Error(`missing staged result for ${image.path}`);
+                  }
+                  const buffer = new Uint8Array(await staged.arrayBuffer());
+                  bytes += buffer.length;
+                  additions.push({
+                    path: image.path,
+                    contentsBase64: toBase64(buffer),
+                  });
+                }
+                // 重放取 blob 是每张一次 GitHub 请求：串行时 200 张/片 ≈ 1 分钟，
+                // 640 条重放会把步骤超时撑爆（真实仓库实测）。并发 8 的内存上界 = 单片预算。
+                const replayPayloads = await mapLimit(
+                  replays,
+                  REPLAY_FETCH_CONCURRENCY,
+                  async (r) => {
+                    const blob = await client.getBlobRaw(
+                      owner,
+                      repo,
+                      r.blobSha,
+                    );
+                    return {
+                      path: r.path,
+                      contentsBase64: toBase64(blob),
+                      size: blob.length,
+                    };
+                  },
+                );
+                for (let i = 0; i < replays.length; i += 1) {
+                  const payload = replayPayloads[i];
+                  bytes += payload.size;
+                  additions.push({
+                    path: payload.path,
+                    contentsBase64: payload.contentsBase64,
+                  });
+                  included.push(replays[i]);
+                }
+                // 记录的 result_size 与实际 blob 可能略有出入（陈旧行）：真超了就改走 REST，
+                // 不把整轮判死（§14.14：大图必须能被交付）。
+                if (!withinPrBudget(additions.length, bytes)) {
+                  console.warn(
+                    `[OptimizeRun] ${params.repo}: shard ${plan.branch} payload ` +
+                      `${bytes} bytes > budget, falling back to the REST path`,
+                  );
+                  route = "rest";
+                } else {
+                  const { headline, body } = splitCommitMessage(
+                    createCommitMessage(shardStats),
+                  );
+                  const staging = stagingRefForRun(`${runId}-s${index}`);
+                  await client.ensureRef(owner, repo, staging, loaded.baseSha);
+                  await client.updateRef(owner, repo, staging, loaded.baseSha, {
+                    force: true,
+                  });
+                  newSha = await client.createCommitOnBranch(owner, repo, {
+                    branchName: staging,
+                    headline,
+                    body,
+                    additions,
+                    expectedHeadOid: loaded.baseSha,
+                  });
+                  await client.deleteRef(owner, repo, staging).catch(() => {});
+                }
+              }
+
+              if (route === "rest") {
+                const delivered = await deliverShardViaRest({
+                  client,
+                  env,
+                  runId,
+                  owner,
+                  repo,
+                  baseSha: loaded.baseSha,
+                  branch: plan.branch,
+                  images,
+                  replays,
+                  stats: shardStats,
+                });
+                newSha = delivered.commitSha;
+                included = delivered.included;
+              }
+
               // 新分支要 CREATE，已存在的才 PATCH —— PATCH 不存在的 ref 会 422
               // （实测：`Reference does not exist`）。
               const branchRef = `heads/${plan.branch}`;
@@ -1488,60 +1649,29 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
                 owner,
                 repo,
                 branchRef,
-                newSha,
+                newSha!,
               );
               if (!createdRef.created) {
-                await client.updateRef(owner, repo, branchRef, newSha, {
+                await client.updateRef(owner, repo, branchRef, newSha!, {
                   force: true,
                 });
               }
-              await client.deleteRef(owner, repo, staging).catch(() => {});
 
-              // 正向缓存回填（按该片新树里的真实 blob sha）
-              const newTree = await client.getTreeRecursive(
+              await backfillImageCache({
+                env,
+                client,
                 owner,
                 repo,
-                newSha,
-              );
-              const shaByPath = new Map(
-                newTree.tree.map((blob) => [blob.path, blob.sha]),
-              );
-              const nowIso = new Date().toISOString();
-              // 缓存回填写是每张一条 D1 语句：串行 200 次 ≈ 数十秒；按批提交（D1 `batch`
-              // 一次往返，仍按 100 条分组规避单请求上限）。
-              const cacheWrites = [
-                ...images.map((image) =>
-                  env.DB.prepare(IMAGE_CACHE_UPSERT).bind(
-                    installationId,
-                    params.repo,
-                    image.path,
-                    image.sourceSha,
-                    shaByPath.get(image.path) ?? image.resultHash,
-                    image.beforeBytes,
-                    image.afterBytes,
-                    nowIso,
-                  ),
-                ),
-                ...included.map((r) =>
-                  env.DB.prepare(IMAGE_CACHE_UPSERT).bind(
-                    installationId,
-                    params.repo,
-                    r.path,
-                    r.sourceHash,
-                    shaByPath.get(r.path) ?? r.resultHash,
-                    r.beforeBytes,
-                    r.afterBytes,
-                    nowIso,
-                  ),
-                ),
-              ];
-              for (const group of chunk(cacheWrites, 100)) {
-                await env.DB.batch(group);
-              }
+                installationId,
+                repoFullName: params.repo,
+                commitSha: newSha!,
+                images,
+                replays: included,
+              });
 
               committedShards.push({
                 branch: plan.branch,
-                commitSha: newSha,
+                commitSha: newSha!,
                 images,
                 replays: included,
               });
@@ -1561,23 +1691,42 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
             };
           }
 
-          // PR 负载预算（§4.3）：在**读取任何 staged blob / 构造 base64 之前**预检。
-          // 超限即显式失败——巨型 payload 一旦开始组装，OOM 在 step 内炸掉既看不到原因也不可重试。
-          // 字节口径 = additions 的原始文件字节（含重放）；重放大小取 image_cache.result_size
-          // （= 当初产物字节数），陈旧行的实际 blob 可能略有出入，这里只作预检屏障。
+          // §14.14：单片载荷超 GraphQL envelope 时改走 REST（blob 单独上传，请求体只带 sha），
+          // 否则"压缩后仍 >10MB"的文件永远送不出去——那与"处理全部图片"的目标冲突。
           const projectedCount = optimized.length + plannedReplays.length;
           const projectedBytes =
             optimized.reduce((sum, image) => sum + image.afterBytes, 0) +
             plannedReplays.reduce((sum, r) => sum + r.afterBytes, 0);
-          if (!withinPrBudget(projectedCount, projectedBytes)) {
-            // 用户配置问题，不是故障：记 `skipped_payload`，别污染失败率、别让巡检当异常。
-            const note = prPayloadOverflowNote(projectedCount, projectedBytes);
-            console.warn(`[OptimizeRun] ${params.repo}: ${note}`);
-            await patchRun(env, runId, {
-              state: "skipped_payload",
-              error: note.slice(0, MAX_ERROR_LENGTH),
+          if (deliveryRoute(projectedCount, projectedBytes) === "rest") {
+            const delivered = await deliverShardViaRest({
+              client,
+              env,
+              runId,
+              owner,
+              repo,
+              baseSha: loaded.baseSha,
+              branch: "imgbot",
+              images: optimized,
+              replays: plannedReplays,
+              stats: fullResults,
             });
-            return { status: "skipped_payload" as const };
+            await backfillImageCache({
+              env,
+              client,
+              owner,
+              repo,
+              installationId,
+              repoFullName: params.repo,
+              commitSha: delivered.commitSha,
+              images: optimized,
+              replays: delivered.included,
+            });
+            await patchRun(env, runId, { commit_sha: delivered.commitSha });
+            return {
+              status: "committed" as const,
+              commitSha: delivered.commitSha,
+              debug,
+            };
           }
 
           const additions: Array<{ path: string; contentsBase64: string }> = [];
@@ -1680,44 +1829,17 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
 
           // 正向缓存回填（§7.3）：以新 commit 树里的真实 blob sha 记账
           //（产物可寻址——后续轮的重放与"base 已含"判断都靠它）
-          const newTree = await client.getTreeRecursive(
+          await backfillImageCache({
+            env,
+            client,
             owner,
             repo,
-            newCommitSha,
-          );
-          const shaByPath = new Map(
-            newTree.tree.map((blob) => [blob.path, blob.sha]),
-          );
-          const nowIso = new Date().toISOString();
-          const cacheWrites = [
-            ...optimized.map((image) =>
-              env.DB.prepare(IMAGE_CACHE_UPSERT).bind(
-                installationId,
-                params.repo,
-                image.path,
-                image.sourceSha,
-                shaByPath.get(image.path) ?? image.resultHash,
-                image.beforeBytes,
-                image.afterBytes,
-                nowIso,
-              ),
-            ),
-            ...includedReplay.map((r) =>
-              env.DB.prepare(IMAGE_CACHE_UPSERT).bind(
-                installationId,
-                params.repo,
-                r.path,
-                r.sourceHash,
-                shaByPath.get(r.path) ?? r.resultHash,
-                r.beforeBytes,
-                r.afterBytes,
-                nowIso,
-              ),
-            ),
-          ];
-          for (const group of chunk(cacheWrites, 100)) {
-            await env.DB.batch(group);
-          }
+            installationId,
+            repoFullName: params.repo,
+            commitSha: newCommitSha,
+            images: optimized,
+            replays: includedReplay,
+          });
 
           await patchRun(env, runId, { commit_sha: newCommitSha });
           return {

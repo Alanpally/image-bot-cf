@@ -944,3 +944,28 @@ base 重新优化），**绝不拿原图凑数**。实测坑：一条损坏的�
 真要修，两个方向：
 ① 容器闸门改成"估算解码内存"（`width × height × 4 + 候选缓冲`），而不是只看像素/字节；
 ② `optimize-batch` 里对单张失败做隔离（现在一张 OOM 会带走整个 run）。
+
+### 14.14 大图交付：超预算分片改走 REST 通道（2026-11-29）
+
+**问题**：默认（非 aggressive）JPEG 只做"段剥离 + Huffman 重优化"（`dispatch.buildCandidates`），
+UHD 照片的产物基本仍在 10MB 以上。`createCommitOnBranch` 的 envelope 装不下 →
+旧行为是整个 run `skipped_payload`，**一张大图就能判死整轮**，与"处理全部图片"的目标直接冲突。
+
+**方案**：按单片载荷选通道（`deliveryRoute`）。
+- 预算内 → `graphql`（`createCommitOnBranch`，GitHub 自动签名，PR 带 Verified 徽章，R1 原样）；
+- 超预算 → `rest`：`createBlob` 逐张上传内容（单个 blob 上限 100MB）→ `createTreeWithShas`
+  （请求体里只有 blob sha）→ `createCommit` → force 分支。**请求体与图片字节数无关**，
+  25MB 的图也能交付；重放直接引用已有 blob sha，不重传。
+- 单 PR 路径同样接入（大图仓修好一个图就靠它）。
+
+**代价**：REST commit 不是 GitHub 签名的 → 那个 PR（仅大图分片）没有 Verified 徽章。
+这是 R1"一律 Verified"的显式例外，换来的是大图可以被交付。
+
+**行为变化**：
+1. 大图不再让整轮 `skipped_payload`；`skipped_payload` 只剩"分片张数本身就超上限"这种不可达分支。
+2. 分片仍按源字节 10MB 切，所以大图通常独占一片 → PR 里就 1–2 个文件。
+3. 提交里若记录的 `result_size` 与实际 blob 有出入（陈旧行），graphql 路径的超限检查会**改走 REST**，
+   不再判死整轮。
+
+**验证**：`tests/large-image.test.ts` 钉住"默认通道不降质换体积"（收益 <25%）与"要么严格变小、
+要么按契约跳过"；`deliveryRoute` 三条边界单测；`pr-shards` 的接线断言确认 commit 步调用两条通道。

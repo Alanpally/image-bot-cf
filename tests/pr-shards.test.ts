@@ -195,6 +195,21 @@ describe("workflow 接线（D18 P2）", () => {
     expect(workflow).toContain("heads/${plan.branch}");
   });
 
+  it("超预算分片改走 REST 通道（§14.14：大图必须能交付）", () => {
+    const commitAt = workflow.indexOf('"commit"');
+    const openPrAt = workflow.indexOf('step.do("open-pr"');
+    const commit = workflow.slice(commitAt, openPrAt);
+    expect(commit).toContain("deliveryRoute(");
+    expect(commit).toContain("deliverShardViaRest(");
+    // REST 通道本体在模块级 helper 里（blob 单独上传 → 只带 sha 的树 → commit）
+    const helperAt = workflow.indexOf("async function deliverShardViaRest");
+    expect(helperAt).toBeGreaterThan(-1);
+    const helper = workflow.slice(helperAt);
+    expect(helper).toContain("createBlob(");
+    expect(helper).toContain("createTreeWithShas(");
+    expect(helper).toContain("createCommit(");
+  });
+
   it("scan 用 planWave 切本轮预算，commit 用 trimShards 兜底", () => {
     const scanAt = workflow.indexOf('"scan-tree"');
     const commitAt = workflow.indexOf('"commit"');

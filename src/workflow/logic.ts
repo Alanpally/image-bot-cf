@@ -261,6 +261,27 @@ export async function mapLimit<T, R>(
 }
 
 /**
+ * 单片交付路径（§14.14）：
+ * - `graphql`：`createCommitOnBranch` —— GitHub 自动 PGP 签名，PR 带 Verified 徽章（R1）；
+ * - `rest`：`createBlob` + `createTreeWithShas` + `createCommit` —— 请求体里只有 blob sha，
+ *   内容单独上传，因此**不受 GraphQL envelope 的 10MB 限制**；代价是该 commit 没有 GitHub
+ *   签名（无 Verified 徽章）。专供"压缩后仍 >10MB"的大图，否则这类文件永远送不出去。
+ */
+export type DeliveryRoute = "graphql" | "rest";
+
+/** 按单片载荷选交付路径：能进 GraphQL 安全区就走它，否则走 REST。 */
+export function deliveryRoute(
+  imageCount: number,
+  totalBytes: number,
+  maxCount: number = MAX_PR_IMAGES,
+  maxBytes: number = MAX_PR_TOTAL_BYTES,
+): DeliveryRoute {
+  return withinPrBudget(imageCount, totalBytes, maxCount, maxBytes)
+    ? "graphql"
+    : "rest";
+}
+
+/**
  * PR 负载预算（§4.3）：图片数与原始字节同时 ≤ 上限才算通过（边界值算通过）。
  *
  * 在**读取任何 staged blob 之前**预检，超限就让 run 显式失败——巨型 payload 一旦开始
