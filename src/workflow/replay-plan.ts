@@ -128,6 +128,51 @@ export async function scanShardTips(
   return { branches, tips, imgbotTipSha, humanBranch: null, truncated };
 }
 
+export interface UnchangedShardCheck {
+  /** 本片要写入的内容：path → 目标 blob sha（重放 = 已提交产物 sha）。 */
+  overlay: ReadonlyMap<string, string>;
+  /** base 树里的已扫描图片路径：path → blob sha。 */
+  baseTree: ReadonlyMap<string, string>;
+  /** 目标分支 tip 的整棵树。 */
+  tipTree: ReadonlyMap<string, TipBlob>;
+  /** 是否图片路径（tip 里的额外文件只对图片严格要求）。 */
+  isImagePath: (path: string) => boolean;
+}
+
+/**
+ * B-4（§14.18 波次重传）：本片内容是否**已经原样躺在目标分支 tip 里**。
+ *
+ * 场景：多分片交付时上一波的 20 个 PR 还没合并，下一轮会把 `imgbot*` tip 里已有的
+ * 产物全量重传一遍（GraphQL additions / REST createBlob，约 200MB/轮）。判据对了就能
+ * 整片跳过投递。**只对纯重放片生效**（`images.length === 0`）：重放条目的 blob sha 已知
+ * （`replay.blobSha`），无需为新鲜产物计算 git blob sha。
+ *
+ * 判据（顺序即契约）：
+ * 1. `overlay.size === 0` → `false`（空片没有"跳过"的意义）。
+ * 2. 每个 overlay 的 `path → sha` 必须在 `tipTree` 里存在且 sha 相同。
+ * 3. `tipTree` 里每个 `isImagePath` 命中、且不在 overlay 里的路径，其 sha 必须等于
+ *    `baseTree` 里的 sha（否则说明 tip 还带着上一轮规划、或 base 已经变了的文件 → 必须重建）。
+ * 4. 全部满足才 `true`。非图片路径不参与判定（分支是从 base 建的，非图片文件我们从不写）。
+ */
+export function shardMatchesTip(check: UnchangedShardCheck): boolean {
+  const { overlay, baseTree, tipTree, isImagePath } = check;
+  if (overlay.size === 0) return false;
+
+  // 2. 本片要写的内容必须已经在 tip 里（且是同一个 blob）。
+  for (const [path, sha] of overlay) {
+    if (tipTree.get(path)?.sha !== sha) return false;
+  }
+
+  // 3. tip 里其余的图片必须是 base 的版本：否则 tip 还带着上一轮规划、或 base 已变。
+  for (const [path, blob] of tipTree) {
+    if (!isImagePath(path)) continue;
+    if (overlay.has(path)) continue;
+    if (blob.sha !== baseTree.get(path)) return false;
+  }
+
+  return true;
+}
+
 export interface ReplayResolution<T extends ReplayCandidate> {
   /** 能解析出产物 blob 的重放（带 `blobSha`，提交时直接取它）。 */
   planned: Array<T & { blobSha: string }>;

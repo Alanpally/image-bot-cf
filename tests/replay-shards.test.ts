@@ -14,6 +14,7 @@ import { describe, expect, it } from "vitest";
 import {
   resolveReplays,
   scanShardTips,
+  shardMatchesTip,
   type ReplayCandidate,
   type ReplayGithub,
   type ShardTip,
@@ -289,5 +290,108 @@ describe("跨分片重放解析（D18 · §14.11）", () => {
         shards.map((s) => s.branch),
       ),
     ).toEqual({ keep: ["imgbot"], remove: ["imgbot-2"] });
+  });
+});
+
+/* -------------------------------------------------------------------------- */
+/* B-4：波次重传（§14.18）——内容已在 tip 就整片跳过投递                        */
+/* -------------------------------------------------------------------------- */
+
+describe("分片内容与 tip 一致（§14.18 波次重传）", () => {
+  const isImagePath = (path: string) => /\.(png|jpe?g|gif|svg)$/i.test(path);
+  const A = "photos/001.png";
+  const B = "photos/002.png";
+  /** 手工造 tip 树：path → {sha, size}（size 不参与判定）。 */
+  const tipOf = (...entries: Array<[string, string]>) =>
+    new Map(
+      entries.map(([path, sha]) => [path, { sha, size: 1_000 }] as const),
+    );
+  const base = new Map([
+    [A, "a-base"],
+    [B, "b-base"],
+  ]);
+
+  it("overlay 与 tip 完全一致、其余图片仍是 base 版本 → true", () => {
+    expect(
+      shardMatchesTip({
+        overlay: new Map([[A, "a-opt"]]),
+        baseTree: base,
+        tipTree: tipOf([A, "a-opt"], [B, "b-base"]),
+        isImagePath,
+      }),
+    ).toBe(true);
+  });
+
+  it("overlay 的某路径 tip 里没有 → false（上一轮规划里被剔除了）", () => {
+    expect(
+      shardMatchesTip({
+        overlay: new Map([[A, "a-opt"]]),
+        baseTree: base,
+        tipTree: tipOf([B, "b-base"]),
+        isImagePath,
+      }),
+    ).toBe(false);
+  });
+
+  it("tip 里同一路径 sha 不同 → false（tip 是别的产物/原图）", () => {
+    expect(
+      shardMatchesTip({
+        overlay: new Map([[A, "a-opt"]]),
+        baseTree: base,
+        tipTree: tipOf([A, "a-other"], [B, "b-base"]),
+        isImagePath,
+      }),
+    ).toBe(false);
+  });
+
+  it("tip 里有额外**图片**且不在 base（上一轮规划残留）→ false", () => {
+    expect(
+      shardMatchesTip({
+        overlay: new Map([[A, "a-opt"]]),
+        baseTree: base,
+        tipTree: tipOf([A, "a-opt"], [B, "b-base"], ["photos/003.png", "c-opt"]),
+        isImagePath,
+      }),
+    ).toBe(false);
+  });
+
+  it("tip 里有额外**非图片**路径 → 仍 true（非图片不参与判定）", () => {
+    expect(
+      shardMatchesTip({
+        overlay: new Map([[A, "a-opt"]]),
+        baseTree: base,
+        tipTree: tipOf(
+          [A, "a-opt"],
+          [B, "b-base"],
+          ["docs/guide.md", "md-sha"],
+        ),
+        isImagePath,
+      }),
+    ).toBe(true);
+  });
+
+  it("base 里某图片在 tip 里是旧版本（base 动了）→ false，必须重建", () => {
+    expect(
+      shardMatchesTip({
+        overlay: new Map([[A, "a-opt"]]),
+        baseTree: new Map([
+          [A, "a-base"],
+          [B, "b-base-moved"],
+        ]),
+        tipTree: tipOf([A, "a-opt"], [B, "b-base"]),
+        isImagePath,
+      }),
+    ).toBe(false);
+  });
+
+  it("空 overlay → false（空片没有跳过投递的意义）", () => {
+    expect(
+      shardMatchesTip({
+        overlay: new Map(),
+        baseTree: base,
+        tipTree: tipOf([A, "a-base"], [B, "b-base"]),
+        isImagePath,
+      }),
+    ).toBe(false);
   });
 });

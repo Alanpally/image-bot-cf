@@ -66,7 +66,7 @@ import {
 } from "../ux/templates";
 import { getCodecSet } from "./codecs-boot";
 import { checkPrivateQuota } from "./private-quota";
-import { resolveReplays, scanShardTips } from "./replay-plan";
+import { resolveReplays, scanShardTips, shardMatchesTip } from "./replay-plan";
 import {
   REPORT_ISSUE_TITLE,
   buildReportFingerprint,
@@ -1604,6 +1604,9 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
             planned: plannedReplays.length,
             stale: staleReplays.length,
             branches: shardBranchesSeen,
+            // B-4（§14.18 波次重传）：内容已在 tip、跳过整片上传的分片数。
+            // 循环里累加，随后回填终值（两处返回共用这一个 debug 对象）。
+            unchanged: 0,
           };
           if (optimized.length === 0 && plannedReplays.length === 0) {
             return { status: "skipped_nochange" as const, debug };
@@ -1664,6 +1667,11 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
 
           if (shardPlan.length > 1) {
             const committedShards: CommittedShard[] = [];
+            // B-4（§14.18 波次重传）：按分支索引 tip，逐片判定"内容是否已经原样在 tip 里"。
+            const tipByBranch = new Map(
+              shardTips.tips.map((tip) => [tip.branch, tip]),
+            );
+            let unchangedShards = 0;
             for (const [index, plan] of shardPlan.entries()) {
               const images = plan.items
                 .filter((item) => item.kind === "opt")
@@ -1672,6 +1680,35 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
                 .filter((item) => item.kind === "replay")
                 .map((item) => item.replay);
               if (images.length + replays.length === 0) continue;
+
+              // B-4：纯重放片的内容若与目标分支 tip 完全一致 → 整片跳过投递（省掉
+              // additions/createBlob 的全量重传）。不投递、不更新 ref、不回填缓存：
+              // 缓存行本来就来自 tip，重填是幂等废物。截断树不判（缺路径无法证明一致）。
+              const tip = tipByBranch.get(plan.branch);
+              const unchanged =
+                images.length === 0 &&
+                tip !== undefined &&
+                !tip.truncated &&
+                shardMatchesTip({
+                  overlay: new Map(replays.map((r) => [r.path, r.blobSha])),
+                  baseTree: baseTreeMap,
+                  tipTree: tip.tree,
+                  isImagePath: (path) => IMAGE_PATH_PATTERN.test(path),
+                });
+              if (unchanged && tip) {
+                unchangedShards += 1;
+                console.log(
+                  `[OptimizeRun] ${params.repo}: shard ${plan.branch} content ` +
+                    `already at tip (${replays.length} replays), skipping upload`,
+                );
+                committedShards.push({
+                  branch: plan.branch,
+                  commitSha: tip.commitSha,
+                  images: [],
+                  replays,
+                });
+                continue;
+              }
 
               const plannedBytes =
                 images.reduce((sum, image) => sum + image.afterBytes, 0) +
@@ -1823,9 +1860,15 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
               });
             }
 
+            debug.unchanged = unchangedShards;
+
             if (committedShards.length === 0) {
               return { status: "skipped_nochange" as const };
             }
+            // B-4（§14.18）：全片都"内容已在 tip"时也**保持 committed**，不折叠成
+            // `skipped_nochange`——后者会把 `plannedBranches` 清空，对账随即把这些待合并
+            // 分支连同 PR 一起关掉。这里只省掉 blob 重传（真正的 200MB/轮成本），
+            // PR body 照旧按本轮重放刷新（KB 级 PATCH），分支与 PR 原样保留。
             await patchRun(env, runId, {
               commit_sha: committedShards[0].commitSha,
             });
@@ -1999,11 +2042,15 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
         },
       );
       commitSha = committed.commitSha ?? null;
-      plannedBranches = committed.shards
-        ? committed.shards.map((shard) => shard.branch)
-        : committed.status === "committed"
-          ? ["imgbot"]
-          : [];
+      // 对账（cleanup 的 `planShardReconcile`）按这份计划关 PR + 删分支，所以这里只能
+      // 给"本轮确实计划了哪些分支"的权威答案。**skipped_\* 必须沿用 commit 步已算出的
+      // 计划**：写成 `[]` 会把待合并的分片分支连同开着的 PR 一起当成"计划外"清掉
+      // （§14.18 波次重传的稳态正好全是跳过片）。
+      if (committed.shards) {
+        plannedBranches = committed.shards.map((shard) => shard.branch);
+      } else if (committed.status === "committed") {
+        plannedBranches = ["imgbot"];
+      }
 
       // §2.2 D20/D21：本轮"没优化成"的汇总（PR body 折叠段 + digest issue 共用一份）。
       // 不写 commit message：`parseStats` 遇到未知行会整段返回 null。
