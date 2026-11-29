@@ -591,7 +591,7 @@ describe("跳过结论是否入库（§7.3：不缓存就会每轮重试）", ()
   });
 });
 
-describe("buildSkipSummary（§2.2 D19：PR body「未优化」披露口径）", () => {
+describe("buildSkipSummary（§2.2 D20：PR body「未优化」披露口径）", () => {
   const skip = (
     path: string,
     reason: "too_large" | "out_of_memory" | "decode_failed" | "not_smaller",

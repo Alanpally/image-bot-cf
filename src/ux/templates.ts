@@ -38,7 +38,7 @@ export const TOTAL_TITLE = "*Total";
 export const RATIO_TAG = "{optimization_ratio}";
 export const DETAILS_TAG = "{optimization_details}";
 /**
- * D19：本轮"没优化成"的折叠段。默认模板在明细表后展开；自定义 `prBody` 想展示
+ * D20：本轮"没优化成"的折叠段。默认模板在明细表后展开；自定义 `prBody` 想展示
  * 就自己放这个标签。无跳过时替换为空串 —— 无跳过的正文与上游模板逐字一致。
  */
 export const SKIPS_TAG = "{skipped_details}";
@@ -368,27 +368,58 @@ function replacePrMagicTags(
 }
 
 /**
- * D19：「未优化」折叠段。枚举文案只在这里维护，控制器/编排层不重复。
+ * D20：「未优化」折叠段。枚举文案只在这里维护，控制器/编排层不重复。
  *
  * 计数与条目分两类：异常项逐条（上限由 `buildSkipSummary` 收口），
  * `not_smaller`/延后/截断只给一行——维护者要的是"为什么没动"，不是全量清单。
  */
 function renderSkipDetails(skips: SkipSummary | null | undefined): string {
-  if (!skips) return "";
-  const total =
-    skips.entries.length +
-    skips.omitted +
-    skips.noGain +
-    skips.deferred +
-    skips.beyondScanCap;
-  if (total === 0) return "";
-
-  let out =
+  const total = skipTotal(skips);
+  if (!skips || total === 0) return "";
+  return (
     "<details>\n" +
     "<summary>\n" +
     `Not optimized: ${total} image${total === 1 ? "" : "s"}\n` +
     "</summary>\n" +
-    "\n";
+    "\n" +
+    renderSkipContent(skips) +
+    "\n</details>\n\n"
+  );
+}
+
+/**
+ * D21：digest issue 的正文（每仓一条，结论变了才重写）。
+ *
+ * 比 PR 折叠段多一段解释与"自动维护"声明；表格/计数与 PR body 共用同一份渲染。
+ */
+export function renderSkipReportBody(
+  skips: SkipSummary | null | undefined,
+): string {
+  const total = skipTotal(skips);
+  if (!skips || total === 0) return "";
+  return (
+    "Some images in this repository could not be optimized by ImageBot.\n\n" +
+    renderSkipContent(skips) +
+    "\nThis issue is maintained automatically: it is updated when this list " +
+    "changes, and closed when every image can be optimized.\n"
+  );
+}
+
+/** 折叠段/issue 共用：总条数（含未逐条列出的计数类）。 */
+function skipTotal(skips: SkipSummary | null | undefined): number {
+  if (!skips) return 0;
+  return (
+    skips.entries.length +
+    skips.omitted +
+    skips.noGain +
+    skips.deferred +
+    skips.beyondScanCap
+  );
+}
+
+/** 表格 + 计数行（不含 `<details>` 外壳）。全空返回空串。 */
+function renderSkipContent(skips: SkipSummary): string {
+  let out = "";
 
   if (skips.entries.length > 0) {
     out += "| File | Reason | Size |\n";
@@ -412,9 +443,13 @@ function renderSkipDetails(skips: SkipSummary | null | undefined): string {
     }
   }
 
+  if (skips.noGain > 0 || skips.deferred > 0 || skips.beyondScanCap > 0) {
+    // 没有表格时不要留一个前导空行（折叠段/issue 正文都会多出空白）。
+    if (out.length > 0) out += "\n";
+  }
   if (skips.noGain > 0) {
     out +=
-      `\n- ${skips.noGain} image${skips.noGain === 1 ? " is" : "s are"} ` +
+      `- ${skips.noGain} image${skips.noGain === 1 ? " is" : "s are"} ` +
       "already as small as we can make them.\n";
   }
   if (skips.deferred > 0) {
@@ -428,11 +463,10 @@ function renderSkipDetails(skips: SkipSummary | null | undefined): string {
       "beyond the scan cap and were not examined.\n";
   }
 
-  out += "\n</details>\n\n";
   return out;
 }
 
-/** 跳过原因的人类可读文案（PR body 是英文，与上游模板一致）。 */
+/** 跳过原因的人类可读文案（PR body / issue 都用英文，与上游模板一致）。 */
 function skipReasonCopy(entry: SkippedImageInfo): string {
   switch (entry.reason) {
     case "too_large":
@@ -470,7 +504,7 @@ export interface PrBodyOptions {
    */
   marketplaceUrl?: string | null;
   /**
-   * D19：本轮"没优化成"的结论。缺省/null = 不展开折叠段（无跳过的正文与上游逐字一致）。
+   * D20：本轮"没优化成"的结论。缺省/null = 不展开折叠段（无跳过的正文与上游逐字一致）。
    */
   skips?: SkipSummary | null;
 }

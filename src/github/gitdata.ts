@@ -715,6 +715,81 @@ export class GitDataClient {
     return { number };
   }
 
+  /**
+   * 按标题找 digest issue（§2.2 D21 的兜底路径：D1 里存的编号失效时用）。
+   *
+   * issues 列表里 PR 也在（带 `pull_request` 字段），必须跳过，否则会把同名 PR 当 issue。
+   * 只翻前 3 页（300 条）：我们只认自己建的固定标题，正常一页就命中。
+   */
+  async findIssueByTitle(
+    owner: string,
+    repo: string,
+    title: string,
+  ): Promise<{ number: number; state: "open" | "closed" } | null> {
+    for (let page = 1; page <= 3; page += 1) {
+      const query = new URLSearchParams({
+        state: "all",
+        per_page: "100",
+        page: String(page),
+        sort: "created",
+        direction: "asc",
+      });
+      const out = await this.request(
+        "GET",
+        `${repoPath(owner, repo, "/issues")}?${query.toString()}`,
+      );
+      const list = Array.isArray(out.body) ? out.body : [];
+      for (const item of list) {
+        const issue = item as {
+          number?: unknown;
+          title?: unknown;
+          state?: unknown;
+          pull_request?: unknown;
+        };
+        if (issue.pull_request) continue;
+        if (issue.title !== title || typeof issue.number !== "number") continue;
+        return {
+          number: issue.number,
+          state: issue.state === "closed" ? "closed" : "open",
+        };
+      }
+      if (list.length < 100) break;
+    }
+    return null;
+  }
+
+  async createIssue(
+    owner: string,
+    repo: string,
+    input: { title: string; body: string },
+  ): Promise<{ number: number }> {
+    const out = await this.request("POST", repoPath(owner, repo, "/issues"), {
+      body: { title: input.title, body: input.body },
+    });
+    const body = out.body as { number?: unknown };
+    if (typeof body.number !== "number") {
+      throw new GithubApiError({
+        status: 502,
+        message: "GitHub POST /issues response is missing `number`",
+        retryable: true,
+      });
+    }
+    return { number: body.number };
+  }
+
+  /** 原地更新 issue（正文 + 开关状态；不改标题，免得破坏"按标题找回"的兜底）。 */
+  async updateIssue(
+    owner: string,
+    repo: string,
+    number: number,
+    patch: { body?: string; state?: "open" | "closed" },
+  ): Promise<{ number: number }> {
+    await this.request("PATCH", repoPath(owner, repo, `/issues/${number}`), {
+      body: patch,
+    });
+    return { number };
+  }
+
   /** 关闭 PR（分片对账用：该片已无内容）。 */
   async closePull(
     owner: string,

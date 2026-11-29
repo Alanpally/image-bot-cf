@@ -49,8 +49,9 @@
 | D16 | 配额层（2026-11-18）：① `repos.enabled` 开关语义修复——run 启动即读 D1，显式禁用 → `skipped_disabled`/`repo_disabled`（不重试、不影响 wiki）；② 私有仓启用软配额 `QUOTA_PRIVATE_REPOS`（0=不限），开关启用私有仓时按 GitHub 列表私有性 × D1 启动态计数（目标仓排除保证幂等），超限 429 `private_quota_exceeded`（原版限额措辞）                                                                                                                                                                                                 | 补上开关「善意谎言」的完整性缺口；**计费层为下一阶段**（套餐映射优先、env 作默认，D2 自托管免费不变）；run 级配额执行需 D1 存私有性（`is_private` 列）——留给计费层一并做 |
 | D17 | 计费层（2026-11-18）：Marketplace 套餐驱动私有仓配额——五档对齐原版现价（OSS \$0/0、Agency \$79/3、Enterprise \$199/10、Gold \$399/25、Platinum \$799/100，价格为展示元数据；D2 不变：prTitle/prBody 免费）；`marketplace_purchase` webhook（**挂在 listing 页而非 App 设置**，官方文档定案）→ `marketplace_purchases` 表；`effectivePrivateCap` 解析链 = 套餐映射 > FREE_PRIVATE_CAP(0) > env（自托管）；run 级执行补齐 D16（`is_private` 列 + RunDescriptor.private 三处喂入）                                                | 事件不重投（官方）→ 配额判错向免费档保守收敛，对账 API 留作后续；BILLING_MODE 缺省 off = 线上零变化，listing 上线后开启                                                  |
 | D18 | 巨仓分批 PR（2026-11-28 决定）：单 PR 超过阈值（≤500 图且正文 ≤60k 字符）时拆成多个 PR（`imgbot`、`imgbot-2`…），每片仍 base + 单 commit；各片不要求同时合并，各自统计本片                                                                                                                                                                                                                                                                                                                                                     | 单 PR 受 65,536 字符正文上限约束（实测 800 行 @60 字符路径 = 78,969），提高上限覆盖不了长路径；上游只有单 PR，属可见偏差                                                 |
-| D19 | PR body 追加「未优化」披露折叠段（2026-11-29 用户决策）：本轮跳过里**异常项**（`too_large`/`out_of_memory`/`decode_failed`/`unsupported`）逐条列出（上限 50 条且渲染 ≤4k 字符 + “+N more”），`not_smaller`/波次延后/扫描截断只给一行计数；无跳过时正文字节不变。实现为 magic tag `{skipped_details}`（默认模板已含，自定义 `prBody` 想展示需自己放）。commit message 不放：`parseStats` 遇未知行整段返回 null。 | 原版只列成功项 → 维护者看不到“为什么这张没动”，大图/内存墙会被误读成产品质量问题（§14.16） |
 | D19 | `.imgbotconfig` 新增 `maxFilesPerPr`（2026-11-28）：单 PR 最多多少张图，默认 200，夹到 [50,500]；超出部分由 D18 的分片消化                                                                                                                                                                                                                                                                                                                                                                                                     | 上游没有该字段（上游固定单 PR）；不给用户这个旋钮，就只能拿一个全局常量赌所有仓库的 PR 长度                                                                              |
+| D20 | PR body 追加「未优化」披露折叠段（2026-11-29 用户决策）：本轮跳过里**异常项**（`too_large`/`out_of_memory`/`decode_failed`/`unsupported`）逐条列出（上限 50 条且渲染 ≤4k 字符 + “+N more”），`not_smaller`/波次延后/扫描截断只给一行计数；无跳过时正文字节不变。实现为 magic tag `{skipped_details}`（默认模板已含，自定义 `prBody` 想展示需自己放）。commit message 不放：`parseStats` 遇未知行整段返回 null | 原版只列成功项 → 维护者看不到「为什么这张没动」，大图/内存墙会被误读成产品质量问题（§14.16） |
+| D21 | 每仓一条 **digest issue**（2026-11-29 用户决策）：把「哪些图片没能优化」写到仓库 Issues 列表（异常项逐条、`not_smaller`/延后/截断只计数；结论没变不重写、清零自动关、复发重开）。App 新增 `Issues: read & write` | Check Run 挂在 commit 上，休眠仓（最近没有新 commit）等于不可见（§14.17）；issue 常驻且只在我们自己发起的 run 里写，是唯一覆盖「无 PR、无新 commit」的仓库内渠道 |
 
 > **D17 附注（2026-11-28）**：付费档已撤下（仅剩 `Open source` 免费档）；依据与加回前置条件见 §P3「已撤下全部付费档」。
 
@@ -136,8 +137,10 @@ Details
 - 明细表首行是**单图特例**（只一行、无 Total）；多图时**第 0 条统计是 Total**，逐行从第 1 条打起，末尾空行 + `| **Total :** | ...`（Percent 用 `N2`）
 - 无统计时（异常兜底）body = `Beep boop. Optimizing your images is my life. https://imgbot.net/ for more information.`
 - `prBody` 覆盖 + magic tags `{optimization_ratio}` `{optimization_details}`（D2：不设付费墙）
-- **D19**：另有 `{skipped_details}` —— 本轮"没优化成"的折叠段（异常项逐条 + 计数）。默认模板已含；
+- **D20**：另有 `{skipped_details}` —— 本轮"没优化成"的折叠段（异常项逐条 + 计数）。默认模板已含；
   无跳过时替换为空串，正文与上游模板逐字一致。自定义 `prBody` 不写这个标签就不展示。
+- **D21**：同样的内容另有一条**每仓 digest issue**（§14.17）——PR 是审阅现场，issue 是常驻状态；
+  无 PR / 休眠仓只能靠后者被看见。
 - 页脚四链接 + Optimole 落款按 D7 换为本项目身份，**排版结构不变**
 
 ### 2.3 `.imgbotconfig` 语义（`Common/RepoConfiguration.cs`）
@@ -1043,7 +1046,7 @@ R2 key），单图步骤的步名由 `{块序, 图序}` 决定（确定性，无
 
 **可观测**：内存墙跳过的图**不写缓存**（估算路由落地后可能还能救，见下），两处可见：
 ① `runs.error`（`out_of_memory: N image(s) skipped: …`，仪表盘）；② **PR body 的
-「Not optimized」折叠段**（§2.2 D19）——客户仓库的维护者看得到"哪张、为什么、多大"，
+「Not optimized」折叠段**（§2.2 D20）——客户仓库的维护者看得到"哪张、为什么、多大"，
 不必登录我们的仪表盘。下一轮仍会重试它。
 
 **代价**：真被内存墙咬住的那张图，每轮仍要付"块级 3 次 + 单图 2 次"的失败尝试（都是秒级被杀）；
@@ -1057,3 +1060,50 @@ R2 key），单图步骤的步名由 `{块序, 图序}` 决定（确定性，无
 **测试**：`planOptimizeUnits` 的双闸门/超预算独占/顺序保持/参数校验；`isMemoryLimitError`
 只认内存墙不误吞其它错误；`pr-shards` 的接线断言钉住 `planOptimizeUnits(`、
 `optimize-image-${i}-${j}`、`STEP_CONFIG.optimizeSingle`。
+
+### 14.17 每仓 digest issue：无 PR / 休眠仓的可见性（2026-11-29）
+
+**要解决的问题**：§14.16/D20 把跳过结论写进了 PR body，但"没有 PR"恰恰是最常见的状态——
+全仓压不动（`skipped_nochange`）、收益没过阈值、或者仓库最近根本没有新 commit（只有安装 backfill
+和每日 schedule 会跑）。这些场景下维护者什么都看不到。
+
+**为什么不是 Check Run**：check 挂在某个 commit 上，休眠仓没人翻 commit = 静默；而 `neutral`
+结论本来就不发通知。issue 常驻 Issues 列表，是唯一覆盖"无 PR、无新 commit"的仓库内渠道。
+代价是新增 `Issues: read & write` 权限（安装需重新批准一次），以及一套小状态机。
+
+**状态机**（`src/workflow/report.ts` 纯函数 `decideReportAction`）：
+
+| 本轮异常项 | 已有 issue | 结论 |
+| --- | --- | --- |
+| 无 | 无 | `none`（一个 API 调用都不发） |
+| 无 | 开着 | `close` |
+| 无 | 已关 | `none` |
+| 有 | 无 | `create` |
+| 有 | 开着、指纹变了 | `update` |
+| 有 | 开着、指纹一致 | `none`（典型稳态：同一批大图不重复写） |
+| 有 | 已关（我们关的或维护者手动关的） | `update`（正文 + `state=open` 一起 PATCH） |
+
+**指纹**只覆盖**异常集合**（`path + reason` 排序后拼接，再 sha256）与披露截断/扫描截断数；
+`not_smaller`、波次延后这类每轮波动的计数**不进指纹**，否则 issue 会被每轮重写。
+
+**找回 issue**：优先用 D1 `repos.report_issue_number`；编号失效（维护者删了 issue）时按固定标题
+`ImageBot report: images that could not be optimized` 在 issue 列表里兜底找（跳过带
+`pull_request` 字段的条目），找不到才新建 —— 同一标题不会出现第二条。标题与正文的格式见
+`renderSkipReportBody`（与 PR body 折叠段共用同一套表格渲染）。
+
+**失败隔离**：上报步骤整体 `try/catch`，GitHub/D1 故障只记日志，绝不让 run 变 `failed`；
+步骤本身仍有 2 次重试覆盖网络抖动。
+
+**D1 迁移**（老库需手动执行，`db/schema.sql` 已含新列）：
+
+```sql
+ALTER TABLE repos ADD COLUMN report_issue_number INTEGER;
+ALTER TABLE repos ADD COLUMN report_issue_state TEXT;   -- open | closed
+ALTER TABLE repos ADD COLUMN report_fingerprint TEXT;
+```
+
+**已知限制**：
+- 仓库**禁用了 Issues** → `POST /issues` 返回 410，只落日志（该仓这类信息仍只能靠 PR body）；
+- 标题兜底只翻前 3 页（300 条）issue，正常一页即命中；
+- 有 PR 的 run 里同一批跳过会同时出现在 PR body 和 issue 里——PR 是审阅现场、issue 是常驻状态，
+  刻意保留两份。

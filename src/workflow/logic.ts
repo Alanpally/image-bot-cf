@@ -675,11 +675,11 @@ export function isDefinitiveSkip(
   return false;
 }
 
-/** §2.2 D19：PR body 里逐条披露的异常项上限（正文预算 60k 字符，只留摘要）。 */
+/** §2.2 D20：PR body 里逐条披露的异常项上限（正文预算 60k 字符，只留摘要）。 */
 export const MAX_SKIP_DETAILS = 50;
 
 /**
- * 汇总本轮"没优化成"的结论，供 PR body 披露（§2.2 D19）。
+ * 汇总本轮"没优化成"的结论，供 PR body 披露（§2.2 D20）。
  *
  * 口径：
  * - **异常项**（`too_large` / `out_of_memory` / `decode_failed` / `unsupported`）逐条列出，

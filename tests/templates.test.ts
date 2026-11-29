@@ -15,6 +15,7 @@ import {
   MARKETPLACE_URL,
   parseCommitMessage,
   parseStats,
+  renderSkipReportBody,
   REPO_URL,
   roundHalfToEven,
   SIGN_OFF,
@@ -378,7 +379,7 @@ describe("Stats.ParseStats（commit body → ImageStat[]）", () => {
   });
 });
 
-describe("PR body「未优化」披露（§2.2 D19）", () => {
+describe("PR body「未优化」披露（§2.2 D20）", () => {
   const stats: ImageStat[] = [
     { name: "Total", before: "200.00kb", after: "100.00kb", percent: 50 },
     { name: "a.png", before: "200.00kb", after: "100.00kb", percent: 50 },
@@ -455,6 +456,25 @@ describe("PR body「未优化」披露（§2.2 D19）", () => {
     const body = createPrBody(stats, undefined, { skips });
     expect(body).toContain("more not shown");
     expect(body.length).toBeLessThan(6_000);
+  });
+
+  it("digest issue 正文复用同一张表 + 自动维护声明（D21）", () => {
+    const body = renderSkipReportBody(summary);
+    expect(body).toContain(
+      "Some images in this repository could not be optimized by ImageBot.",
+    );
+    expect(body).toContain("| wallpaper/big.jpg | too large");
+    expect(body).toContain("This issue is maintained automatically");
+    expect(renderSkipReportBody(null)).toBe("");
+    expect(
+      renderSkipReportBody({
+        entries: [],
+        omitted: 0,
+        noGain: 0,
+        deferred: 0,
+        beyondScanCap: 0,
+      }),
+    ).toBe("");
   });
 
   it("无统计时不残留裸标签", () => {

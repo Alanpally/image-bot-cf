@@ -229,6 +229,13 @@ describe("workflow 接线（D18 P2）", () => {
     expect(optimize).toContain("isMemoryLimitError(");
   });
 
+  it("digest issue 上报接线（§2.2 D21）", () => {
+    expect(workflow).toContain('step.do("report-skips"');
+    expect(workflow).toContain("decideReportAction(");
+    expect(workflow).toContain("renderSkipReportBody(");
+    expect(workflow).toContain("saveReportState(");
+  });
+
   it("open-pr 步骤按片循环，单片仍走旧路径", () => {
     const openPrAt = workflow.indexOf('step.do("open-pr"');
     expect(openPrAt).toBeGreaterThan(-1);

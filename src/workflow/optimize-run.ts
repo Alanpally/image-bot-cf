@@ -54,6 +54,7 @@ import type {
   RunDescriptor,
   RunState,
   SkipReason,
+  SkipSummary,
   TreeBlob,
 } from "../types";
 import {
@@ -61,10 +62,17 @@ import {
   createPrBody,
   createPrTitle,
   prTemplateSettings,
+  renderSkipReportBody,
 } from "../ux/templates";
 import { getCodecSet } from "./codecs-boot";
 import { checkPrivateQuota } from "./private-quota";
 import { resolveReplays, scanShardTips } from "./replay-plan";
+import {
+  REPORT_ISSUE_TITLE,
+  buildReportFingerprint,
+  decideReportAction,
+  hasExceptionalSkips,
+} from "./report";
 import {
   MAX_PR_SHARDS,
   PR_SOURCE_BYTES_BUDGET,
@@ -150,6 +158,12 @@ const STEP_CONFIG = {
     retries: { limit: 1, delay: "30 seconds", backoff: "exponential" },
     timeout: "5 minutes",
   },
+  // §2.2 D21：digest issue 上报。失败只记日志（见 report-skips 的 try/catch），
+  // 这里的重试只覆盖 D1/网络抖动。
+  report: {
+    retries: { limit: 2, delay: "30 seconds", backoff: "exponential" },
+    timeout: "1 minute",
+  },
   commit: {
     retries: { limit: 3, delay: "1 minute", backoff: "exponential" },
     // 多片时这一步要为每片取重放 blob + 提交 + 回填缓存；5 分钟在 20 片规模下不够。
@@ -205,7 +219,7 @@ interface LoadConfigResult {
   entries: TreeBlob[];
   /** §9-R10：GitHub 标记 tree 被截断（P2 退化为分目录递归）。 */
   treeTruncated: boolean;
-  /** 超出 `MAX_SCAN_ENTRIES` 未被检查的张数（§2.2 D19 披露）。 */
+  /** 超出 `MAX_SCAN_ENTRIES` 未被检查的张数（§2.2 D20 披露）。 */
   beyondScanCap: number;
 }
 
@@ -244,7 +258,7 @@ interface ScanResult {
   replayed: ReplayStat[];
   /** base 里的内容已经是我们自己的产物（合并后）而跳过的数量（§7.3/§14.11）。 */
   ownArtifactsSkipped: number;
-  /** image_cache 负向结论命中数（已判定"不会再变小"，§2.2 D19 计数）。 */
+  /** image_cache 负向结论命中数（已判定"不会再变小"，§2.2 D20 计数）。 */
   negativeCached: number;
   /** 本轮不做、留到下一轮的图片数（§14.12 多轮交付）。 */
   deferred: number;
@@ -257,7 +271,7 @@ interface SkippedImage {
   reason: SkipReason;
   /** 兜底通道的诊断标签（如容器工具名/错误原因）。 */
   tool?: string;
-  /** 源文件字节数（§2.2 D19：PR body 披露时渲染尺寸列）。 */
+  /** 源文件字节数（§2.2 D20：PR body 披露时渲染尺寸列）。 */
   sizeBytes?: number;
 }
 
@@ -288,7 +302,7 @@ interface CommitResult {
   commitSha?: string;
   /** D18：多片时每片的产出（单片时为空，沿用旧字段）。 */
   shards?: CommittedShard[];
-  /** 本轮因片数硬顶被延后的**新优化**张数（§2.2 D19 披露为 deferred）。 */
+  /** 本轮因片数硬顶被延后的**新优化**张数（§2.2 D20 披露为 deferred）。 */
   deferredFresh?: number;
   /** 临时诊断：分片/重放计数（出现在 Workflow 步骤输出里，不落库）。 */
   debug?: Record<string, number | string[]>;
@@ -334,6 +348,46 @@ async function patchRun(
   const assignments = entries.map(([column]) => `${column} = ?`).join(", ");
   await env.DB.prepare(`UPDATE runs SET ${assignments} WHERE run_id = ?`)
     .bind(...entries.map(([, value]) => value), runId)
+    .run();
+}
+
+/** §2.2 D21：每仓 digest issue 的 D1 指针（`repos` 行可能由别的路径创建，读用 first）。 */
+const REPORT_STATE_SELECT =
+  "SELECT report_issue_number, report_issue_state, report_fingerprint " +
+  "FROM repos WHERE installation_id = ? AND name = ?";
+
+interface ReportStateRow {
+  report_issue_number: number | null;
+  report_issue_state: string | null;
+  report_fingerprint: string | null;
+}
+
+/** 写回 digest issue 指针（`repos` 行不存在时插一条最小行，别的列留 NULL/默认）。 */
+async function saveReportState(
+  env: Env,
+  installationId: number,
+  repo: string,
+  state: {
+    number: number | null;
+    state: "open" | "closed";
+    fingerprint: string | null;
+  },
+): Promise<void> {
+  await env.DB.prepare(
+    "INSERT INTO repos (installation_id, name, report_issue_number, report_issue_state, report_fingerprint) " +
+      "VALUES (?, ?, ?, ?, ?) " +
+      "ON CONFLICT(installation_id, name) DO UPDATE SET " +
+      "report_issue_number = excluded.report_issue_number, " +
+      "report_issue_state = excluded.report_issue_state, " +
+      "report_fingerprint = excluded.report_fingerprint",
+  )
+    .bind(
+      installationId,
+      repo,
+      state.number,
+      state.state,
+      state.fingerprint,
+    )
     .run();
 }
 
@@ -858,10 +912,12 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
     let optimized: OptimizedImage[] = [];
     /**
      * §14.16：被 128MB 内存墙丢掉的图。收尾写进 `runs.error`，并进 PR body 的
-     * "not optimized" 折叠段（§2.2 D19）——客户仓库的维护者也能看见。
+     * "not optimized" 折叠段（§2.2 D20）——客户仓库的维护者也能看见。
      */
     const memorySkipped: Array<{ path: string; sizeBytes: number }> = [];
     let commitSha: string | null = null;
+    /** §2.2 D20/D21：本轮跳过汇总（commit 之后才有 `deferredFresh`，故此处声明）。 */
+    let skipSummary: SkipSummary | null = null;
     /** D18 P3：本轮保留的分片分支（对账用）；空 = 本轮没有要留的片。 */
     let plannedBranches: string[] = [];
     // 确定赋值：load-config 步成功后才有值；失败路径 cleanup 里用 `loaded?.` 安全访问
@@ -1949,6 +2005,24 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
           ? ["imgbot"]
           : [];
 
+      // §2.2 D20/D21：本轮"没优化成"的汇总（PR body 折叠段 + digest issue 共用一份）。
+      // 不写 commit message：`parseStats` 遇到未知行会整段返回 null。
+      skipSummary = buildSkipSummary(
+        [
+          ...batchResults.flatMap((result) => result.skipped),
+          ...memorySkipped.map((item) => ({
+            path: item.path,
+            reason: "out_of_memory" as const,
+            sizeBytes: item.sizeBytes,
+          })),
+        ],
+        {
+          noGain: scan.negativeCached,
+          deferred: scan.deferred + (committed.deferredFresh ?? 0),
+          beyondScanCap: loaded.beyondScanCap,
+        },
+      );
+
       /* ---------------------------------------------------------------- */
       /* ⑥ open-pr：建/更新 PR（模板逐字复刻）→ D1 pulls 记账              */
       /* ---------------------------------------------------------------- */
@@ -1961,23 +2035,6 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
           const settings = prTemplateSettings(loaded.config);
           const title = createPrTitle(settings);
           const { client } = await githubContext(env, installationId);
-          // §2.2 D19：把本轮"没优化成"的结论带给仓库维护者（不写 commit message：
-          // `parseStats` 遇到未知行会整段返回 null）。异常项逐条、其余只计数。
-          const skipSummary = buildSkipSummary(
-            [
-              ...batchResults.flatMap((result) => result.skipped),
-              ...memorySkipped.map((item) => ({
-                path: item.path,
-                reason: "out_of_memory" as const,
-                sizeBytes: item.sizeBytes,
-              })),
-            ],
-            {
-              noGain: scan.negativeCached,
-              deferred: scan.deferred + (committed.deferredFresh ?? 0),
-              beyondScanCap: loaded.beyondScanCap,
-            },
-          );
           const prOptions = {
             marketplaceUrl: env.MARKETPLACE_LISTING_URL,
             skips: skipSummary,
@@ -2082,6 +2139,140 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
           committed.status === "aborted"
             ? "aborted_by_human"
             : committed.status;
+      }
+
+      /* ---------------------------------------------------------------- */
+      /* ⑦ report-skips：每仓一条 digest issue（§2.2 D21）                 */
+      /*                                                                  */
+      /* 为什么不是 Check Run：check 挂在 commit 上，休眠仓（最近没有新     */
+      /* commit）永远看不到；issue 常驻 Issues 列表，是唯一能覆盖"无 PR、  */
+      /* 无新 commit"的仓库内渠道。结论没变就一个 API 调用都不发。          */
+      /* ---------------------------------------------------------------- */
+      if (committed.status !== "failed") {
+        await step.do("report-skips", STEP_CONFIG.report, async () => {
+          // 上报只是可见性，绝不能让 run 变 failed。
+          try {
+            const exceptional = hasExceptionalSkips(skipSummary);
+            const fingerprint = exceptional
+              ? await sha256Hex(
+                  new TextEncoder().encode(buildReportFingerprint(skipSummary)),
+                )
+              : "";
+            const row = await env.DB.prepare(REPORT_STATE_SELECT)
+              .bind(installationId, params.repo)
+              .first<ReportStateRow>();
+            const issueState =
+              row?.report_issue_state === "open" ||
+              row?.report_issue_state === "closed"
+                ? row.report_issue_state
+                : null;
+            const action = decideReportAction({
+              issueNumber: row?.report_issue_number ?? null,
+              issueState,
+              lastFingerprint: row?.report_fingerprint ?? null,
+              fingerprint,
+              hasExceptional: exceptional,
+            });
+            if (action === "none") return;
+
+            const { client } = await githubContext(env, installationId);
+            const body = skipSummary
+              ? renderSkipReportBody(skipSummary)
+              : "";
+
+            if (action === "close" && row?.report_issue_number != null) {
+              try {
+                await client.updateIssue(owner, repo, row.report_issue_number, {
+                  state: "closed",
+                });
+                await saveReportState(env, installationId, params.repo, {
+                  number: row.report_issue_number,
+                  state: "closed",
+                  fingerprint: row.report_fingerprint ?? null,
+                });
+              } catch (err) {
+                // issue 已被维护者删掉：清掉指针，别让每轮都去 PATCH 一个 404。
+                if (!(err instanceof GithubApiError && err.status === 404)) {
+                  throw err;
+                }
+                await saveReportState(env, installationId, params.repo, {
+                  number: null,
+                  state: "closed",
+                  fingerprint: null,
+                });
+              }
+              return;
+            }
+
+            // create / update：编号可能已被维护者删掉（404）→ 按标题兜底找，
+            // 找不到才新建；同一标题不会建出第二条。
+            const publish = async (number: number): Promise<void> => {
+              await client.updateIssue(owner, repo, number, {
+                body,
+                state: "open",
+              });
+              await saveReportState(env, installationId, params.repo, {
+                number,
+                state: "open",
+                fingerprint,
+              });
+            };
+            const create = async (): Promise<void> => {
+              const created = await client.createIssue(owner, repo, {
+                title: REPORT_ISSUE_TITLE,
+                body,
+              });
+              await saveReportState(env, installationId, params.repo, {
+                number: created.number,
+                state: "open",
+                fingerprint,
+              });
+            };
+
+            if (action === "create") {
+              const found = await client.findIssueByTitle(
+                owner,
+                repo,
+                REPORT_ISSUE_TITLE,
+              );
+              if (found) {
+                await publish(found.number);
+                return;
+              }
+              await create();
+              return;
+            }
+
+            // action === "update"
+            const number = row?.report_issue_number ?? null;
+            if (number !== null) {
+              try {
+                await publish(number);
+                return;
+              } catch (err) {
+                if (!(err instanceof GithubApiError && err.status === 404)) {
+                  throw err;
+                }
+                // 编号失效（issue 被删）：落到按标题兜底。
+              }
+            }
+            const found = await client.findIssueByTitle(
+              owner,
+              repo,
+              REPORT_ISSUE_TITLE,
+            );
+            if (found) {
+              await publish(found.number);
+              return;
+            }
+            await create();
+          } catch (err) {
+            console.warn(
+              `[OptimizeRun] ${params.repo}: skip report failed (non-fatal)`,
+              err,
+            );
+          }
+        });
       }
     } catch (err) {
       if (err instanceof RepoDisabledSignal) {

@@ -82,7 +82,7 @@ export type SkipReason =
   "not_smaller" | "too_large" | "decode_failed" | "unsupported" | "ignored";
 
 /**
- * 单张"没优化成"的结论（§2.2 D19：PR body 披露给仓库维护者）。
+ * 单张"没优化成"的结论（§2.2 D20：PR body 披露给仓库维护者）。
  *
  * `out_of_memory` 不是 codec 的结论（它是步级隔离在 128MB 墙后补记的），
  * 但维护者只关心"为什么这张没被处理"，所以收敛到同一个口径。

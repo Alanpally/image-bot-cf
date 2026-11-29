@@ -9,12 +9,16 @@ CREATE TABLE installations (
 );
 
 CREATE TABLE repos (
-  installation_id     INTEGER NOT NULL,
-  name                TEXT NOT NULL,     -- owner/repo
-  default_branch      TEXT,
-  enabled             INTEGER NOT NULL DEFAULT 1,
-  is_private          INTEGER,           -- D16：NULL = 未知（run 期由 RunDescriptor 回填）
-  last_run_at         TEXT,
+  installation_id      INTEGER NOT NULL,
+  name                 TEXT NOT NULL,    -- owner/repo
+  default_branch       TEXT,
+  enabled              INTEGER NOT NULL DEFAULT 1,
+  is_private           INTEGER,          -- D16：NULL = 未知（run 期由 RunDescriptor 回填）
+  last_run_at          TEXT,
+  -- D21：每仓一条 digest issue 的指针（"哪些图片没能优化"）
+  report_issue_number  INTEGER,
+  report_issue_state   TEXT,             -- open | closed
+  report_fingerprint   TEXT,             -- 上次写入的异常项指纹（结论没变就不重写）
   PRIMARY KEY (installation_id, name)
 );
 -- `repos.default_branch_override` 已清理（2026-11-28 核对远端 `PRAGMA table_info(repos)`
@@ -23,6 +27,10 @@ CREATE TABLE repos (
 --   ALTER TABLE repos DROP COLUMN default_branch_override;
 -- D16 既有库升级：
 --   ALTER TABLE repos ADD COLUMN is_private INTEGER;
+-- D21 既有库升级：
+--   ALTER TABLE repos ADD COLUMN report_issue_number INTEGER;
+--   ALTER TABLE repos ADD COLUMN report_issue_state TEXT;
+--   ALTER TABLE repos ADD COLUMN report_fingerprint TEXT;
 
 -- D16 计费层：GitHub Marketplace 购买状态（webhook `marketplace_purchase` 落库）。
 -- `account_id` = GitHub 账户 id（User/Organization）；`plan_id` 由 listing 创建时分配，
