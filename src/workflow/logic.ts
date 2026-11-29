@@ -5,7 +5,12 @@
  * KB 换算、PR 统计组装。任何 I/O（D1 / R2 / GitHub）都留在 optimize-run.ts。
  */
 
-import type { ImageStat, SkipReason } from "../types";
+import type {
+  ImageStat,
+  SkipReason,
+  SkippedImageInfo,
+  SkipSummary,
+} from "../types";
 import { MAX_CONTAINER_INPUT_BYTES } from "../container/limits";
 import { DEFAULT_MAX_FILES_PER_PR } from "../config/imgbotconfig";
 import { formatN2, formatPercent } from "../ux/templates";
@@ -668,6 +673,59 @@ export function isDefinitiveSkip(
   if (reason === "not_smaller" || reason === "decode_failed") return true;
   if (reason === "too_large") return containerTool === "error:not_smaller";
   return false;
+}
+
+/** §2.2 D19：PR body 里逐条披露的异常项上限（正文预算 60k 字符，只留摘要）。 */
+export const MAX_SKIP_DETAILS = 50;
+
+/**
+ * 汇总本轮"没优化成"的结论，供 PR body 披露（§2.2 D19）。
+ *
+ * 口径：
+ * - **异常项**（`too_large` / `out_of_memory` / `decode_failed` / `unsupported`）逐条列出，
+ *   超过 `limit` 只留前 N 条 + `omitted` 计数；
+ * - **`not_smaller`** 只计数（含 `image_cache` 里的历史负向结论）——大图仓动辄上千张，
+ *   逐条列会撞正文预算，而且"压不动"不是缺陷；
+ * - `deferred` / `beyondScanCap` 同样只计数：它们没被处理，但也不是失败。
+ *
+ * 全零返回 `null`（PR body 不出现折叠段，模板与上游逐字一致）。
+ */
+export function buildSkipSummary(
+  entries: readonly SkippedImageInfo[],
+  extras: {
+    noGain?: number;
+    deferred?: number;
+    beyondScanCap?: number;
+    limit?: number;
+  } = {},
+): SkipSummary | null {
+  const limit = extras.limit ?? MAX_SKIP_DETAILS;
+  if (!Number.isInteger(limit) || limit < 0) {
+    throw new RangeError(`limit must be a non-negative integer, got ${limit}`);
+  }
+
+  const notSmaller = entries.filter((e) => e.reason === "not_smaller").length;
+  const exceptional = entries.filter((e) => e.reason !== "not_smaller");
+  const noGain = (extras.noGain ?? 0) + notSmaller;
+  const deferred = extras.deferred ?? 0;
+  const beyondScanCap = extras.beyondScanCap ?? 0;
+
+  if (
+    exceptional.length === 0 &&
+    noGain === 0 &&
+    deferred === 0 &&
+    beyondScanCap === 0
+  ) {
+    return null;
+  }
+
+  return {
+    entries: exceptional.slice(0, limit),
+    omitted: Math.max(0, exceptional.length - limit),
+    noGain,
+    deferred,
+    beyondScanCap,
+  };
 }
 
 /**

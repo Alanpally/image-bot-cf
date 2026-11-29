@@ -72,6 +72,7 @@ import {
   sha256Hex,
   splitCommitMessage,
   buildImageStats,
+  buildSkipSummary,
   bytesToKb,
   chunk,
   deliveryRoute,
@@ -204,6 +205,8 @@ interface LoadConfigResult {
   entries: TreeBlob[];
   /** §9-R10：GitHub 标记 tree 被截断（P2 退化为分目录递归）。 */
   treeTruncated: boolean;
+  /** 超出 `MAX_SCAN_ENTRIES` 未被检查的张数（§2.2 D19 披露）。 */
+  beyondScanCap: number;
 }
 
 /** 本轮不进入扫描的终态原因（load-config 判定，run() 映射成 `skipped_disabled`）。 */
@@ -241,6 +244,8 @@ interface ScanResult {
   replayed: ReplayStat[];
   /** base 里的内容已经是我们自己的产物（合并后）而跳过的数量（§7.3/§14.11）。 */
   ownArtifactsSkipped: number;
+  /** image_cache 负向结论命中数（已判定"不会再变小"，§2.2 D19 计数）。 */
+  negativeCached: number;
   /** 本轮不做、留到下一轮的图片数（§14.12 多轮交付）。 */
   deferred: number;
   /** 被推迟的片数（诊断用）。 */
@@ -252,6 +257,8 @@ interface SkippedImage {
   reason: SkipReason;
   /** 兜底通道的诊断标签（如容器工具名/错误原因）。 */
   tool?: string;
+  /** 源文件字节数（§2.2 D19：PR body 披露时渲染尺寸列）。 */
+  sizeBytes?: number;
 }
 
 interface BatchResult {
@@ -281,6 +288,8 @@ interface CommitResult {
   commitSha?: string;
   /** D18：多片时每片的产出（单片时为空，沿用旧字段）。 */
   shards?: CommittedShard[];
+  /** 本轮因片数硬顶被延后的**新优化**张数（§2.2 D19 披露为 deferred）。 */
+  deferredFresh?: number;
   /** 临时诊断：分片/重放计数（出现在 Workflow 步骤输出里，不落库）。 */
   debug?: Record<string, number | string[]>;
 }
@@ -847,8 +856,11 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
     let failure: unknown = null;
     let imagesTotal = 0;
     let optimized: OptimizedImage[] = [];
-    /** §14.16：被 128MB 内存墙丢掉的图；收尾写进 `runs.error`，不静默消失。 */
-    const memorySkipped: string[] = [];
+    /**
+     * §14.16：被 128MB 内存墙丢掉的图。收尾写进 `runs.error`，并进 PR body 的
+     * "not optimized" 折叠段（§2.2 D19）——客户仓库的维护者也能看见。
+     */
+    const memorySkipped: Array<{ path: string; sizeBytes: number }> = [];
     let commitSha: string | null = null;
     /** D18 P3：本轮保留的分片分支（对账用）；空 = 本轮没有要留的片。 */
     let plannedBranches: string[] = [];
@@ -978,6 +990,10 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
           // 截断必须在仪表盘可见（`runs.error` 是唯一展示位），但**不让 run 失败**：
           // 截断只缩小本轮覆盖范围，不是错误；下一轮（或配置缩窄后）自然补上。
           const scanNotes: string[] = [];
+          const beyondScanCap = Math.max(
+            0,
+            imageEntries.length - MAX_SCAN_ENTRIES,
+          );
           if (imageEntries.length > MAX_SCAN_ENTRIES) {
             console.warn(
               `[OptimizeRun] ${params.repo}: ${imageEntries.length} images, ` +
@@ -1017,6 +1033,7 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
               rootTreeSha,
               entries: imageEntries.slice(0, MAX_SCAN_ENTRIES),
               treeTruncated: truncated,
+              beyondScanCap,
             },
           };
         },
@@ -1075,6 +1092,7 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
           const pending: TreeBlob[] = [];
           const replayed: ReplayStat[] = [];
           let ownArtifactsSkipped = 0;
+          let negativeCached = 0;
           for (const entry of candidates) {
             const verdict = classifyScanEntry(
               entry.sha,
@@ -1089,7 +1107,10 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
               ownArtifactsSkipped += 1;
               continue;
             }
-            if (verdict.kind === "negative") continue;
+            if (verdict.kind === "negative") {
+              negativeCached += 1;
+              continue;
+            }
             const hit = verdict.row;
             replayed.push({
               path: entry.path,
@@ -1150,6 +1171,7 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
             cachedSkipped: candidates.length - pending.length,
             replayed,
             ownArtifactsSkipped,
+            negativeCached,
             deferred: wave.deferred.length,
             deferredShards: wave.deferredShards,
           };
@@ -1236,6 +1258,7 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
               path: entry.path,
               reason,
               tool: containerTool,
+              sizeBytes: original.length,
             });
             // 负向缓存（§7.3）：确定性"不会更小"结论入库，免得每轮重试。
             // 注意：`too_large` 若是容器给出的 `error:not_smaller`，同样是确定性结论——
@@ -1289,6 +1312,7 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
             outcome.skipped.push({
               path: entry.path,
               reason: "decode_failed",
+              sizeBytes: entry.size,
             });
             return outcome;
           }
@@ -1354,7 +1378,7 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
                 `[OptimizeRun] ${params.repo}: ${entry.path}: ` +
                   "128MB memory wall on a single image; skipping (out_of_memory)",
               );
-              memorySkipped.push(entry.path);
+              memorySkipped.push({ path: entry.path, sizeBytes: entry.size });
             }
           }
         }
@@ -1753,6 +1777,7 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
               status: "committed" as const,
               commitSha: committedShards[0].commitSha,
               shards: committedShards,
+              deferredFresh: planned.deferred.length,
               debug,
             };
           }
@@ -1791,6 +1816,7 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
             return {
               status: "committed" as const,
               commitSha: delivered.commitSha,
+              deferredFresh: planned.deferred.length,
               debug,
             };
           }
@@ -1911,6 +1937,7 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
           return {
             status: "committed" as const,
             commitSha: newCommitSha,
+            deferredFresh: planned.deferred.length,
             debug,
           };
         },
@@ -1934,7 +1961,27 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
           const settings = prTemplateSettings(loaded.config);
           const title = createPrTitle(settings);
           const { client } = await githubContext(env, installationId);
-          const prOptions = { marketplaceUrl: env.MARKETPLACE_LISTING_URL };
+          // §2.2 D19：把本轮"没优化成"的结论带给仓库维护者（不写 commit message：
+          // `parseStats` 遇到未知行会整段返回 null）。异常项逐条、其余只计数。
+          const skipSummary = buildSkipSummary(
+            [
+              ...batchResults.flatMap((result) => result.skipped),
+              ...memorySkipped.map((item) => ({
+                path: item.path,
+                reason: "out_of_memory" as const,
+                sizeBytes: item.sizeBytes,
+              })),
+            ],
+            {
+              noGain: scan.negativeCached,
+              deferred: scan.deferred + (committed.deferredFresh ?? 0),
+              beyondScanCap: loaded.beyondScanCap,
+            },
+          );
+          const prOptions = {
+            marketplaceUrl: env.MARKETPLACE_LISTING_URL,
+            skips: skipSummary,
+          };
 
           // D18：多片时每片一个 PR（各自只统计本片文件）；单片仓走旧路径，零变化。
           const shards = committed.shards;
@@ -2129,7 +2176,7 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
         if (!failure && memorySkipped.length > 0) {
           const note =
             `out_of_memory: ${memorySkipped.length} image(s) skipped: ` +
-            memorySkipped.join(", ");
+            memorySkipped.map((item) => item.path).join(", ");
           patch.error = note.slice(0, MAX_ERROR_LENGTH);
         }
         await patchRun(env, runId, patch);

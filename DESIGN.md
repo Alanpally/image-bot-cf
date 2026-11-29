@@ -49,6 +49,7 @@
 | D16 | 配额层（2026-11-18）：① `repos.enabled` 开关语义修复——run 启动即读 D1，显式禁用 → `skipped_disabled`/`repo_disabled`（不重试、不影响 wiki）；② 私有仓启用软配额 `QUOTA_PRIVATE_REPOS`（0=不限），开关启用私有仓时按 GitHub 列表私有性 × D1 启动态计数（目标仓排除保证幂等），超限 429 `private_quota_exceeded`（原版限额措辞）                                                                                                                                                                                                 | 补上开关「善意谎言」的完整性缺口；**计费层为下一阶段**（套餐映射优先、env 作默认，D2 自托管免费不变）；run 级配额执行需 D1 存私有性（`is_private` 列）——留给计费层一并做 |
 | D17 | 计费层（2026-11-18）：Marketplace 套餐驱动私有仓配额——五档对齐原版现价（OSS \$0/0、Agency \$79/3、Enterprise \$199/10、Gold \$399/25、Platinum \$799/100，价格为展示元数据；D2 不变：prTitle/prBody 免费）；`marketplace_purchase` webhook（**挂在 listing 页而非 App 设置**，官方文档定案）→ `marketplace_purchases` 表；`effectivePrivateCap` 解析链 = 套餐映射 > FREE_PRIVATE_CAP(0) > env（自托管）；run 级执行补齐 D16（`is_private` 列 + RunDescriptor.private 三处喂入）                                                | 事件不重投（官方）→ 配额判错向免费档保守收敛，对账 API 留作后续；BILLING_MODE 缺省 off = 线上零变化，listing 上线后开启                                                  |
 | D18 | 巨仓分批 PR（2026-11-28 决定）：单 PR 超过阈值（≤500 图且正文 ≤60k 字符）时拆成多个 PR（`imgbot`、`imgbot-2`…），每片仍 base + 单 commit；各片不要求同时合并，各自统计本片                                                                                                                                                                                                                                                                                                                                                     | 单 PR 受 65,536 字符正文上限约束（实测 800 行 @60 字符路径 = 78,969），提高上限覆盖不了长路径；上游只有单 PR，属可见偏差                                                 |
+| D19 | PR body 追加「未优化」披露折叠段（2026-11-29 用户决策）：本轮跳过里**异常项**（`too_large`/`out_of_memory`/`decode_failed`/`unsupported`）逐条列出（上限 50 条且渲染 ≤4k 字符 + “+N more”），`not_smaller`/波次延后/扫描截断只给一行计数；无跳过时正文字节不变。实现为 magic tag `{skipped_details}`（默认模板已含，自定义 `prBody` 想展示需自己放）。commit message 不放：`parseStats` 遇未知行整段返回 null。 | 原版只列成功项 → 维护者看不到“为什么这张没动”，大图/内存墙会被误读成产品质量问题（§14.16） |
 | D19 | `.imgbotconfig` 新增 `maxFilesPerPr`（2026-11-28）：单 PR 最多多少张图，默认 200，夹到 [50,500]；超出部分由 D18 的分片消化                                                                                                                                                                                                                                                                                                                                                                                                     | 上游没有该字段（上游固定单 PR）；不给用户这个旋钮，就只能拿一个全局常量赌所有仓库的 PR 长度                                                                              |
 
 > **D17 附注（2026-11-28）**：付费档已撤下（仅剩 `Open source` 免费档）；依据与加回前置条件见 §P3「已撤下全部付费档」。
@@ -135,6 +136,8 @@ Details
 - 明细表首行是**单图特例**（只一行、无 Total）；多图时**第 0 条统计是 Total**，逐行从第 1 条打起，末尾空行 + `| **Total :** | ...`（Percent 用 `N2`）
 - 无统计时（异常兜底）body = `Beep boop. Optimizing your images is my life. https://imgbot.net/ for more information.`
 - `prBody` 覆盖 + magic tags `{optimization_ratio}` `{optimization_details}`（D2：不设付费墙）
+- **D19**：另有 `{skipped_details}` —— 本轮"没优化成"的折叠段（异常项逐条 + 计数）。默认模板已含；
+  无跳过时替换为空串，正文与上游模板逐字一致。自定义 `prBody` 不写这个标签就不展示。
 - 页脚四链接 + Optimole 落款按 D7 换为本项目身份，**排版结构不变**
 
 ### 2.3 `.imgbotconfig` 语义（`Common/RepoConfiguration.cs`）
@@ -1038,8 +1041,10 @@ R2 key），单图步骤的步名由 `{块序, 图序}` 决定（确定性，无
 - 步数预算：Free 1,024 / Paid 10,000 步每实例。兜底只在整块真失败时展开，量级与当轮图片数同级
   （`bing-wallpaper` 那类 1–2 张/片的仓每波只有 20–40 步），远未逼近上限。
 
-**可观测**：内存墙跳过的图**不写缓存**（估算路由落地后可能还能救，见下），收尾写进
-`runs.error`（`out_of_memory: N image(s) skipped: …`，仪表盘唯一展示位）；下一轮仍会重试它。
+**可观测**：内存墙跳过的图**不写缓存**（估算路由落地后可能还能救，见下），两处可见：
+① `runs.error`（`out_of_memory: N image(s) skipped: …`，仪表盘）；② **PR body 的
+「Not optimized」折叠段**（§2.2 D19）——客户仓库的维护者看得到"哪张、为什么、多大"，
+不必登录我们的仪表盘。下一轮仍会重试它。
 
 **代价**：真被内存墙咬住的那张图，每轮仍要付"块级 3 次 + 单图 2 次"的失败尝试（都是秒级被杀）；
 这是有意为之——宁可下轮再试，也不把"这台机器现在压不动"写成永久结论（与 §14.15 的

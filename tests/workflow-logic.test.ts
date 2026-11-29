@@ -12,6 +12,7 @@ import {
   MAX_PR_IMAGES,
   MAX_PR_TOTAL_BYTES,
   buildImageStats,
+  buildSkipSummary,
   bytesToKb,
   chunk,
   isMemoryLimitError,
@@ -587,5 +588,65 @@ describe("跳过结论是否入库（§7.3：不缓存就会每轮重试）", ()
 
   it("unsupported 不缓存（格式支持会演进）", () => {
     expect(isDefinitiveSkip("unsupported")).toBe(false);
+  });
+});
+
+describe("buildSkipSummary（§2.2 D19：PR body「未优化」披露口径）", () => {
+  const skip = (
+    path: string,
+    reason: "too_large" | "out_of_memory" | "decode_failed" | "not_smaller",
+    sizeBytes = 1024,
+  ) => ({ path, reason, sizeBytes });
+
+  it("没有任何跳过 → null（正文与上游模板逐字一致）", () => {
+    expect(buildSkipSummary([])).toBeNull();
+  });
+
+  it("not_smaller 只计数，异常项逐条", () => {
+    const summary = buildSkipSummary(
+      [
+        skip("a.png", "not_smaller"),
+        skip("b.jpg", "too_large", 15 * 1024 * 1024),
+        skip("c.jpg", "out_of_memory", 7_300_000),
+        skip("d.gif", "decode_failed"),
+      ],
+      { noGain: 3, deferred: 2, beyondScanCap: 1 },
+    );
+    expect(summary).not.toBeNull();
+    expect(summary!.entries.map((e) => e.path)).toEqual([
+      "b.jpg",
+      "c.jpg",
+      "d.gif",
+    ]);
+    expect(summary!.noGain).toBe(4); // 本轮 1 张 + 历史负向 3 张
+    expect(summary!.deferred).toBe(2);
+    expect(summary!.beyondScanCap).toBe(1);
+    expect(summary!.omitted).toBe(0);
+  });
+
+  it("异常项超过上限只留前 N 条 + omitted 计数", () => {
+    const many = Array.from({ length: 60 }, (_, i) =>
+      skip(`big-${i}.jpg`, "too_large"),
+    );
+    const summary = buildSkipSummary(many, { limit: 50 });
+    expect(summary!.entries).toHaveLength(50);
+    expect(summary!.omitted).toBe(10);
+    expect(summary!.entries[0].path).toBe("big-0.jpg");
+  });
+
+  it("只有计数类信息也会生成（不丢 not_smaller / 延后 / 截断）", () => {
+    expect(buildSkipSummary([], { noGain: 0, deferred: 5 })).toEqual({
+      entries: [],
+      omitted: 0,
+      noGain: 0,
+      deferred: 5,
+      beyondScanCap: 0,
+    });
+    expect(buildSkipSummary([], { beyondScanCap: 20 })).not.toBeNull();
+  });
+
+  it("拒绝非法上限", () => {
+    expect(() => buildSkipSummary([], { limit: -1 })).toThrow(RangeError);
+    expect(() => buildSkipSummary([], { limit: 1.5 })).toThrow(RangeError);
   });
 });
