@@ -1149,3 +1149,11 @@ ALTER TABLE repos ADD COLUMN report_fingerprint TEXT;
 **真仓验证未做**：判据是纯数据比对，且"跳过后 PR 不被对账关掉"依赖上面的 `plannedBranches` 修正；
 下一次慢合并窗口（20 片开着再触发一轮）应在 `workflows instances describe` 里看到
 `shard imgbot-N content already at tip` 且 PR 列表不变。
+
+**为什么不再往前走（2026-11-29 决定：接受现状）**：还有一类重传是"内容与 tip 一致、但 tip 落后于新 base"
+时的重建（典型：别的 PR 先合并）。理论上可以跳过，但 PR 会一直显示落后 base，仓库一旦要求
+"分支最新"，维护者只能点 Update branch——那会在 `imgbot*` 上落一个人类作者的 commit，直接触发
+§2.1 人类改动守卫，后续 run 全部 `aborted_by_human`。用几 MB 换自动化停摆不划算。
+而"重建时不传字节"（`createTreeWithShas` 复用已有 blob）受限于 GraphQL 通道强制带内容：
+零重传与 Verified 徽章在现有 API 下不能兼得（R1 的例外见 §14.14），故维持"重建走 GraphQL、
+带 Verified、按字节重传"。真要再优化，先加 `staleTip` 计数拿数据再谈。
