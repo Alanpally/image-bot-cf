@@ -1244,3 +1244,9 @@ PR #32、产物 **11,404.65KB**（旧口径 >10MB 会判 REST）。该 PR 的 co
 > 通道下是 `not_smaller`（量化/Huffman 都压不动），要造"大而能变小"的夹具得靠**可剥离的
 > COM/EXIF 填充**；本机上行 ~300KB/s，REST blob 端点在 30s 左右就 502，11MB 以上的夹具必须
 > 借 Worker 边缘上传（临时 worker 用完即删）。
+
+**16.6MB 档真跑（2026-11-29，`AlanVane/pictures` 临时启用）**：把 `repos.enabled` 打开后跑
+一波（27 张 / 20 片），**20 个 PR 的 commit 全部 `verified: true`，0 个走 REST**。其中
+`#194` / `#197` 的产物是 **16.6MB**（body ≈ 22MB），`#183/#190/#199` 是 10.4 / 11.5 / 11.6MB
+——正是 §14.14 那轮"5 个没徽章"的分片，这次全部带回徽章；commit 步也没有踩 128MB 内存墙。
+验证后已恢复 `enabled = 0`、删掉触发用的 `.imgbotconfig`。
