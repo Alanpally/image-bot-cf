@@ -66,6 +66,8 @@ import { checkPrivateQuota } from "./private-quota";
 import { resolveReplays, scanShardTips } from "./replay-plan";
 import {
   BATCH_SIZE,
+  MAX_PR_SHARDS,
+  PR_SOURCE_BYTES_BUDGET,
   classifyScanEntry,
   prPayloadOverflowNote,
   sha256Hex,
@@ -75,6 +77,8 @@ import {
   chunk,
   isStaleBase,
   mapLimit,
+  planWave,
+  trimShards,
   planPrShards,
   planShardReconcile,
   shouldAbortForTruncatedReplays,
@@ -228,6 +232,10 @@ interface ScanResult {
   replayed: ReplayStat[];
   /** base 里的内容已经是我们自己的产物（合并后）而跳过的数量（§7.3/§14.11）。 */
   ownArtifactsSkipped: number;
+  /** 本轮不做、留到下一轮的图片数（§14.12 多轮交付）。 */
+  deferred: number;
+  /** 被推迟的片数（诊断用）。 */
+  deferredShards: number;
 }
 
 interface SkippedImage {
@@ -955,7 +963,44 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
               afterKb: bytesToKb(hit.result_size),
             });
           }
-          const batches = chunk(pending, BATCH_SIZE);
+          // §14.12 多轮交付：先切好、只优化本轮能交付的那几片。
+          // 重放的产物同样要重传进 PR，所以先从片数预算里扣掉它们占的片。
+          const replayBytes = replayed.reduce(
+            (sum, r) => sum + r.afterBytes,
+            0,
+          );
+          const replayShards =
+            replayBytes > 0
+              ? Math.ceil(replayBytes / PR_SOURCE_BYTES_BUDGET)
+              : 0;
+          const shardBudget = MAX_PR_SHARDS - replayShards;
+          const wave =
+            shardBudget <= 0
+              ? {
+                  // 重放已经占满本轮片数：这一轮只刷新 PR，不做新图。
+                  shards: [],
+                  deferred: pending,
+                  deferredShards: 0,
+                }
+              : planWave(
+                  pending.map((entry) => ({
+                    entry,
+                    path: entry.path,
+                    beforeBytes: entry.size,
+                  })),
+                  loaded.config.maxFilesPerPr,
+                  { maxShards: shardBudget },
+                );
+          const batches = chunk(
+            wave.shards.flatMap((shard) => shard.items.map((i) => i.entry)),
+            BATCH_SIZE,
+          );
+          if (wave.deferred.length > 0) {
+            console.log(
+              `[OptimizeRun] ${params.repo}: wave 1 — ${wave.deferred.length} images ` +
+                `(${wave.deferredShards} shards) deferred to a later run`,
+            );
+          }
 
           await patchRun(env, runId, {
             state: "optimizing",
@@ -968,6 +1013,8 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
             cachedSkipped: candidates.length - pending.length,
             replayed,
             ownArtifactsSkipped,
+            deferred: wave.deferred.length,
+            deferredShards: wave.deferredShards,
           };
         },
       );
@@ -1289,21 +1336,37 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
             return { status: "skipped_nochange" as const, debug };
           }
 
-          const shardPlan = planPrShards(
-            [
-              ...optimized.map((image) => ({
-                path: image.path,
-                kind: "opt" as const,
-                image,
-              })),
-              ...plannedReplays.map((r) => ({
-                path: r.path,
-                kind: "replay" as const,
-                replay: r,
-              })),
-            ],
-            loaded.config.maxFilesPerPr,
+          // D18/§14.12：按（张数 + 源字节 + 正文）切片；单片仓继续走下面的旧路径（零变化）。
+          // 源字节口径：新图用原图字节（严格变小 ⇒ 产物更小），重放用产物字节（就是要上传的量）。
+          const planned = trimShards(
+            planPrShards(
+              [
+                ...optimized.map((image) => ({
+                  path: image.path,
+                  kind: "opt" as const,
+                  image,
+                  beforeBytes: image.beforeBytes,
+                })),
+                ...plannedReplays.map((r) => ({
+                  path: r.path,
+                  kind: "replay" as const,
+                  replay: r,
+                  beforeBytes: r.afterBytes,
+                })),
+              ],
+              loaded.config.maxFilesPerPr,
+            ),
+            MAX_PR_SHARDS,
+            (item) => item.kind === "opt",
           );
+          const shardPlan = planned.shards;
+          // 扫描阶段已按轮预算切过，这里再超限只可能是重放占位变化 → 把尾部新图延后
+          if (planned.deferred.length > 0) {
+            console.log(
+              `[OptimizeRun] ${params.repo}: commit deferred ${planned.deferred.length} ` +
+                "fresh results past the shard cap (they will be re-optimized next run)",
+            );
+          }
           // 对账的权威依据：本轮计划里应该存在哪些分支
           plannedBranches = shardPlan.map((plan) => plan.branch);
 

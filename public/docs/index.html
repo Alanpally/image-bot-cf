@@ -118,12 +118,10 @@
               </p>
               <p class="docs-note">
                 Each pull request carries at most <code>maxFilesPerPr</code>
-                images (default 200) or 10&nbsp;MB of optimized payload, and a
-                run opens at most 20 PRs. Bigger runs are split automatically;
-                one that still does not fit stops with
-                <code>skipped_payload</code> and an error naming the numbers —
-                narrow it with <code>ignoredFiles</code> or raise
-                <code>minKBReduced</code> so fewer files change per run.
+                images (default 200) <em>and</em> 10&nbsp;MB of source bytes, and
+                a run opens at most 20 PRs. Bigger runs are split automatically;
+                whatever does not fit in one run is delivered by the next one, so
+                a huge image repository arrives in waves instead of failing.
               </p>
             </section>
 
@@ -236,11 +234,12 @@
                     </p>
                     <p>
                       Limits still apply per PR: at most
-                      <code>maxFilesPerPr</code> images and 10&nbsp;MB of
-                      optimized payload, with at most 20 PRs per run. A larger
-                      run stops and reports the numbers in the run error; narrow
-                      it with <code>ignoredFiles</code> or raise
-                      <code>minKBReduced</code>.
+                      <code>maxFilesPerPr</code> images and 10&nbsp;MB of source
+                      bytes (optimized output is always smaller), and at most 20
+                      PRs per run. Anything beyond the 20-PR budget is deferred
+                      to a later run, so a very large repository is delivered in
+                      waves. A single file that cannot fit even in its own PR is
+                      reported as <code>skipped_payload</code> with the numbers.
                     </p>
                   </dd>
                 </div>

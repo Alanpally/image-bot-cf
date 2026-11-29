@@ -20,7 +20,10 @@ import {
 import {
   MAX_PR_SHARDS,
   PR_BODY_CHAR_BUDGET,
+  PR_SOURCE_BYTES_BUDGET,
   estimatePrBodyChars,
+  planWave,
+  trimShards,
   isShardBranch,
   planPrShards,
   planShardReconcile,
@@ -117,27 +120,31 @@ describe("shardForPullRequests（D18）", () => {
     }
   });
 
-  it("片数硬顶 20：配置 50、共 3000 张时也只开 20 片", () => {
+  it("片数硬顶 20 改为\"延后\"：3000 张 @50 = 60 片，本轮只做 20 片", () => {
     const items = Array.from({ length: 3000 }, (_, i) => item(i));
-    const shards = shardForPullRequests(items, { maxFilesPerPr: 50 });
+    // 切片本身不做硬顶（放大片会突破字节预算）
+    expect(shardForPullRequests(items, { maxFilesPerPr: 50 })).toHaveLength(60);
 
-    expect(shards).toHaveLength(MAX_PR_SHARDS);
-    expect(shards[0].length).toBe(Math.ceil(3000 / MAX_PR_SHARDS));
+    const wave = planWave(items, 50);
+    expect(wave.shards).toHaveLength(MAX_PR_SHARDS);
+    expect(wave.shards[0].items).toHaveLength(50);
+    expect(wave.deferredShards).toBe(40);
+    expect(wave.deferred).toHaveLength(3000 - MAX_PR_SHARDS * 50);
   });
 
   it("自定义预算与片数上限可注入（测试/未来配置化）", () => {
     const many = Array.from({ length: 1000 }, (_, i) => item(i, 6));
-    expect(
-      shardForPullRequests(many, { maxFilesPerPr: 50, maxShards: 3 }),
-    ).toHaveLength(3);
+    expect(shardForPullRequests(many, { maxFilesPerPr: 50 })).toHaveLength(20);
+    expect(planWave(many, 50, { maxShards: 3 }).shards).toHaveLength(3);
+    expect(planWave(many, 50, { maxShards: 3 }).deferred).toHaveLength(850);
 
     // 上限不制造切片：10 张、上限 2 仍然是 1 片
     const ten = Array.from({ length: 10 }, (_, i) => item(i));
-    expect(shardForPullRequests(ten, { maxShards: 2 })).toHaveLength(1);
+    expect(planWave(ten, 200, { maxShards: 2 }).shards).toHaveLength(1);
 
     // 预算压得很低时按字符切
     expect(
-      shardForPullRequests(ten, { bodyBudgetChars: 500, maxShards: 100 }),
+      planWave(ten, 200, { bodyBudgetChars: 500, maxShards: 100 }).shards,
     ).toHaveLength(10);
   });
 });
@@ -188,6 +195,15 @@ describe("workflow 接线（D18 P2）", () => {
     expect(workflow).toContain("heads/${plan.branch}");
   });
 
+  it("scan 用 planWave 切本轮预算，commit 用 trimShards 兜底", () => {
+    const scanAt = workflow.indexOf('"scan-tree"');
+    const commitAt = workflow.indexOf('"commit"');
+    const openPrAt = workflow.indexOf('step.do("open-pr"');
+    expect(workflow.slice(scanAt, commitAt)).toContain("planWave(");
+    expect(workflow.slice(commitAt, openPrAt)).toContain("trimShards(");
+    expect(workflow.slice(commitAt, openPrAt)).toContain("MAX_PR_SHARDS");
+  });
+
   it("open-pr 步骤按片循环，单片仍走旧路径", () => {
     const openPrAt = workflow.indexOf('step.do("open-pr"');
     expect(openPrAt).toBeGreaterThan(-1);
@@ -226,5 +242,71 @@ describe("分片对账（D18 P3 · 方案 A）", () => {
     expect(cleanup).toContain("planShardReconcile(");
     // 计划外即清（当前计划包含重放，所以不会误伤待合并的 PR）
     expect(cleanup).toContain("closePull(");
+  });
+});
+
+describe("字节闸门（§14.12：交付天花板是字节不是张数）", () => {
+  const MB = 1024 * 1024;
+  const sized = (i: number, bytes: number) => ({
+    path: `img/${String(i).padStart(5, "0")}.jpg`,
+    beforeBytes: bytes,
+  });
+
+  it("大图按字节切，而不是按张数：3 张 6MB → 3 片", () => {
+    const items = [sized(1, 6 * MB), sized(2, 6 * MB), sized(3, 6 * MB)];
+    const shards = shardForPullRequests(items, { maxFilesPerPr: 200 });
+    expect(shards.map((s) => s.length)).toEqual([1, 1, 1]);
+  });
+
+  it("小图仍然按张数切（字节远没到上限）", () => {
+    const items = Array.from({ length: 450 }, (_, i) => sized(i, 20 * 1024));
+    const shards = shardForPullRequests(items, { maxFilesPerPr: 200 });
+    expect(shards.map((s) => s.length)).toEqual([200, 200, 50]);
+  });
+
+  it("两个上限同时生效：谁先到谁收口", () => {
+    // 5 张 3MB：字节上限 10MB → 每片 3 张（3+3+3=9 ≤ 10，再加就 12）
+    const items = Array.from({ length: 5 }, (_, i) => sized(i, 3 * MB));
+    const shards = shardForPullRequests(items, {
+      maxFilesPerPr: 4,
+      maxBytesPerPr: 10 * MB,
+    });
+    expect(shards.map((s) => s.length)).toEqual([3, 2]);
+  });
+
+  it("单张就超预算 → 独占一片（不丢文件、不死循环）", () => {
+    const items = [sized(1, 25 * MB), sized(2, 1 * MB)];
+    const shards = shardForPullRequests(items, { maxFilesPerPr: 200 });
+    expect(shards.map((s) => s.map((x) => x.path))).toEqual([
+      [items[0].path],
+      [items[1].path],
+    ]);
+  });
+
+  it("默认字节预算 = 单 PR 产物预算（源字节是产物的安全上界）", () => {
+    expect(PR_SOURCE_BYTES_BUDGET).toBe(10 * 1024 * 1024);
+    const items = Array.from({ length: 40 }, (_, i) => sized(i, 6 * MB));
+    const wave = planWave(items, 200);
+    // 每片 1 张（6MB），40 片 → 本轮 20 片、延后 20 张
+    expect(wave.shards).toHaveLength(MAX_PR_SHARDS);
+    expect(wave.deferred).toHaveLength(20);
+  });
+
+  it("trimShards 只延后\"全是新优化\"的片，含重放的片必须保留", () => {
+    type Item = { path: string; kind: "opt" | "replay" };
+    const opt = (p: string): Item => ({ path: p, kind: "opt" });
+    const replay = (p: string): Item => ({ path: p, kind: "replay" });
+    const shards = [
+      { branch: "imgbot", items: [opt("a")] },
+      { branch: "imgbot-2", items: [replay("b")] },
+      { branch: "imgbot-3", items: [opt("c")] },
+    ];
+
+    const trimmed = trimShards(shards, 2, (item) => item.kind === "opt");
+    expect(trimmed.shards.map((s) => s.branch)).toEqual([
+      "imgbot",
+      "imgbot-2",
+    ]);
+    expect(trimmed.deferred.map((i) => i.path)).toEqual(["c"]);
   });
 });

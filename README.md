@@ -57,7 +57,7 @@ Place it at the repository root (all fields optional):
 - `aggressiveCompression`: switch JPEG/PNG/GIF to lossy variants
 - `maxFilesPerPr`: images per pull request (default **200**, clamped to 50–500). A 450-image run with the default opens three PRs (200 / 200 / 50); they can be merged in any order, one at a time
 - `prTitle` / `prBody`: replace the PR title and body wholesale; `{optimization_ratio}` and `{optimization_details}` still expand at runtime — free on every plan
-- Limits per PR: `maxFilesPerPr` images **and** 10 MB of optimized payload; one run opens at most 20 PRs, and each shard only reports its own files (`*Total` is that shard's total). A run that still exceeds those bounds stops with `skipped_payload` and an error naming the numbers (narrow it with `ignoredFiles` or raise `minKBReduced`)
+- Limits per PR: `maxFilesPerPr` images **and** 10 MB of source bytes (every optimized file is strictly smaller than its original, so this bounds the payload). One run opens at most 20 PRs; anything beyond that is **deferred to a later run** rather than squeezed into oversized PRs. Each shard only reports its own files (`*Total` is that shard's total). A file that cannot fit in a single PR even alone is reported through `skipped_payload` with the numbers (narrow it with `ignoredFiles` or raise `minKBReduced`)
 
 ## Development
 

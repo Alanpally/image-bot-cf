@@ -383,6 +383,17 @@ export const PR_BODY_FIXED_CHARS = 400;
 /** 单轮最多开几个 PR（成本护栏，配置不能突破）。 */
 export const MAX_PR_SHARDS = 20;
 
+/**
+ * 单片的**源字节**预算（默认 = 产物预算 {@link MAX_PR_TOTAL_BYTES}）。
+ *
+ * 为什么可以用源字节当闸门：契约是"严格变小才替换"（`dispatch` 只接受
+ * `candidate.length < originalSize`），所以 **产物字节 < 源字节** 恒成立，源字节之和是
+ * 产物之和的安全上界——按它切片永远不会在提交时才发现超预算。
+ *
+ * 代价是保守：照片通常压缩 5–10 倍，10MB 源预算只装得下 1–2 张。
+ */
+export const PR_SOURCE_BYTES_BUDGET = MAX_PR_TOTAL_BYTES;
+
 /** 估算某组文件渲染出的 PR 正文字符数（只算明细表，用于切片预检）。 */
 export function estimatePrBodyChars(paths: readonly string[]): number {
   return paths.reduce(
@@ -391,13 +402,21 @@ export function estimatePrBodyChars(paths: readonly string[]): number {
   );
 }
 
+/** 切片输入的最小形状：路径 + 源字节（后者缺省按 0，兼容只关心张数的旧调用）。 */
+export interface ShardItem {
+  path: string;
+  beforeBytes?: number;
+}
+
 export interface ShardOptions {
   /** 每片最大文件数（来自 `.imgbotconfig` 的 `maxFilesPerPr`，已夹到 [50,500]）。 */
   maxFilesPerPr?: number;
   /** 正文预算（默认 {@link PR_BODY_CHAR_BUDGET}）。 */
   bodyBudgetChars?: number;
-  /** 片数硬顶（默认 {@link MAX_PR_SHARDS}）。 */
+  /** 片数硬顶（默认 {@link MAX_PR_SHARDS}）：超出部分**延后到下一轮**，不放大片。 */
   maxShards?: number;
+  /** 每片源字节预算（默认 {@link PR_SOURCE_BYTES_BUDGET}）。 */
+  maxBytesPerPr?: number;
 }
 
 /** D18：分片分支名。第 0 片沿用 `imgbot`（兼容契约），之后 `imgbot-2`、`imgbot-3`… */
@@ -417,7 +436,7 @@ export interface ShardPlan<T> {
 }
 
 /** 切片 + 分配分支名（顺序即片号，路径序由 {@link shardForPullRequests} 保证）。 */
-export function planPrShards<T extends { path: string }>(
+export function planPrShards<T extends ShardItem>(
   items: readonly T[],
   maxFilesPerPr: number,
   options: Omit<ShardOptions, "maxFilesPerPr"> = {},
@@ -428,16 +447,20 @@ export function planPrShards<T extends { path: string }>(
 }
 
 /**
- * 把待提交的文件切成若干 PR 片（D18）。
+ * 把待提交的文件切成若干 PR 片（D18 / §14.12）。
  *
  * 规则（顺序即契约）：
  * 1. **先按路径字典序排序**——切片的稳定性依赖它，否则同一批文件会跨轮换片；
- * 2. 每片 ≤ `maxFilesPerPr` 图 **且** 估算正文 ≤ `bodyBudgetChars`；
- * 3. 片数硬顶 `maxShards`：超过就把每片放大到 `ceil(n / maxShards)`（成本护栏，
- *    即使配置写了 50 也不会真的开出上千个 PR）；
- * 4. 空输入 → `[]`（不开 PR）；单片能装下 → 返回单元素数组（与旧行为一致）。
+ * 2. 每片同时受三个上限约束，任一会被突破就收口：
+ *    `maxFilesPerPr` 张、`maxBytesPerPr` 源字节、`bodyBudgetChars` 正文字符；
+ * 3. 单片一张都装不下的例外（单张 > 字节预算）：**独占一片**，不丢文件、不死循环——
+ *    提交时的预算检查仍会拦它（那时给出准确的超限文案）；
+ * 4. 空输入 → `[]`（不开 PR）；单片能装下 → 单元素数组（与旧行为一致）。
+ *
+ * 注意：这里**不做片数硬顶**。硬顶改成"超出部分延后到下一轮"（见 {@link planWave}），
+ * 因为把每片放大到 `ceil(n / maxShards)` 会直接突破字节预算——正是大图仓送不出去的原因。
  */
-export function shardForPullRequests<T extends { path: string }>(
+export function shardForPullRequests<T extends ShardItem>(
   items: readonly T[],
   options: ShardOptions = {},
 ): T[][] {
@@ -448,33 +471,92 @@ export function shardForPullRequests<T extends { path: string }>(
     options.maxFilesPerPr ?? DEFAULT_MAX_FILES_PER_PR,
   );
   const budget = options.bodyBudgetChars ?? PR_BODY_CHAR_BUDGET;
-  const maxShards = Math.max(1, options.maxShards ?? MAX_PR_SHARDS);
+  const byteBudget = options.maxBytesPerPr ?? PR_SOURCE_BYTES_BUDGET;
 
   const sorted = [...items].sort((a, b) =>
     a.path < b.path ? -1 : a.path > b.path ? 1 : 0,
   );
 
-  // 片数硬顶：若按配置会超出上限，就把每片放大到刚好够用。
-  const maxFiles = Math.max(requested, Math.ceil(sorted.length / maxShards));
-
   const shards: T[][] = [];
   let current: T[] = [];
   let chars = PR_BODY_FIXED_CHARS;
+  let bytes = 0;
 
   for (const item of sorted) {
     const cost = item.path.length + PR_ROW_OVERHEAD_CHARS;
-    const overCount = current.length + 1 > maxFiles;
+    const size = item.beforeBytes ?? 0;
+    const overCount = current.length + 1 > requested;
     const overChars = chars + cost > budget;
-    if (current.length > 0 && (overCount || overChars)) {
+    const overBytes = bytes + size > byteBudget;
+    if (current.length > 0 && (overCount || overChars || overBytes)) {
       shards.push(current);
       current = [];
       chars = PR_BODY_FIXED_CHARS;
+      bytes = 0;
     }
     current.push(item);
     chars += cost;
+    bytes += size;
   }
   if (current.length > 0) shards.push(current);
   return shards;
+}
+
+export interface WavePlan<T> {
+  /** 本轮要做的片（≤ `maxShards`，分支名已分配）。 */
+  shards: ShardPlan<T>[];
+  /** 本轮不做的条目（按路径序，留到下一轮；**不要**在扫描阶段优化它们）。 */
+  deferred: T[];
+  /** 本轮不做的片数（诊断用）。 */
+  deferredShards: number;
+}
+
+/**
+ * 规划**一轮**的交付（§14.12 多轮交付）。
+ *
+ * 为什么在扫描前就切：优化是最贵的一步。先按三个上限切好、只优化本轮能交付的那几片，
+ * 剩下的留到下一轮（下一轮自然会看到它们还是"未优化"的候选），避免"优化完再丢弃"。
+ *
+ * 片数硬顶 `maxShards` 的含义也随之改变：**不是**把片放大（那会超字节预算），
+ * 而是把超出的片延后。调用方应把 `deferred` 计入本轮诊断（`runs` 之外的日志/仪表盘）。
+ */
+export function planWave<T extends ShardItem>(
+  items: readonly T[],
+  maxFilesPerPr: number,
+  options: Omit<ShardOptions, "maxFilesPerPr"> = {},
+): WavePlan<T> {
+  const limit = Math.max(1, options.maxShards ?? MAX_PR_SHARDS);
+  const all = planPrShards(items, maxFilesPerPr, options);
+  const shards = all.slice(0, limit);
+  const rest = all.slice(limit);
+  return {
+    shards,
+    deferred: rest.flatMap((shard) => shard.items),
+    deferredShards: rest.length,
+  };
+}
+
+/**
+ * 提交阶段的片数兜底（§14.12）：超出 `limit` 的尾部片按"可丢弃"逐片延后。
+ *
+ * `isDroppable` 用于保护重放：重放内容属于已经开着的 PR，不能因为片数超限就丢掉，
+ * 所以遇到含不可丢弃条目的尾部片就停手（宁可多开一两片），返回的 `shards` 也可能仍 > limit。
+ */
+export function trimShards<T>(
+  shards: readonly ShardPlan<T>[],
+  limit: number,
+  isDroppable: (item: T) => boolean,
+): { shards: ShardPlan<T>[]; deferred: T[] } {
+  const cut = Math.max(0, limit);
+  const head = shards.slice(0, cut);
+  const deferred: T[] = [];
+  const keptFromTail: ShardPlan<T>[] = [];
+  for (const shard of shards.slice(cut)) {
+    // 只推迟"整个片都能重做"的片；含重放的片属于已开着的 PR，留着（宁可多开一片）。
+    if (shard.items.every(isDroppable)) deferred.push(...shard.items);
+    else keptFromTail.push(shard);
+  }
+  return { shards: [...head, ...keptFromTail], deferred };
 }
 
 /**
