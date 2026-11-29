@@ -1232,3 +1232,15 @@ ALTER TABLE repos ADD COLUMN report_fingerprint TEXT;
 - 20MB 是**单个 PR 的总产物**口径；一张 20MB 图独占一片时 body 26.7MB，仍在安全区。真出现
   >20MB 的单图，仍然只有 REST（无徽章）这一条路——那时才需要自签（§4.3 备胎 B / SSH 签名）。
 - 探针脚本保留，但**本机只能验证 ≤2MB**（10s 上行超时）；要重定上限必须用 Worker 发送。
+
+**真仓验证（2026-11-29，`AlanVane/org-notes`）**：推一张 11.54MB 的 UHD JPEG（4MP 噪声 +
+7 段 60KB COM 填充，保证"默认通道只剥段也严格变小"）→ run `pr_open`、`images_optimized: 1`、
+PR #32、产物 **11,404.65KB**（旧口径 >10MB 会判 REST）。该 PR 的 commit `b5039ee`
+`verification: {verified: true, reason: "valid"}`，作者 `image-bot-cf[bot]`、committer GitHub
+——**大图分片已经不丢 Verified 徽章**。11.1MB 产物（body ≈ 14.9MB）在 commit 步没有踩内存墙。
+验证完已关 PR、删 `imgbot` 分支、删夹具与 `.imgbotconfig`、清 `image_cache` 对应行。
+
+> 顺带记两个踩过的坑（不属于产品缺陷，但下次做同类 e2e 会再遇到）：纯噪声 JPEG 在默认
+> 通道下是 `not_smaller`（量化/Huffman 都压不动），要造"大而能变小"的夹具得靠**可剥离的
+> COM/EXIF 填充**；本机上行 ~300KB/s，REST blob 端点在 30s 左右就 502，11MB 以上的夹具必须
+> 借 Worker 边缘上传（临时 worker 用完即删）。
