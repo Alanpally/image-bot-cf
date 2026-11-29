@@ -282,6 +282,20 @@
                       <strong>Free for everyone in this build.</strong> Accepts
                       any string written in GitHub markdown.
                     </p>
+                    <p>
+                      This field <strong>replaces the built-in body
+                      wholesale</strong> — the footer and the details table only
+                      appear if your template includes the matching tag. In
+                      practice: <code>{optimization_ratio}</code> is the "saved
+                      by **N%**" sentence, <code>{optimization_details}</code>
+                      is the Before/After table, and
+                      <code>{skipped_details}</code> is the "not optimized"
+                      block. Omit a tag and that section simply disappears.
+                      The same title/body is used on every pull request,
+                      including each shard (<code>imgbot-2</code>, …). To keep
+                      the default layout and just add the skip report, put
+                      <code>{skipped_details}</code> at the end of your body.
+                    </p>
                   </dd>
                 </div>
               </dl>
@@ -470,7 +484,7 @@
   "minKBReduced": 10,
   "maxFilesPerPr": 200,
   "prTitle": "[ImgBot] Optimize images",
-  "prBody": "Saved {optimization_ratio}\n\n{optimization_details}"
+  "prBody": "Saved {optimization_ratio}\n\n{optimization_details}\n\n{skipped_details}"
 }</code></pre>
             </section>
           </article>
