@@ -932,3 +932,15 @@ base 重新优化），**绝不拿原图凑数**。实测坑：一条损坏的�
 **单张超预算的例外**：压缩后仍 >10MB 的图，任何分片都救不了（独占一片也超）。当前行为：
 它在切片时独占一片（不丢文件、不死循环），提交时的预算检查给出 `skipped_payload` + 数字。
 后续可选：跳过并计入 `runs.error`（更友好）、或提高单 PR 上限（需重新实测 GraphQL 载荷）。
+
+**真仓验证（2026-11-29，`org-notes`）**：推 3 张 5.36MB 噪声 PNG（张数上限 200 远未到，
+字节先到）→ **3 个 PR，每个 1 个文件**（旧行为：3 张进同一个 PR = 16MB → `skipped_payload`）。
+合并第 1 个 → 剩余 2 张重打包成 2 个 PR（`imgbot-3` 被对账关掉）、`images_optimized: 0`
+（已合并的那张被 own-artifact 识别，另两张走重放）。清理后：无分支、无夹具、`skipped_nochange`。
+
+**同一轮发现的另一个限制（未修）**：4 张 2.56MP / 7.3MB 的**噪声** PNG 让 `optimize-batch`
+步直接 `Worker exceeded memory limit`（run `failed`）。这类图既没过 8MP 也没过 15MB 的容器闸门，
+却在高熵 PNG 上把 128MB 打满。真实图片几乎不会这样（2.56MP 的 PNG 通常 <2MB），所以优先级低；
+真要修，两个方向：
+① 容器闸门改成"估算解码内存"（`width × height × 4 + 候选缓冲`），而不是只看像素/字节；
+② `optimize-batch` 里对单张失败做隔离（现在一张 OOM 会带走整个 run）。
