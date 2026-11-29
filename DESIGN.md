@@ -298,7 +298,7 @@ queued → scanning → optimizing → committing → pr_open
 | `init-run`               | D1 建 run 行、DO 抢锁（抢不到→防抖合并进现有 run）                                                                                                                                                                  | 3    | 30s                    | 幂等：`run_id` 已存在则直接成功                        |
 | `load-config`            | 取 `.imgbotconfig` blob 并解析（§2.3）                                                                                                                                                                              | 3    | 1min                   | 无文件 = 全默认                                        |
 | `scan-tree`              | 递归 tree → 过滤扩展名/忽略规则 → 与 `image_cache` 比对 → 待优化清单                                                                                                                                                | 3    | 5min                   | 输出 R2 key 清单（**步返回 ≤1MiB**，大清单分页为多步） |
-| `optimize-batch-{chunk}` | 每块 ≤10 图：取 blob→R2→按格式派发编解码→仅保留变小者→**结果入 R2（`.opt`）+ 记统计**（不再逐图建 blob，入库收敛到 commit 步）                                                                                      | 2    | 10min，`cpu_ms:300000` | 并发=1；块内逐图 try/catch；>8MP/15MB 路由 §6.3        |
+| `optimize-batch-{chunk}` | 每块 ≤10 图且 ≤8MB 源字节（§14.16）：取 blob→R2→按格式派发编解码→仅保留变小者→**结果入 R2（`.opt`）+ 记统计**（不再逐图建 blob，入库收敛到 commit 步）；整块失败 → `optimize-image-{i}-{j}` 单图兜底 | 2    | 10min，`cpu_ms:300000` | 并发=1；块内逐图 try/catch（只兜 JS 异常，OOM 靠步级隔离）；>8MP/15MB 路由 §6.3        |
 | `commit`                 | 人类守卫（tip 非 bot → `aborted_by_human`）→ 暂存分支重建 commit（D5 终稿）→ **GraphQL `createCommitOnBranch`（GitHub 自动 PGP 签名，§4.3-A）**→ imgbot 一次性 force 落位；步首过 `minKBReduced` 阈值门（全量口径） | 3    | 5min                   | 失败重试需幂等（先查 ref 当前 sha 是否已是产物）       |
 | `open-pr`                | 阈值判断 → 创建/更新 PR（模板 §2.2）→ D1 记 `pulls`                                                                                                                                                                 | 3    | 5min                   | 与 `commit` 同为幂等关键路径                           |
 | `cleanup`                | R2 清暂存（TTL 双保险）、run 终态、释锁                                                                                                                                                                             | 3    | 1min                   | —                                                      |
@@ -938,12 +938,13 @@ base 重新优化），**绝不拿原图凑数**。实测坑：一条损坏的�
 合并第 1 个 → 剩余 2 张重打包成 2 个 PR（`imgbot-3` 被对账关掉）、`images_optimized: 0`
 （已合并的那张被 own-artifact 识别，另两张走重放）。清理后：无分支、无夹具、`skipped_nochange`。
 
-**同一轮发现的另一个限制（未修）**：4 张 2.56MP / 7.3MB 的**噪声** PNG 让 `optimize-batch`
+**同一轮发现的另一个限制（已修 ②，2026-11-29，见 §14.16）**：4 张 2.56MP / 7.3MB 的**噪声** PNG 让 `optimize-batch`
 步直接 `Worker exceeded memory limit`（run `failed`）。这类图既没过 8MP 也没过 15MB 的容器闸门，
 却在高熵 PNG 上把 128MB 打满。真实图片几乎不会这样（2.56MP 的 PNG 通常 <2MB），所以优先级低；
-真要修，两个方向：
-① 容器闸门改成"估算解码内存"（`width × height × 4 + 候选缓冲`），而不是只看像素/字节；
-② `optimize-batch` 里对单张失败做隔离（现在一张 OOM 会带走整个 run）。
+两个方向：
+① 容器闸门改成"估算解码内存"（`width × height × 4 + 候选缓冲`），而不是只看像素/字节（**仍未做**）；
+② `optimize-batch` 里对单张失败做隔离（~~现在一张 OOM 会带走整个 run~~ → §14.16：源字节切块 +
+单图兜底步，run 不再被一张图判死）。
 
 ### 14.14 大图交付：超预算分片改走 REST 通道（2026-11-29）
 
@@ -1005,3 +1006,49 @@ UHD 照片的产物基本仍在 10MB 以上。`createCommitOnBranch` 的 envelop
 
 **结论**：分片、跨片重放、对账、多轮交付、REST 大图通道在真仓上形成了闭环——1153 张里
 1145 张有确定结论（1139 产物 + 6 压不动），剩下 8 张只是等下次运行把结论落库。
+
+### 14.16 单图 OOM 不再带走整批（2026-11-29）
+
+**症状**（§14.13 未修项 ②）：`optimize-batch` 里 4 张 7.3MB 高熵 PNG 把 128MB 打满，
+workerd 直接杀掉 isolate → run `failed`。**块内 `try/catch` 拦不到 OOM**：OOM 不是 JS 异常，
+进程已经没了，那一步里所有图的中间结果一起丢。
+
+**修法（两层，缺一不可）**：
+
+1. **切块按源字节收口**（`planOptimizeUnits`，`OPTIMIZE_UNIT_SOURCE_BYTES = 8MB` + 10 张/块）：
+   把"一个步骤最多扛几张"压到 ~2 张 4MB 图；单张就超预算的图独占一块（不丢、不死循环）。
+   原夹具 4 × 7.3MB → 4 个单图块。
+2. **块级失败 → 单图兜底步骤**：`optimize-batch-{i}` 在编排层用 `try/catch` 包住；块失败后把
+   块内每张图重跑成独立步骤 `optimize-image-{i}-{j}`（`STEP_CONFIG.optimizeSingle`，重试 1 次）。
+   OOM 只杀那一个 isolate，其余图照常进 PR。**只有错误文本确认是内存墙**
+   （`isMemoryLimitError`）才把该图记为跳过；GitHub 5xx / R2 写失败等原样抛——不吞真故障。
+
+**为什么"整块失败"可以安全重跑**：块内每张图都是同一个幂等动作（取 blob → 优化 → 覆盖写同一
+R2 key），单图步骤的步名由 `{块序, 图序}` 决定（确定性，无时间戳）；已成功的块结果被 Workflow
+记忆化，重放不会重复执行。
+
+**平台语义（已核对官方文档，2026-11-29）**：
+- `try/catch` 包住 `step.do` 是 Workflows 官方支持的"步骤失败不连带实例"的方式
+  （<https://developers.cloudflare.com/workflows/build/sleeping-and-retrying/#catch-workflow-errors>）；
+  失败步会被持久化，重放时**直接重抛，不再执行步体**。
+- OOM（1102）没有任何"不可重试"标记 → 引擎按普通失败重试到 `retries.limit`，耗尽后才把错误
+  抛给编排层（这也是把 `optimizeBatch`/`optimizeSingle` 的重试次数压低的原因）。
+- 跨重放错误只保留 `{name, message}`，**类身份丢失** → 内存墙只能按错误文本判定
+  （`isMemoryLimitError`），`instanceof` 只能当优化项，不能当判据。
+- 步数预算：Free 1,024 / Paid 10,000 步每实例。兜底只在整块真失败时展开，量级与当轮图片数同级
+  （`bing-wallpaper` 那类 1–2 张/片的仓每波只有 20–40 步），远未逼近上限。
+
+**可观测**：内存墙跳过的图**不写缓存**（估算路由落地后可能还能救，见下），收尾写进
+`runs.error`（`out_of_memory: N image(s) skipped: …`，仪表盘唯一展示位）；下一轮仍会重试它。
+
+**代价**：真被内存墙咬住的那张图，每轮仍要付"块级 3 次 + 单图 2 次"的失败尝试（都是秒级被杀）；
+这是有意为之——宁可下轮再试，也不把"这台机器现在压不动"写成永久结论（与 §14.15 的
+`isDefinitiveSkip` 口径一致）。
+
+**没做的（仍是 §14.13 ①）**：更准的前置判据是"估算解码内存"（`width × height × 4 + 候选缓冲`，
+文件头就能读宽高），源字节只是高熵图的代理指标——**扁平小 PNG 解码后仍可能很大**。落地后可以
+把这些图提前路由到容器通道，而不是先撞内存墙再跳过。
+
+**测试**：`planOptimizeUnits` 的双闸门/超预算独占/顺序保持/参数校验；`isMemoryLimitError`
+只认内存墙不误吞其它错误；`pr-shards` 的接线断言钉住 `planOptimizeUnits(`、
+`optimize-image-${i}-${j}`、`STEP_CONFIG.optimizeSingle`。

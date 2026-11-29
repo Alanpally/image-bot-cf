@@ -52,6 +52,77 @@ export function chunk<T>(
 }
 
 /**
+ * `optimize-*` 步骤的**源字节**预算（§6.2 内存墙，§14.16）。
+ *
+ * OOM 在 workerd 里不是可捕获异常：进程被直接杀掉，块内 `try/catch` 一行都跑不到，
+ * 于是整个批次的中间结果一起丢（§14.13 实测：4 张 2.56MP / 7.3MB 高熵 PNG 打满 128MB）。
+ * 按源字节切块把"一个步骤最多扛几张"压到 ~2 张 4MB 图；真正的兜底是编排层的
+ * 单图重跑步骤（`optimize-image-*`）。
+ */
+export const OPTIMIZE_UNIT_SOURCE_BYTES = 8 * 1024 * 1024;
+
+/**
+ * 切 `optimize-*` 单元：同时受**张数**（`maxFiles`，默认 `BATCH_SIZE`）与
+ * **源字节**（`maxSourceBytes`，默认 `OPTIMIZE_UNIT_SOURCE_BYTES`）约束，谁先到谁收口。
+ *
+ * 单张就超预算的图**独占一个单元**（不丢文件、不死循环），它的 OOM 只会影响自己。
+ * 顺序保持输入顺序（块序即步骤序号，重放语义依赖确定性）。
+ */
+export function planOptimizeUnits<T extends { size: number }>(
+  entries: readonly T[],
+  options: { maxFiles?: number; maxSourceBytes?: number } = {},
+): T[][] {
+  const maxFiles = options.maxFiles ?? BATCH_SIZE;
+  const maxSourceBytes = options.maxSourceBytes ?? OPTIMIZE_UNIT_SOURCE_BYTES;
+  if (!Number.isInteger(maxFiles) || maxFiles < 1) {
+    throw new RangeError(
+      `maxFiles must be a positive integer, got ${maxFiles}`,
+    );
+  }
+  if (!(maxSourceBytes > 0)) {
+    throw new RangeError(
+      `maxSourceBytes must be a positive number, got ${maxSourceBytes}`,
+    );
+  }
+
+  const units: T[][] = [];
+  let current: T[] = [];
+  let bytes = 0;
+  for (const entry of entries) {
+    const full =
+      current.length > 0 &&
+      (current.length >= maxFiles || bytes + entry.size > maxSourceBytes);
+    if (full) {
+      units.push(current);
+      current = [];
+      bytes = 0;
+    }
+    current.push(entry);
+    bytes += entry.size;
+  }
+  if (current.length > 0) units.push(current);
+  return units;
+}
+
+/**
+ * 步骤失败是不是 128MB 内存墙（§14.16）。
+ *
+ * 平台只给出错误文本（workerd 杀进程后没有结构化 code 可用），所以做保守匹配：
+ * 认不出来的一律按普通错误处理（原样抛，run 失败），绝不把未知故障当成"这张图跳过"。
+ */
+export function isMemoryLimitError(err: unknown): boolean {
+  const message =
+    err instanceof Error
+      ? err.message
+      : typeof err === "string"
+        ? err
+        : JSON.stringify(err ?? "");
+  return /exceeded memory limit|out of memory|memory limit exceeded/i.test(
+    message,
+  );
+}
+
+/**
  * §2.1 / §2.3 阈值门：总节省 ≥ `minKBReduced` 才开 PR；`minKBReduced <= 0` 表示无阈值。
  *
  * 语义照抄原版 `Threshold.cs`（`<=0` 恒过），NaN 同样按"无阈值"处理，

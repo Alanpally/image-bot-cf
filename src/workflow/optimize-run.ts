@@ -47,6 +47,7 @@ import { optimizeViaContainer } from "../container/oversize-client";
 import { MAX_CONTAINER_INPUT_BYTES } from "../container/limits";
 import { optimizeImage } from "../optimize/dispatch";
 import type {
+  CodecSet,
   CompressionResult,
   Env,
   RepoConfig,
@@ -65,7 +66,6 @@ import { getCodecSet } from "./codecs-boot";
 import { checkPrivateQuota } from "./private-quota";
 import { resolveReplays, scanShardTips } from "./replay-plan";
 import {
-  BATCH_SIZE,
   MAX_PR_SHARDS,
   PR_SOURCE_BYTES_BUDGET,
   classifyScanEntry,
@@ -76,8 +76,10 @@ import {
   chunk,
   deliveryRoute,
   isDefinitiveSkip,
+  isMemoryLimitError,
   isStaleBase,
   mapLimit,
+  planOptimizeUnits,
   planWave,
   trimShards,
   planPrShards,
@@ -140,6 +142,12 @@ const STEP_CONFIG = {
   optimizeBatch: {
     retries: { limit: 2, delay: "1 minute", backoff: "exponential" },
     timeout: "10 minutes",
+  },
+  // §14.16：整块失败后的单图兜底步骤。少一次重试（OOM 是确定性的，重试只是再杀一次
+  // isolate），但仍保留一次给瞬态错误（GitHub 抖动 / R2 写失败）留余地。
+  optimizeSingle: {
+    retries: { limit: 1, delay: "30 seconds", backoff: "exponential" },
+    timeout: "5 minutes",
   },
   commit: {
     retries: { limit: 3, delay: "1 minute", backoff: "exponential" },
@@ -839,6 +847,8 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
     let failure: unknown = null;
     let imagesTotal = 0;
     let optimized: OptimizedImage[] = [];
+    /** §14.16：被 128MB 内存墙丢掉的图；收尾写进 `runs.error`，不静默消失。 */
+    const memorySkipped: string[] = [];
     let commitSha: string | null = null;
     /** D18 P3：本轮保留的分片分支（对账用）；空 = 本轮没有要留的片。 */
     let plannedBranches: string[] = [];
@@ -1119,9 +1129,8 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
                   loaded.config.maxFilesPerPr,
                   { maxShards: shardBudget },
                 );
-          const batches = chunk(
+          const batches = planOptimizeUnits(
             wave.shards.flatMap((shard) => shard.items.map((i) => i.entry)),
-            BATCH_SIZE,
           );
           if (wave.deferred.length > 0) {
             console.log(
@@ -1150,150 +1159,205 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
 
       /* ---------------------------------------------------------------- */
       /* ④ optimize-batch-{i}：逐图取 blob → 优化 → 建 blob → R2 暂存      */
+      /*                                                                  */
+      /* §14.16 两层内存隔离：                                            */
+      /*   ① 切块同时受张数与源字节约束（`planOptimizeUnits`），不把一堆   */
+      /*      高熵大图塞进同一个 isolate；                                */
+      /*   ② 整块失败（典型：workerd 128MB 墙直接杀进程，块内 try/catch    */
+      /*      拦不到）→ 逐张重跑成独立步骤，谁再失败就只丢谁。            */
       /* ---------------------------------------------------------------- */
+
+      /**
+       * 单张图的完整处理：取 blob → 优化/容器兜底 → 暂存 R2 → 统计。
+       *
+       * 抽成函数是为了让编排层能在"整块失败"后按**单图步骤**重跑：
+       * OOM 杀掉的是 isolate，只有步级隔离能把损失限制在一张图上。
+       */
+      const optimizeOne = async (
+        entry: TreeBlob,
+        client: GitDataClient,
+        codecs: CodecSet,
+      ): Promise<BatchResult> => {
+        const outcome: BatchResult = { optimized: [], skipped: [] };
+        try {
+          const original = await client.getBlobRaw(owner, repo, entry.sha);
+          await env.STAGING.put(
+            stagingKey(runId, entry.path, "orig"),
+            original,
+          );
+
+          const optimizedImage = await optimizeImage(entry.path, original, {
+            aggressive: loaded.config.aggressiveCompression,
+            codecs,
+          });
+          if (
+            !optimizedImage.optimized ||
+            optimizedImage.optimizedSize === null
+          ) {
+            const reason = optimizedImage.skipped ?? "not_smaller";
+            // §6.3 超大图兜底：too_large 交给容器原生工具链（失败返回 null）。
+            // 硬上限 40MB：超过就不发请求（base64 膨胀 + 容器内存都不划算），按 too_large 跳过。
+            let rescued: Uint8Array | null = null;
+            let containerTool: string | undefined;
+            if (reason === "too_large") {
+              if (withinContainerInputCap(original.length)) {
+                const over = await optimizeViaContainer(
+                  env,
+                  entry.path,
+                  original,
+                  loaded.config.aggressiveCompression,
+                );
+                rescued = over.optimized;
+                containerTool = over.tool;
+              } else {
+                console.warn(
+                  `[OptimizeRun] ${entry.path}: ${original.length} bytes exceeds ` +
+                    `container input cap (${MAX_CONTAINER_INPUT_BYTES}); skipping (too_large)`,
+                );
+              }
+            }
+            if (rescued) {
+              await env.STAGING.put(
+                stagingKey(runId, entry.path, "opt"),
+                rescued,
+              );
+              outcome.optimized.push({
+                path: entry.path,
+                sourceSha: entry.sha,
+                resultHash: await sha256Hex(rescued),
+                beforeBytes: original.length,
+                afterBytes: rescued.length,
+                beforeKb: bytesToKb(original.length),
+                afterKb: bytesToKb(rescued.length),
+              });
+              return outcome;
+            }
+            outcome.skipped.push({
+              path: entry.path,
+              reason,
+              tool: containerTool,
+            });
+            // 负向缓存（§7.3）：确定性"不会更小"结论入库，免得每轮重试。
+            // 注意：`too_large` 若是容器给出的 `error:not_smaller`，同样是确定性结论——
+            // 不缓存会让这些大图每轮被重新送去容器（真仓实测 8 张 UHD 图）。
+            if (isDefinitiveSkip(reason, containerTool)) {
+              await env.DB.prepare(IMAGE_CACHE_UPSERT)
+                .bind(
+                  installationId,
+                  params.repo,
+                  entry.path,
+                  entry.sha,
+                  null,
+                  optimizedImage.originalSize,
+                  null,
+                  new Date().toISOString(),
+                )
+                .run();
+            }
+            return outcome;
+          }
+
+          // R1 后（§4.3 方案 A）：字节经 GraphQL FileAddition 一次性入库，
+          // 不再逐图 POST /git/blobs（省 N 次内容写入配额，§4.2/§9-R2）
+          await env.STAGING.put(
+            stagingKey(runId, entry.path, "opt"),
+            optimizedImage.optimized,
+          );
+
+          // 正向缓存改到 commit 成功后回填（阈值门可能整轮放弃提交，
+          // 提前入缓存会让统计重放虚报"已在 PR 里"）
+          outcome.optimized.push({
+            path: entry.path,
+            sourceSha: entry.sha,
+            resultHash: await sha256Hex(optimizedImage.optimized),
+            beforeBytes: optimizedImage.originalSize,
+            afterBytes: optimizedImage.optimizedSize,
+            beforeKb: bytesToKb(optimizedImage.originalSize),
+            afterKb: bytesToKb(optimizedImage.optimizedSize),
+          });
+        } catch (err) {
+          // 429 / 次级限速 / 5xx：原样抛，步进重试退避消化（§4.2）
+          if (err instanceof GithubApiError && err.retryable) throw err;
+          // blob 在扫描后被删/被改（404/422）：只跳过这一张，不炸整个 run
+          if (
+            err instanceof GithubApiError &&
+            (err.status === 404 || err.status === 422)
+          ) {
+            console.warn(
+              `[OptimizeRun] ${entry.path}: GitHub ${err.status}, skipping`,
+            );
+            outcome.skipped.push({
+              path: entry.path,
+              reason: "decode_failed",
+            });
+            return outcome;
+          }
+          throw err;
+        }
+        return outcome;
+      };
+
       const batchResults: BatchResult[] = [];
       for (let index = 0; index < scan.batches.length; index++) {
         const batch = scan.batches[index];
-        const result = await step.do<BatchResult>(
-          `optimize-batch-${index}`,
-          STEP_CONFIG.optimizeBatch,
-          async () => {
-            await this.heartbeat(runId, installationId, params.repo);
-            const { client } = await githubContext(env, installationId);
-            const codecs = await getCodecSet();
-            const outcome: BatchResult = { optimized: [], skipped: [] };
+        try {
+          const result = await step.do<BatchResult>(
+            `optimize-batch-${index}`,
+            STEP_CONFIG.optimizeBatch,
+            async () => {
+              await this.heartbeat(runId, installationId, params.repo);
+              const { client } = await githubContext(env, installationId);
+              const codecs = await getCodecSet();
+              const outcome: BatchResult = { optimized: [], skipped: [] };
 
-            // §6.2：块内并发 = 1（128MB 内存墙）
-            for (const entry of batch) {
-              try {
-                const original = await client.getBlobRaw(
-                  owner,
-                  repo,
-                  entry.sha,
-                );
-                await env.STAGING.put(
-                  stagingKey(runId, entry.path, "orig"),
-                  original,
-                );
-
-                const optimizedImage = await optimizeImage(
-                  entry.path,
-                  original,
-                  {
-                    aggressive: loaded.config.aggressiveCompression,
-                    codecs,
-                  },
-                );
-                if (
-                  !optimizedImage.optimized ||
-                  optimizedImage.optimizedSize === null
-                ) {
-                  const reason = optimizedImage.skipped ?? "not_smaller";
-                  // §6.3 超大图兜底：too_large 交给容器原生工具链（失败返回 null）。
-                  // 硬上限 40MB：超过就不发请求（base64 膨胀 + 容器内存都不划算），按 too_large 跳过。
-                  let rescued: Uint8Array | null = null;
-                  let containerTool: string | undefined;
-                  if (reason === "too_large") {
-                    if (withinContainerInputCap(original.length)) {
-                      const over = await optimizeViaContainer(
-                        env,
-                        entry.path,
-                        original,
-                        loaded.config.aggressiveCompression,
-                      );
-                      rescued = over.optimized;
-                      containerTool = over.tool;
-                    } else {
-                      console.warn(
-                        `[OptimizeRun] ${entry.path}: ${original.length} bytes exceeds ` +
-                          `container input cap (${MAX_CONTAINER_INPUT_BYTES}); skipping (too_large)`,
-                      );
-                    }
-                  }
-                  if (rescued) {
-                    await env.STAGING.put(
-                      stagingKey(runId, entry.path, "opt"),
-                      rescued,
-                    );
-                    outcome.optimized.push({
-                      path: entry.path,
-                      sourceSha: entry.sha,
-                      resultHash: await sha256Hex(rescued),
-                      beforeBytes: original.length,
-                      afterBytes: rescued.length,
-                      beforeKb: bytesToKb(original.length),
-                      afterKb: bytesToKb(rescued.length),
-                    });
-                    continue;
-                  }
-                  outcome.skipped.push({
-                    path: entry.path,
-                    reason,
-                    tool: containerTool,
-                  });
-                  // 负向缓存（§7.3）：确定性"不会更小"结论入库，免得每轮重试。
-                  // 注意：`too_large` 若是容器给出的 `error:not_smaller`，同样是确定性结论——
-                  // 不缓存会让这些大图每轮被重新送去容器（真仓实测 8 张 UHD 图）。
-                  if (isDefinitiveSkip(reason, containerTool)) {
-                    await env.DB.prepare(IMAGE_CACHE_UPSERT)
-                      .bind(
-                        installationId,
-                        params.repo,
-                        entry.path,
-                        entry.sha,
-                        null,
-                        optimizedImage.originalSize,
-                        null,
-                        new Date().toISOString(),
-                      )
-                      .run();
-                  }
-                  continue;
-                }
-
-                // R1 后（§4.3 方案 A）：字节经 GraphQL FileAddition 一次性入库，
-                // 不再逐图 POST /git/blobs（省 N 次内容写入配额，§4.2/§9-R2）
-                await env.STAGING.put(
-                  stagingKey(runId, entry.path, "opt"),
-                  optimizedImage.optimized,
-                );
-
-                // 正向缓存改到 commit 成功后回填（阈值门可能整轮放弃提交，
-                // 提前入缓存会让统计重放虚报"已在 PR 里"）
-                outcome.optimized.push({
-                  path: entry.path,
-                  sourceSha: entry.sha,
-                  resultHash: await sha256Hex(optimizedImage.optimized),
-                  beforeBytes: optimizedImage.originalSize,
-                  afterBytes: optimizedImage.optimizedSize,
-                  beforeKb: bytesToKb(optimizedImage.originalSize),
-                  afterKb: bytesToKb(optimizedImage.optimizedSize),
-                });
-              } catch (err) {
-                // 429 / 次级限速 / 5xx：原样抛，步进重试退避消化（§4.2）
-                if (err instanceof GithubApiError && err.retryable) throw err;
-                // blob 在扫描后被删/被改（404/422）：只跳过这一张，不炸整个 run
-                if (
-                  err instanceof GithubApiError &&
-                  (err.status === 404 || err.status === 422)
-                ) {
-                  console.warn(
-                    `[OptimizeRun] ${entry.path}: GitHub ${err.status}, skipping`,
-                  );
-                  outcome.skipped.push({
-                    path: entry.path,
-                    reason: "decode_failed",
-                  });
-                  continue;
-                }
-                throw err;
+              // §6.2：块内并发 = 1（128MB 内存墙）
+              for (const entry of batch) {
+                const one = await optimizeOne(entry, client, codecs);
+                outcome.optimized.push(...one.optimized);
+                outcome.skipped.push(...one.skipped);
               }
-            }
 
-            return outcome;
-          },
-        );
-        batchResults.push(result);
+              return outcome;
+            },
+          );
+          batchResults.push(result);
+        } catch (err) {
+          // 限速/5xx 让步进重试已经消化过了：不要再用单图模式重复烧一遍。
+          // 尽力而为：跨重放时错误只剩 `{name, message}`（平台不保留类身份），
+          // 认不出来也只是多跑一遍单图步骤，最终仍由下面的 rethrow 收口。
+          if (err instanceof GithubApiError && err.retryable) throw err;
+          // 整块失败：块内 try/catch 拦不到 OOM（isolate 已死）。按单图独立步骤重跑，
+          // 让"一张图打满内存"只损失这一张，其它图照常进 PR（§14.16）。
+          console.warn(
+            `[OptimizeRun] ${params.repo}: optimize-batch-${index} failed ` +
+              `(${errorText(err)}); retrying ${batch.length} image(s) one by one`,
+          );
+          for (let j = 0; j < batch.length; j++) {
+            const entry = batch[j];
+            try {
+              const single = await step.do<BatchResult>(
+                `optimize-image-${index}-${j}`,
+                STEP_CONFIG.optimizeSingle,
+                async () => {
+                  await this.heartbeat(runId, installationId, params.repo);
+                  const { client } = await githubContext(env, installationId);
+                  const codecs = await getCodecSet();
+                  return optimizeOne(entry, client, codecs);
+                },
+              );
+              batchResults.push(single);
+            } catch (err2) {
+              // 单图仍然炸：只有确认是内存墙才降级为"跳过这张"。
+              // 其它错误（GitHub 故障 / R2 写失败）原样抛——run 该失败就失败。
+              if (!isMemoryLimitError(err2)) throw err2;
+              console.warn(
+                `[OptimizeRun] ${params.repo}: ${entry.path}: ` +
+                  "128MB memory wall on a single image; skipping (out_of_memory)",
+              );
+              memorySkipped.push(entry.path);
+            }
+          }
+        }
       }
 
       optimized = batchResults.flatMap((result) => result.optimized);
@@ -2060,6 +2124,14 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
           finished_at: new Date().toISOString(),
         };
         if (failure) patch.error = errorText(failure);
+        // §14.16：内存墙丢掉的图**不留缓存**（估算路由落地后可能还能救），
+        // 但必须在仪表盘可见——`runs.error` 是唯一展示位。
+        if (!failure && memorySkipped.length > 0) {
+          const note =
+            `out_of_memory: ${memorySkipped.length} image(s) skipped: ` +
+            memorySkipped.join(", ");
+          patch.error = note.slice(0, MAX_ERROR_LENGTH);
+        }
         await patchRun(env, runId, patch);
 
         // §2.3 compressWiki：主仓 run 收尾后追加 wiki 通道（wiki run 不追加自己，防环）

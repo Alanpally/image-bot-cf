@@ -219,6 +219,16 @@ describe("workflow 接线（D18 P2）", () => {
     expect(workflow.slice(commitAt, openPrAt)).toContain("MAX_PR_SHARDS");
   });
 
+  it("optimize 按源字节切块，整块失败后逐张兜底（§14.16 内存隔离）", () => {
+    const scanAt = workflow.indexOf('"scan-tree"');
+    const commitAt = workflow.indexOf('"commit"');
+    const optimize = workflow.slice(scanAt, commitAt);
+    expect(optimize).toContain("planOptimizeUnits(");
+    expect(optimize).toContain("`optimize-image-${index}-${j}`");
+    expect(optimize).toContain("STEP_CONFIG.optimizeSingle");
+    expect(optimize).toContain("isMemoryLimitError(");
+  });
+
   it("open-pr 步骤按片循环，单片仍走旧路径", () => {
     const openPrAt = workflow.indexOf('step.do("open-pr"');
     expect(openPrAt).toBeGreaterThan(-1);
