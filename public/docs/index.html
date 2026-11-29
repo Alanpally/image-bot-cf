@@ -87,6 +87,20 @@
                 smaller files replace the originals, and every result is
                 decode-validated first.
               </p>
+              <p>
+                Images that cannot be optimized are never silently dropped.
+                Every pull request ends with a folded
+                <strong>Not optimized</strong> section, and one issue per
+                repository —
+                <code
+                  >ImageBot report: images that could not be optimized</code
+                >
+                — keeps the current list. The issue is rewritten only when the
+                list changes (a stable set of uncompressible files is not
+                repeated), and it closes itself once everything can be
+                optimized; images that are already as small as possible are
+                summarized as a count.
+              </p>
             </section>
 
             <section
@@ -260,8 +274,11 @@
                   <dt><code>prBody</code></dt>
                   <dd>
                     <p>
-                      Custom PR body with <code>{optimization_ratio}</code> and
-                      <code>{optimization_details}</code> magic tags.
+                      Custom PR body with <code>{optimization_ratio}</code>,
+                      <code>{optimization_details}</code> and
+                      <code>{skipped_details}</code> magic tags.
+                      <code>{skipped_details}</code> expands to the "not
+                      optimized" block (empty when nothing was skipped).
                       <strong>Free for everyone in this build.</strong> Accepts
                       any string written in GitHub markdown.
                     </p>
