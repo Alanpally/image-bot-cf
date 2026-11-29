@@ -236,6 +236,18 @@ describe("workflow 接线（D18 P2）", () => {
     expect(workflow).toContain("saveReportState(");
   });
 
+  it("跳过判定先于投递（§14.18 波次重传：内容已在 tip 就不重传）", () => {
+    const commitAt = workflow.indexOf('"commit"');
+    const openPrAt = workflow.indexOf('step.do("open-pr"');
+    const commit = workflow.slice(commitAt, openPrAt);
+    const matchAt = commit.indexOf("shardMatchesTip(");
+    const deliverAt = commit.indexOf("deliverShardViaRest(");
+    expect(matchAt).toBeGreaterThan(-1);
+    expect(deliverAt).toBeGreaterThan(-1);
+    // 先判"内容已在 tip"，再走上传/建树；顺序反了白烧配额。
+    expect(matchAt).toBeLessThan(deliverAt);
+  });
+
   it("open-pr 步骤按片循环，单片仍走旧路径", () => {
     const openPrAt = workflow.indexOf('step.do("open-pr"');
     expect(openPrAt).toBeGreaterThan(-1);

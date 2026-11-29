@@ -1107,3 +1107,45 @@ ALTER TABLE repos ADD COLUMN report_fingerprint TEXT;
 - 标题兜底只翻前 3 页（300 条）issue，正常一页即命中；
 - 有 PR 的 run 里同一批跳过会同时出现在 PR body 和 issue 里——PR 是审阅现场、issue 是常驻状态，
   刻意保留两份。
+
+### 14.18 波次重传：内容已经在 tip 里就不再上传（2026-11-29）
+
+**症状（§14.13 留下的成本坑）**：上一波的 20 片还没合并时，下一轮的片数预算先被重放占满
+（`shardBudget = 20 - ceil(replayBytes / 10MB)` → 0），本轮**不接新图**，只"刷新未合并的 PR"。
+旧实现每次刷新都把每一片的内容全量重传一遍（GraphQL `additions` 带 base64 / REST `createBlob`），
+`pictures` 实测约 **200MB/轮**——合并节奏越慢，白烧的写入配额越多，且没有任何新交付。
+
+**判据（`shardMatchesTip`，`replay-plan.ts`）**：逐片比对"本片要写的内容"和"目标分支 tip 树"。
+只对**纯重放片**（`images.length === 0`）生效——重放条目的 blob sha 已知（`replay.blobSha`），
+而新鲜产物的 git blob sha 在提交前算不出来，且成本本来就全在重放上。四条规则：
+
+1. 空 overlay → 不跳（空片没有可省的东西）；
+2. 本片每个 `path → sha` 必须在 tip 里存在且一致（否则 tip 是别的产物/原图）；
+3. tip 里**其余图片**必须等于 base 里的 sha——tip 还带着上一轮规划残留、或 base 已移动 → 重建；
+4. 非图片路径不参与（分支是从 base 建的，非图片文件我们从不写，PR diff 按 merge-base 算）。
+
+命中即整片 `continue`：不投递、不更新 ref、不回填缓存（缓存行本来就来自 tip，重填是幂等废物），
+复用 `tip.commitSha` 记入 `committedShards`。
+
+**为什么不折叠成 `skipped_nochange`**：`plannedBranches` 是 cleanup 对账的权威输入，折叠成
+`skipped_nochange` 会把它清空 → 对账把"待合并的分支 + 开着的 PR"当成计划外**全部关掉**。
+所以稳态仍是 `committed`：零 blob 上传，但按片刷新 PR body（KB 级 PATCH），分支与 PR 原样保留。
+顺带修了老问题：`plannedBranches` 原先对 `skipped_*` 直接赋 `[]`，单片成本护栏命中
+（只有重放、且与 `imgbot` tip 一致）时同样会误关待合并的 PR——现在 `skipped_*` 沿用 commit 步
+算出的计划。
+
+**边界（方向是保守的：只会少跳、不会错跳）**：
+
+- base 移动后，旧 tip 里未被 overlay 覆盖的图片 sha 与新 base 不同 → 判据 3 失败 → 重建；
+- tip 树被截断（§9-R10）→ 不判（缺路径无法证明一致）；
+- 片里有新图（混合波次）→ 该片照常全量投递，只省纯重放片；
+- 扫描上限之外的图片路径不在 `baseTreeMap` 里 → 判据 3 失败 → 重建。
+
+**代价**：重打包那一轮（例如重放按产物字节重切、片数收敛）仍要上传一次；之后稳态零上传。
+混合波次里"已一致"的片依旧会走 `open-pr` 的 `findOpenPullByHead` + `updatePullBody`。
+
+**测试**：`shardMatchesTip` 七例（一致/缺路径/sha 不同/tip 残留图片/额外非图片/base 移动/空 overlay）
++ `pr-shards` 的接线断言（跳过判定必须先于 `deliverShardViaRest`）。
+**真仓验证未做**：判据是纯数据比对，且"跳过后 PR 不被对账关掉"依赖上面的 `plannedBranches` 修正；
+下一次慢合并窗口（20 片开着再触发一轮）应在 `workflows instances describe` 里看到
+`shard imgbot-N content already at tip` 且 PR 列表不变。
