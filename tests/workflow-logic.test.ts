@@ -5,6 +5,7 @@
  * 编排/DO 的 I/O 路径不在本文件（需 workerd harness，P2）。
  */
 import { describe, expect, it } from "vitest";
+import { readFileSync } from "node:fs";
 
 import {
   BATCH_SIZE,
@@ -13,10 +14,15 @@ import {
   buildImageStats,
   bytesToKb,
   chunk,
+  prPayloadOverflowNote,
   shouldAbortForTruncatedReplays,
   shouldSkipDisabled,
   shouldSkipPrivateQuota,
   splitOwnerRepo,
+  classifyScanEntry,
+  deliveryRoute,
+  isDefinitiveSkip,
+  mapLimit,
   stagingRefForRun,
   sumSizes,
   thresholdGate,
@@ -24,6 +30,7 @@ import {
   withinContainerInputCap,
   withinPrBudget,
   TOTAL_STAT_NAME,
+  type CachedRow,
 } from "../src/workflow/logic";
 import { createPrBody } from "../src/ux/templates";
 
@@ -269,11 +276,27 @@ describe("PR 负载预算（§4.3：张数 + 原始字节双上限）", () => {
     expect(withinPrBudget(MAX_PR_IMAGES + 1, 1)).toBe(false);
     expect(withinPrBudget(1, MAX_PR_TOTAL_BYTES + 1)).toBe(false);
   });
-
   it("支持自定义上限（便于测试/未来配置化）", () => {
     expect(withinPrBudget(2, 100, 2, 100)).toBe(true);
     expect(withinPrBudget(3, 100, 2, 100)).toBe(false);
     expect(withinPrBudget(2, 101, 2, 100)).toBe(false);
+  });
+});
+
+describe("PR 载荷超限文案（D12③：skipped_payload 的 error 字段）", () => {
+  it("带上实际数量、字节数与两个上限", () => {
+    const note = prPayloadOverflowNote(612, 12_345_678);
+    expect(note).toContain("pr_payload_too_large");
+    expect(note).toContain("612 images");
+    expect(note).toContain("12345678 bytes");
+    expect(note).toContain(`(${MAX_PR_IMAGES} / ${MAX_PR_TOTAL_BYTES})`);
+    // 用户得知道怎么自救
+    expect(note).toContain("ignoredFiles");
+    expect(note).toContain("minKBReduced");
+  });
+
+  it("自定义上限也如实写进文案", () => {
+    expect(prPayloadOverflowNote(3, 101, 2, 100)).toContain("(2 / 100)");
   });
 });
 
@@ -342,5 +365,144 @@ describe("D16 私有配额运行期闸门（shouldSkipPrivateQuota）", () => {
 
   it("公共仓库不受私有配额约束", () => {
     expect(shouldSkipPrivateQuota(false, true, 99, 0)).toBe(false);
+  });
+});
+
+describe("扫描判定（§7.3：源缓存 / 负向缓存 / 自己的产物）", () => {
+  const row = (over: Partial<CachedRow> = {}): CachedRow => ({
+    path: "img/a.png",
+    source_hash: "orig-a",
+    result_hash: "opt-a",
+    source_size: 4096,
+    result_size: 1024,
+    ...over,
+  });
+
+  it("没有任何缓存行、也不是产物 → 交给 optimize-batch", () => {
+    expect(classifyScanEntry("blob-a", undefined, undefined)).toEqual({
+      kind: "pending",
+    });
+  });
+
+  it("源 sha 命中正向行 → 重放（带统计）", () => {
+    const hit = row();
+    expect(classifyScanEntry("orig-a", hit, undefined)).toEqual({
+      kind: "replay",
+      row: hit,
+    });
+  });
+
+  it("源 sha 命中负向行 → 跳过（确定性 not_smaller）", () => {
+    expect(
+      classifyScanEntry("orig-a", row({ result_hash: null, result_size: null }), undefined),
+    ).toEqual({ kind: "negative" });
+  });
+
+  it("合并后：base 的 sha 就是我们的产物 → own_artifact（不重压、不开 PR）", () => {
+    // 缓存里没有 (path, 产物 sha) 这行 —— 这正是每次合并后重压全仓的来源。
+    expect(
+      classifyScanEntry("opt-a", undefined, new Set(["opt-a"])),
+    ).toEqual({ kind: "own_artifact" });
+  });
+
+  it("产物集合按 path 隔离：别的文件同内容不算", () => {
+    expect(classifyScanEntry("opt-b", undefined, new Set(["opt-a"]))).toEqual({
+      kind: "pending",
+    });
+  });
+
+  it("源行优先：源 sha 命中时不会被产物判定吞掉", () => {
+    // 用户把文件还原成原图 → 仍是重放，不是 own_artifact。
+    expect(
+      classifyScanEntry("orig-a", row(), new Set(["opt-a"])),
+    ).toMatchObject({ kind: "replay" });
+  });
+});
+
+describe("scan-tree 接线（§7.3 / §14.11）", () => {
+  const workflow = readFileSync("src/workflow/optimize-run.ts", "utf8");
+
+  it("扫描用 classifyScanEntry 判定，并建立自己的产物集合", () => {
+    const scanAt = workflow.indexOf('"scan-tree"');
+    const commitAt = workflow.indexOf('"commit"');
+    expect(scanAt).toBeGreaterThan(-1);
+    const scan = workflow.slice(scanAt, commitAt);
+    expect(scan).toContain("classifyScanEntry(");
+    expect(scan).toContain("ownArtifacts");
+  });
+});
+
+describe("mapLimit（commit 步重放取 blob 的并发闸门）", () => {
+  it("结果保持输入顺序（完成顺序无关）", async () => {
+    const out = await mapLimit([1, 2, 3, 4, 5], 2, async (n) => {
+      await new Promise((resolve) => setTimeout(resolve, (6 - n) * 4));
+      return n * 2;
+    });
+    expect(out).toEqual([2, 4, 6, 8, 10]);
+  });
+
+  it("同时进行的调用不超过 limit", async () => {
+    let inFlight = 0;
+    let peak = 0;
+    await mapLimit(Array.from({ length: 20 }, (_, i) => i), 3, async () => {
+      inFlight += 1;
+      peak = Math.max(peak, inFlight);
+      await new Promise((resolve) => setTimeout(resolve, 1));
+      inFlight -= 1;
+      return null;
+    });
+    expect(peak).toBeLessThanOrEqual(3);
+    expect(peak).toBeGreaterThan(1);
+  });
+
+  it("任意一个失败 → 整体失败（不吞错）", async () => {
+    await expect(
+      mapLimit([1, 2, 3], 2, async (n) => {
+        if (n === 2) throw new Error("boom");
+        return n;
+      }),
+    ).rejects.toThrow("boom");
+  });
+
+  it("非法并发度直接拒绝", async () => {
+    await expect(mapLimit([1], 0, async () => 1)).rejects.toThrow(RangeError);
+  });
+});
+
+describe("交付通道选择（§14.14：GraphQL 安全区 vs REST blob 通道）", () => {
+  it("在预算内 → graphql（保留 Verified 徽章）", () => {
+    expect(deliveryRoute(10, 5 * 1024 * 1024)).toBe("graphql");
+    expect(deliveryRoute(500, 10 * 1024 * 1024)).toBe("graphql");
+  });
+
+  it("超字节预算 → rest（大图唯一的交付方式）", () => {
+    expect(deliveryRoute(1, 10 * 1024 * 1024 + 1)).toBe("rest");
+    expect(deliveryRoute(1, 25 * 1024 * 1024)).toBe("rest");
+  });
+
+  it("超张数上限 → rest（极端：单片 >500 个文件）", () => {
+    expect(deliveryRoute(501, 1024)).toBe("rest");
+  });
+});
+
+describe("跳过结论是否入库（§7.3：不缓存就会每轮重试）", () => {
+  it("确定性结论：not_smaller / decode_failed → 缓存", () => {
+    expect(isDefinitiveSkip("not_smaller")).toBe(true);
+    expect(isDefinitiveSkip("decode_failed")).toBe(true);
+  });
+
+  it("容器说压不动（too_large + error:not_smaller）→ 也要缓存", () => {
+    expect(isDefinitiveSkip("too_large", "error:not_smaller")).toBe(true);
+  });
+
+  it("容器故障 / 未配置 → 不缓存（下一轮重试）", () => {
+    expect(isDefinitiveSkip("too_large")).toBe(false);
+    expect(isDefinitiveSkip("too_large", "error:no_binding")).toBe(false);
+    expect(isDefinitiveSkip("too_large", "error:http_502")).toBe(false);
+    expect(isDefinitiveSkip("too_large", "mozjpeg")).toBe(false);
+  });
+
+  it("unsupported 不缓存（格式支持会演进）", () => {
+    expect(isDefinitiveSkip("unsupported")).toBe(false);
   });
 });

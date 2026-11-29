@@ -33,6 +33,14 @@
               Everything you need to configure and run ImageBot on your
               repositories.
             </p>
+            <a
+              class="button button-primary docs-cta"
+              href="https://github.com/apps/image-bot-cf/installations/new"
+              rel="noopener"
+            >
+              Install the GitHub App
+              <span class="button-arrow" aria-hidden="true">↗</span>
+            </a>
           </div>
           <div class="docs-hero-seal" aria-hidden="true">
             <span></span>
@@ -70,11 +78,13 @@
                 Install the GitHub App, push images to your default branch, and
                 ImageBot opens a pull request with the lighter versions.
                 Repeated runs update that same pull request in place — you never
-                see duplicate PRs. Merge it (merge or squash) and ImageBot
-                deletes its branch; if someone pushes to the
-                <code>imgbot</code> branch by hand, ImageBot aborts the run
-                politely and leaves the branch alone. Only strictly smaller
-                files replace the originals, and every result is
+                see duplicate PRs. Big changes are split into a few pull
+                requests (<code>imgbot</code>, <code>imgbot-2</code>, …) so each
+                one stays under GitHub's body and payload limits; merge them in
+                any order, and once a shard is merged its branch is deleted. If
+                someone pushes to one of those branches by hand, ImageBot aborts
+                the run politely and leaves the branch alone. Only strictly
+                smaller files replace the originals, and every result is
                 decode-validated first.
               </p>
             </section>
@@ -100,11 +110,18 @@
               </p>
               <p>
                 Lossless by default; <code>aggressiveCompression</code> switches
-                to lossy variants where available. Oversized images (≥8MP or
-                ≥15MB) are handled by a separate container lane. Under the hood:
-                svgo for SVG, lossless recompression for PNG, Huffman
-                optimization plus metadata stripping for JPEG, and
+                JPEG, PNG and GIF to lossy. Oversized images (≥8MP or ≥15MB) are
+                handled by a separate container lane. Under the hood: svgo for
+                SVG, lossless recompression plus palette quantization for PNG,
+                Huffman optimization plus metadata stripping for JPEG, and
                 palette-preserving re-encoding for GIF.
+              </p>
+              <p class="docs-note">
+                Each pull request carries at most <code>maxFilesPerPr</code>
+                images (default 200) <em>and</em> 10&nbsp;MB of source bytes, and
+                a run opens at most 20 PRs. Bigger runs are split automatically;
+                whatever does not fit in one run is delivered by the next one, so
+                a huge image repository arrives in waves instead of failing.
               </p>
             </section>
 
@@ -205,6 +222,29 @@
                 </div>
 
                 <div class="config-field">
+                  <dt><code>maxFilesPerPr</code></dt>
+                  <dd>
+                    <p>
+                      Images per pull request — default
+                      <code>200</code>, values are clamped to
+                      <code>50</code>–<code>500</code>. A 450-image run with the
+                      default opens three PRs (200 / 200 / 50) and each PR only
+                      lists its own files, so the <code>Total</code> row is that
+                      PR's total, not the repository's.
+                    </p>
+                    <p>
+                      Limits still apply per PR: at most
+                      <code>maxFilesPerPr</code> images and 10&nbsp;MB of source
+                      bytes (optimized output is always smaller), and at most 20
+                      PRs per run. Anything beyond the 20-PR budget is deferred
+                      to a later run, so a very large repository is delivered in
+                      waves. A single file that cannot fit even in its own PR is
+                      reported as <code>skipped_payload</code> with the numbers.
+                    </p>
+                  </dd>
+                </div>
+
+                <div class="config-field">
                   <dt><code>prTitle</code></dt>
                   <dd>
                     <p>
@@ -284,11 +324,41 @@
                 private repositories may be enabled at once.
               </p>
               <ul class="dashboard-features">
-                <li><span aria-hidden="true">↗</span><span><strong>Open source</strong> — $0/month · unlimited public repositories · 0 private</span></li>
-                <li><span aria-hidden="true">↗</span><span><strong>Agency</strong> — $79/month · 3 private repositories</span></li>
-                <li><span aria-hidden="true">↗</span><span><strong>Enterprise</strong> — $199/month · 10 private repositories</span></li>
-                <li><span aria-hidden="true">↗</span><span><strong>Gold</strong> — $399/month · 25 private repositories</span></li>
-                <li><span aria-hidden="true">↗</span><span><strong>Platinum</strong> — $799/month · 100 private repositories</span></li>
+                <li>
+                  <span aria-hidden="true">↗</span
+                  ><span
+                    ><strong>Open source</strong> — $0/month · unlimited public
+                    repositories · 0 private</span
+                  >
+                </li>
+                <li>
+                  <span aria-hidden="true">↗</span
+                  ><span
+                    ><strong>Agency</strong> — $79/month · 3 private
+                    repositories</span
+                  >
+                </li>
+                <li>
+                  <span aria-hidden="true">↗</span
+                  ><span
+                    ><strong>Enterprise</strong> — $199/month · 10 private
+                    repositories</span
+                  >
+                </li>
+                <li>
+                  <span aria-hidden="true">↗</span
+                  ><span
+                    ><strong>Gold</strong> — $399/month · 25 private
+                    repositories</span
+                  >
+                </li>
+                <li>
+                  <span aria-hidden="true">↗</span
+                  ><span
+                    ><strong>Platinum</strong> — $799/month · 100 private
+                    repositories</span
+                  >
+                </li>
               </ul>
               <p class="docs-note">
                 Custom pull request titles and bodies are free for everyone in
@@ -373,6 +443,7 @@
   "aggressiveCompression": false,
   "compressWiki": true,
   "minKBReduced": 10,
+  "maxFilesPerPr": 200,
   "prTitle": "[ImgBot] Optimize images",
   "prBody": "Saved {optimization_ratio}\n\n{optimization_details}"
 }</code></pre>

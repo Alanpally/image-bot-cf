@@ -17,8 +17,9 @@ CREATE TABLE repos (
   last_run_at         TEXT,
   PRIMARY KEY (installation_id, name)
 );
--- `repos.default_branch_override` 已废弃（分支覆盖以 `settings` 表为准，
--- 见 dashboard/api.ts 的 SETTING_DEFAULT_BRANCH）：既有库升级执行一次
+-- `repos.default_branch_override` 已清理（2026-11-28 核对远端 `PRAGMA table_info(repos)`
+-- 已无该列；分支覆盖以 `settings` 表为准，见 dashboard/api.ts 的 SETTING_DEFAULT_BRANCH）。
+-- 仅当自家旧库仍带此列时执行一次：
 --   ALTER TABLE repos DROP COLUMN default_branch_override;
 -- D16 既有库升级：
 --   ALTER TABLE repos ADD COLUMN is_private INTEGER;

@@ -1,0 +1,195 @@
+/* legal.css — privacy.html & terms.html only. Builds on /styles.css. */
+
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border: 0;
+}
+
+/* Top bar: a group of nav links instead of the docs page's single link.
+   docs-home-link carries margin-left: auto in styles.css — neutralize it
+   inside the group and let the nav itself take the auto margin. */
+.legal-nav {
+  display: flex;
+  align-items: center;
+  gap: 22px;
+  margin-left: auto;
+}
+
+.legal-nav .docs-home-link { margin-left: 0; }
+
+.legal-nav .docs-home-link[aria-current="page"] {
+  color: var(--red-dark);
+  text-decoration: underline;
+  text-decoration-color: currentColor;
+  text-underline-offset: 3px;
+}
+
+/* Legal pages have no table of contents: collapse the docs grid to a
+   single centered reading column of ~640px (~80ch of 16px body, ≈68ch
+   at serif intro sizes). */
+.docs-layout {
+  grid-template-columns: minmax(0, 640px);
+  justify-content: center;
+}
+
+.docs-lead {
+  margin: 0 0 6px;
+  color: var(--ink-soft);
+  font-family: var(--serif);
+  font-size: 18px;
+  line-height: 1.65;
+}
+
+.docs-section ul {
+  margin: 0;
+  padding: 0 0 0 22px;
+}
+
+.docs-section li {
+  color: var(--ink-soft);
+  font-size: 16px;
+  line-height: 1.75;
+}
+
+.docs-section li + li { margin-top: 10px; }
+
+.docs-section li::marker { color: var(--red-dark); }
+
+.docs-section strong { color: var(--ink); font-weight: 650; }
+
+/* Safety net for any <h2> sitting directly in a section without a
+   docs-section-heading wrapper (after the terms restructure both pages
+   use the wrapper, so this is currently inert but kept as a guard). */
+.docs-section > h2 {
+  margin-bottom: 17px;
+}
+
+.legal-table {
+  width: 100%;
+  margin: 20px 0 0;
+  border-collapse: collapse;
+  font-size: 15px;
+  text-align: left;
+}
+
+.legal-table th,
+.legal-table td {
+  padding: 11px 14px 11px 0;
+  border-bottom: 1px solid var(--line);
+  vertical-align: top;
+}
+
+.legal-table thead th {
+  border-bottom: 1px solid var(--line-strong);
+  color: var(--muted);
+  font-family: var(--label);
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+}
+
+.legal-table tbody th {
+  color: var(--ink);
+  font-weight: 650;
+}
+
+.legal-table td { color: var(--ink-soft); }
+
+/* Keep the first column clear of the .table-scroll wrapper border. */
+.legal-table th:first-child,
+.legal-table td:first-child {
+  padding-left: 14px;
+}
+
+.docs-footer nav {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px 18px;
+}
+
+@media (max-width: 800px) {
+  /* styles.css repositions the seal into the hero copy's corner below
+     800px; on the legal pages it overflows the 390px viewport and sits
+     behind the intro text — drop it entirely. */
+  .docs-hero-seal {
+    display: none;
+  }
+
+  .docs-topbar-inner {
+    flex-wrap: wrap;
+    gap: 6px 16px;
+    padding: 10px 0;
+  }
+
+  .legal-nav {
+    flex-wrap: wrap;
+    gap: 8px 16px;
+  }
+
+  .docs-layout { display: block; }
+
+  .docs-content {
+    max-width: 68ch;
+    margin: 0 auto;
+  }
+
+  .docs-footer {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 8px;
+    padding: 12px 0;
+  }
+
+  .docs-footer nav {
+    justify-content: flex-start;
+  }
+}
+
+@media print {
+  .docs-topbar,
+  .docs-hero-seal,
+  .docs-footer { display: none; }
+
+  html,
+  body,
+  .docs-page { background: #fff; }
+
+  .docs-page h1,
+  .docs-page h2,
+  .docs-page p,
+  .docs-page li,
+  .docs-page th,
+  .docs-page td,
+  .docs-page strong,
+  .docs-page a,
+  .docs-page span,
+  .docs-page code { color: #000; }
+
+  .docs-hero,
+  .docs-section,
+  .table-scroll,
+  .legal-table th,
+  .legal-table td { border-color: #000; }
+
+  .docs-hero {
+    min-height: 0;
+    padding: 0 0 18px;
+  }
+
+  /* Expand external link targets so URLs survive on paper. */
+  a[href^="http"]::after {
+    content: " (" attr(href) ")";
+    font-size: 11px;
+  }
+}

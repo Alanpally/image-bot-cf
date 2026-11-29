@@ -5,8 +5,9 @@
  *   - JPEG：build-time import 的 mozjpeg enc/dec 经 `initCodecsFromModules()` 注入后，
  *     `aggressive: true` 必须产出 q80 有损候选，并且该候选**始终**满足
  *     「严格变小 + 再解码通过」；与无损段剥离候选**竞争取小**。
- *   - PNG：P2 有损尚未落地（pngquant GPL-3 不采纳；wasm-image-optimization 的 PNG 编码
- *     实测是无损），因此 aggressive 与无损同路 —— 断言两者结果一致且仍然只小才替换。
+ *   - PNG：aggressive 走 `encodeLossy`（gifenc 256/128 色量化，§6.1 已落地），有收益的
+ *     档位由 `png-lossy*.test.ts` 覆盖；本文件的 `shot.png` 是低色夹具，量化不比无损更小，
+ *     因此这里断言两者输出一致 —— 钉住「无收益即回退无损」这条兜底。
  *
  * 测试宿主负责构造 `WebAssembly.Module`（src/ 内禁止运行时编译 wasm，§6.2）。
  */
@@ -165,7 +166,7 @@ describe("JPEG aggressive（mozjpeg q80，端到端）", () => {
   }, 60_000);
 });
 
-describe("PNG aggressive（P2 有损未落地：暂与无损同路）", () => {
+describe("PNG aggressive（低色夹具：量化无收益，回退无损）", () => {
   it("aggressive 与无损输出完全一致，且仍然只小才替换", async () => {
     const original = fixtureBytes("shot.png");
 
@@ -175,8 +176,9 @@ describe("PNG aggressive（P2 有损未落地：暂与无损同路）", () => {
       codecs,
     });
 
-    // 当前实现：aggressive 不分流（见 src/optimize/png.ts 头注释）。
-    // P2 落地 PNG 有损后，这条断言应改为「aggressive 严格更小」。
+    // `shot.png` 是低色夹具：256/128 色量化都不比无损重编码更小，
+    // `encodeLossy` 内部已回退为无损字节（src/optimize/png.ts 头注释）。
+    // 有收益的场景见 png-lossy-tiers.test.ts；这里只钉住「不劣化」。
     expect(aggressive.skipped).toBe(lossless.skipped);
     expect(aggressive.optimizedSize).toBe(lossless.optimizedSize);
     expect(aggressive.optimized).toEqual(lossless.optimized);

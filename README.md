@@ -1,6 +1,10 @@
 # image-bot-cf
 
-An [Imgbot](https://github.com/imgbot/Imgbot)-compatible image optimization bot, rebuilt end-to-end on Cloudflare. Install it as a GitHub App: push images to your default branch and it opens — or updates in place — a single `imgbot` pull request with the lighter versions.
+[![Install from GitHub](https://img.shields.io/badge/install-GitHub%20App-2f6f44?logo=github)](https://github.com/apps/image-bot-cf/installations/new)
+
+Install from GitHub — public repositories are free, and no dashboard sign-in is required to start.
+
+An [Imgbot](https://github.com/imgbot/Imgbot)-compatible image optimization bot, rebuilt end-to-end on Cloudflare. Install it as a GitHub App: push images to your default branch and it opens — or updates in place — `imgbot*` pull requests with the lighter versions. Large repositories are split across a few PRs so each one stays inside GitHub's body and payload limits.
 
 Optimized images mean smaller files without sacrificing quality. Lossless compression is the default.
 
@@ -8,10 +12,10 @@ Optimized images mean smaller files without sacrificing quality. Lossless compre
 
 - Watches every installed repository for pushes that touch images or `.imgbotconfig`
 - Optimizes `.png .jpg .jpeg .gif .svg` (case-insensitive) and commits the results
-- Opens a single `[ImgBot] Optimize images` pull request per repository; repeated runs update that PR in place
-- Honors `.imgbotconfig`: `ignoredFiles`, `minKBReduced`, `aggressiveCompression`, `compressWiki`, `schedule`, `prTitle`, `prBody` (with `{optimization_ratio}` / `{optimization_details}` magic tags)
+- Opens `[ImgBot] Optimize images` pull requests — `imgbot`, `imgbot-2`, … — splitting a run that exceeds `maxFilesPerPr` files; repeated runs update the open ones in place
+- Honors `.imgbotconfig`: `ignoredFiles`, `minKBReduced`, `aggressiveCompression`, `compressWiki`, `schedule`, `maxFilesPerPr`, `prTitle`, `prBody` (with `{optimization_ratio}` / `{optimization_details}` magic tags)
 - Optimizes `<repo>.wiki` alongside the repo when `compressWiki: true`
-- Deletes the `imgbot` branch after the PR is merged; aborts politely if a human pushes to the branch
+- Deletes a shard branch once its PR is merged, and closes/deletes shards that no longer carry content (no leftover branches, no duplicate PRs); aborts politely if a human pushes to one of those branches
 - Dashboard (GitHub OAuth) for repo toggles, default-branch override, manual "Request new optimization", and per-repo stats
 
 The contract with every optimization: **only strictly smaller files replace the originals**, and every result is decode-validated first. When in doubt, it keeps your original.
@@ -41,6 +45,7 @@ Place it at the repository root (all fields optional):
   "aggressiveCompression": false,
   "compressWiki": true,
   "minKBReduced": 10,
+  "maxFilesPerPr": 200,
   "prTitle": "chore: compress images",
   "prBody": "Saved {optimization_ratio}\n{optimization_details}"
 }
@@ -50,12 +55,15 @@ Place it at the repository root (all fields optional):
 - `ignoredFiles`: glob patterns (case-insensitive), `*` does not cross `/`
 - `minKBReduced`: minimum total KB saved to open/update a PR (default 10; `0` or `null` = no threshold)
 - `aggressiveCompression`: switch JPEG/PNG/GIF to lossy variants
+- `maxFilesPerPr`: images per pull request (default **200**, clamped to 50–500). A 450-image run with the default opens three PRs (200 / 200 / 50); they can be merged in any order, one at a time
+- `prTitle` / `prBody`: replace the PR title and body wholesale; `{optimization_ratio}` and `{optimization_details}` still expand at runtime — free on every plan
+- Limits per PR: `maxFilesPerPr` images **and** 10 MB of source bytes (every optimized file is strictly smaller than its original, so this bounds the payload). One run opens at most 20 PRs; anything beyond that is **deferred to a later run** rather than squeezed into oversized PRs. Each shard only reports its own files (`*Total` is that shard's total). Images that stay above the 10 MB budget after optimization are delivered through a separate upload path, so those commits are not GitHub-signed (no Verified badge) — they still merge normally. A file that cannot fit in a single PR even alone is reported through `skipped_payload` with the numbers (narrow it with `ignoredFiles` or raise `minKBReduced`)
 
 ## Development
 
 ```bash
 npm install
-npm run typecheck && npm test     # 377 tests
+npm run typecheck && npm test     # vitest: logic, codecs, ingress, workflow wiring
 npm run dev                       # wrangler dev (needs .dev.vars, see .dev.vars.example)
 npm run db:local                  # apply db/schema.sql to local D1
 ```

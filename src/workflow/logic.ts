@@ -5,8 +5,9 @@
  * KB 换算、PR 统计组装。任何 I/O（D1 / R2 / GitHub）都留在 optimize-run.ts。
  */
 
-import type { ImageStat } from "../types";
+import type { ImageStat, SkipReason } from "../types";
 import { MAX_CONTAINER_INPUT_BYTES } from "../container/limits";
+import { DEFAULT_MAX_FILES_PER_PR } from "../config/imgbotconfig";
 import { formatN2, formatPercent } from "../ux/templates";
 
 /** §5.3：`optimize-batch-{chunk}` 的块大小上限（同时受 80/min 内容写入限速约束，§4.2）。 */
@@ -198,6 +199,22 @@ export function tipViolatesGuard(
 }
 
 /**
+ * R9（2026-11-28）：base 是否已过期。
+ *
+ * push 事件的 `base_sha` 来自 payload（`after`）。GitHub 手动 Redeliver 旧事件、或乱序
+ * 投递会让它落后于默认分支当前 head；此时若照常提交，`imgbot` 分支会建在旧树上，PR
+ * 相对新 master 就是一次**回滚**。宁可跳过，交给后到的事件或定时任务。
+ *
+ * 两个 sha 都已知且不相等才算过期；null/空 = 无法判定，不拦截（保守放行）。
+ */
+export function isStaleBase(
+  baseSha: string | null | undefined,
+  headSha: string | null | undefined,
+): boolean {
+  return Boolean(baseSha) && Boolean(headSha) && baseSha !== headSha;
+}
+
+/**
  * 超大图兜底闸门（§6.3）：字节数 ≤40MB 才值得送容器。
  *
  * dispatch 的 15MB 守卫只说明"WASM 跑不动"，不代表"容器能跑"：40MB 是容器侧的硬上限
@@ -209,6 +226,59 @@ export function withinContainerInputCap(
   maxBytes: number = MAX_CONTAINER_INPUT_BYTES,
 ): boolean {
   return byteSize <= maxBytes;
+}
+
+/**
+ * 并发受限的 `map`（保持输入顺序，任一失败即整体失败）。
+ *
+ * 用于 `commit` 步的重放取 blob：每张一次 GitHub 请求，串行会把步骤撑过超时
+ * （真实仓库 640 条重放 = 300s 超时，实测）。并发度由调用方按内存预算选。
+ */
+export async function mapLimit<T, R>(
+  items: readonly T[],
+  limit: number,
+  fn: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  if (!Number.isInteger(limit) || limit < 1) {
+    throw new RangeError(
+      `mapLimit limit must be a positive integer, got ${limit}`,
+    );
+  }
+  const out = new Array<R>(items.length);
+  let next = 0;
+  const workers = Array.from(
+    { length: Math.min(limit, items.length) },
+    async () => {
+      for (;;) {
+        const index = next++;
+        if (index >= items.length) return;
+        out[index] = await fn(items[index], index);
+      }
+    },
+  );
+  await Promise.all(workers);
+  return out;
+}
+
+/**
+ * 单片交付路径（§14.14）：
+ * - `graphql`：`createCommitOnBranch` —— GitHub 自动 PGP 签名，PR 带 Verified 徽章（R1）；
+ * - `rest`：`createBlob` + `createTreeWithShas` + `createCommit` —— 请求体里只有 blob sha，
+ *   内容单独上传，因此**不受 GraphQL envelope 的 10MB 限制**；代价是该 commit 没有 GitHub
+ *   签名（无 Verified 徽章）。专供"压缩后仍 >10MB"的大图，否则这类文件永远送不出去。
+ */
+export type DeliveryRoute = "graphql" | "rest";
+
+/** 按单片载荷选交付路径：能进 GraphQL 安全区就走它，否则走 REST。 */
+export function deliveryRoute(
+  imageCount: number,
+  totalBytes: number,
+  maxCount: number = MAX_PR_IMAGES,
+  maxBytes: number = MAX_PR_TOTAL_BYTES,
+): DeliveryRoute {
+  return withinPrBudget(imageCount, totalBytes, maxCount, maxBytes)
+    ? "graphql"
+    : "rest";
 }
 
 /**
@@ -224,6 +294,309 @@ export function withinPrBudget(
   maxBytes: number = MAX_PR_TOTAL_BYTES,
 ): boolean {
   return imageCount <= maxCount && totalBytes <= maxBytes;
+}
+
+/**
+ * PR 载荷超限的 `runs.error` 文案（D12③）。
+ *
+ * 数字必须进文案：用户看到一个没有数量的“too large”只会来问，看不出该砍多少。
+ * 单测钉住格式；实际收尾态是 `skipped_payload`（配置问题，不计 failed）。
+ */
+export function prPayloadOverflowNote(
+  imageCount: number,
+  totalBytes: number,
+  maxCount: number = MAX_PR_IMAGES,
+  maxBytes: number = MAX_PR_TOTAL_BYTES,
+): string {
+  return (
+    `pr_payload_too_large: ${imageCount} images / ${totalBytes} bytes ` +
+    `exceeds cap (${maxCount} / ${maxBytes}); ` +
+    "narrow it with ignoredFiles or raise minKBReduced"
+  );
+}
+
+/* -------------------------------------------------------------------------- */
+/* §7.3 扫描判定                                                               */
+/* -------------------------------------------------------------------------- */
+
+/** `image_cache` 行（扫描判定只需要这几列）。 */
+export interface CachedRow {
+  path: string;
+  source_hash: string;
+  result_hash: string | null;
+  source_size: number | null;
+  result_size: number | null;
+}
+
+/** 正向行：三列齐全（`classifyScanEntry` 已校验，消费方不必再判空）。 */
+export interface PositiveCachedRow extends CachedRow {
+  result_hash: string;
+  source_size: number;
+  result_size: number;
+}
+
+/** 一条树条目在扫描后的归属。 */
+export type ScanVerdict =
+  /** 从没优化过 → 进 optimize-batch。 */
+  | { kind: "pending" }
+  /** 正向缓存命中：产物在某个 `imgbot*` tip 里，进重放。 */
+  | { kind: "replay"; row: PositiveCachedRow }
+  /** 负向缓存命中（`not_smaller` / `decode_failed`）：确定性结论，跳过。 */
+  | { kind: "negative" }
+  /**
+   * base 里的内容**已经是我们自己的产物**（合并 PR 后的正常状态）：跳过。
+   *
+   * 缓存键是 `(path, source_hash)`，合并后被优化文件在 base 里的 blob sha 从没当过
+   * source → 未命中 → 会被当成"没优化过"整套重压一遍；每轮还可能有几字节收益 →
+   * 冒出一个"只改 1 张图"的 PR。这一判定把这种自产自销挡在入口。
+   */
+  | { kind: "own_artifact" };
+
+/**
+ * 判定一条树条目怎么处理（纯函数，`scan-tree` 步的唯一决策点）。
+ *
+ * 顺序即契约：
+ * 1. `(path, source_hash)` 命中且 `result_hash` 齐全 → 重放；
+ * 2. `(path, source_hash)` 命中且是负向行 → 跳过（确定性"不会更小"）；
+ * 3. 没命中，但 `entrySha` 等于该 path 任一历史 `result_hash` → 自己的产物，跳过；
+ * 4. 其余 → 交给 optimize-batch。
+ */
+export function classifyScanEntry(
+  entrySha: string,
+  sourceRow: CachedRow | undefined,
+  ownArtifacts: ReadonlySet<string> | undefined,
+): ScanVerdict {
+  if (sourceRow) {
+    if (
+      sourceRow.result_hash !== null &&
+      sourceRow.source_size !== null &&
+      sourceRow.result_size !== null
+    ) {
+      return {
+        kind: "replay",
+        row: {
+          ...sourceRow,
+          result_hash: sourceRow.result_hash,
+          source_size: sourceRow.source_size,
+          result_size: sourceRow.result_size,
+        },
+      };
+    }
+    return { kind: "negative" };
+  }
+  if (ownArtifacts?.has(entrySha)) return { kind: "own_artifact" };
+  return { kind: "pending" };
+}
+
+/* -------------------------------------------------------------------------- */
+/* D18/D19：巨仓分批 PR 的切片                                                 */
+/* -------------------------------------------------------------------------- */
+
+/** 单 PR 正文的字符预算：给 GitHub 的 65,536 留约 8% 余量（§14.2）。 */
+export const PR_BODY_CHAR_BUDGET = 60_000;
+
+/** 明细表每行的固定开销（实测 ≈39 字符，见 tests/pr-body-size.test.ts）。 */
+export const PR_ROW_OVERHEAD_CHARS = 40;
+
+/** 正文里的非表格开销（标题、比例行、details 头尾、页脚）——保守估计。 */
+export const PR_BODY_FIXED_CHARS = 400;
+
+/** 单轮最多开几个 PR（成本护栏，配置不能突破）。 */
+export const MAX_PR_SHARDS = 20;
+
+/**
+ * 单片的**源字节**预算（默认 = 产物预算 {@link MAX_PR_TOTAL_BYTES}）。
+ *
+ * 为什么可以用源字节当闸门：契约是"严格变小才替换"（`dispatch` 只接受
+ * `candidate.length < originalSize`），所以 **产物字节 < 源字节** 恒成立，源字节之和是
+ * 产物之和的安全上界——按它切片永远不会在提交时才发现超预算。
+ *
+ * 代价是保守：照片通常压缩 5–10 倍，10MB 源预算只装得下 1–2 张。
+ */
+export const PR_SOURCE_BYTES_BUDGET = MAX_PR_TOTAL_BYTES;
+
+/** 估算某组文件渲染出的 PR 正文字符数（只算明细表，用于切片预检）。 */
+export function estimatePrBodyChars(paths: readonly string[]): number {
+  return paths.reduce(
+    (sum, path) => sum + path.length + PR_ROW_OVERHEAD_CHARS,
+    PR_BODY_FIXED_CHARS,
+  );
+}
+
+/** 切片输入的最小形状：路径 + 源字节（后者缺省按 0，兼容只关心张数的旧调用）。 */
+export interface ShardItem {
+  path: string;
+  beforeBytes?: number;
+}
+
+export interface ShardOptions {
+  /** 每片最大文件数（来自 `.imgbotconfig` 的 `maxFilesPerPr`，已夹到 [50,500]）。 */
+  maxFilesPerPr?: number;
+  /** 正文预算（默认 {@link PR_BODY_CHAR_BUDGET}）。 */
+  bodyBudgetChars?: number;
+  /** 片数硬顶（默认 {@link MAX_PR_SHARDS}）：超出部分**延后到下一轮**，不放大片。 */
+  maxShards?: number;
+  /** 每片源字节预算（默认 {@link PR_SOURCE_BYTES_BUDGET}）。 */
+  maxBytesPerPr?: number;
+}
+
+/** D18：分片分支名。第 0 片沿用 `imgbot`（兼容契约），之后 `imgbot-2`、`imgbot-3`… */
+export function shardBranch(index: number): string {
+  return index === 0 ? "imgbot" : `imgbot-${index + 1}`;
+}
+
+/** 是否是我们的分片分支（`imgbot` 或 `imgbot-<n>`）。 */
+export function isShardBranch(name: string): boolean {
+  return /^imgbot(-\d+)?$/.test(name);
+}
+
+export interface ShardPlan<T> {
+  /** 该片对应的分支名（`imgbot`、`imgbot-2`…）。 */
+  branch: string;
+  items: T[];
+}
+
+/** 切片 + 分配分支名（顺序即片号，路径序由 {@link shardForPullRequests} 保证）。 */
+export function planPrShards<T extends ShardItem>(
+  items: readonly T[],
+  maxFilesPerPr: number,
+  options: Omit<ShardOptions, "maxFilesPerPr"> = {},
+): ShardPlan<T>[] {
+  return shardForPullRequests(items, { ...options, maxFilesPerPr }).map(
+    (items, index) => ({ branch: shardBranch(index), items }),
+  );
+}
+
+/**
+ * 把待提交的文件切成若干 PR 片（D18 / §14.12）。
+ *
+ * 规则（顺序即契约）：
+ * 1. **先按路径字典序排序**——切片的稳定性依赖它，否则同一批文件会跨轮换片；
+ * 2. 每片同时受三个上限约束，任一会被突破就收口：
+ *    `maxFilesPerPr` 张、`maxBytesPerPr` 源字节、`bodyBudgetChars` 正文字符；
+ * 3. 单片一张都装不下的例外（单张 > 字节预算）：**独占一片**，不丢文件、不死循环——
+ *    提交时的预算检查仍会拦它（那时给出准确的超限文案）；
+ * 4. 空输入 → `[]`（不开 PR）；单片能装下 → 单元素数组（与旧行为一致）。
+ *
+ * 注意：这里**不做片数硬顶**。硬顶改成"超出部分延后到下一轮"（见 {@link planWave}），
+ * 因为把每片放大到 `ceil(n / maxShards)` 会直接突破字节预算——正是大图仓送不出去的原因。
+ */
+export function shardForPullRequests<T extends ShardItem>(
+  items: readonly T[],
+  options: ShardOptions = {},
+): T[][] {
+  if (items.length === 0) return [];
+
+  const requested = Math.max(
+    1,
+    options.maxFilesPerPr ?? DEFAULT_MAX_FILES_PER_PR,
+  );
+  const budget = options.bodyBudgetChars ?? PR_BODY_CHAR_BUDGET;
+  const byteBudget = options.maxBytesPerPr ?? PR_SOURCE_BYTES_BUDGET;
+
+  const sorted = [...items].sort((a, b) =>
+    a.path < b.path ? -1 : a.path > b.path ? 1 : 0,
+  );
+
+  const shards: T[][] = [];
+  let current: T[] = [];
+  let chars = PR_BODY_FIXED_CHARS;
+  let bytes = 0;
+
+  for (const item of sorted) {
+    const cost = item.path.length + PR_ROW_OVERHEAD_CHARS;
+    const size = item.beforeBytes ?? 0;
+    const overCount = current.length + 1 > requested;
+    const overChars = chars + cost > budget;
+    const overBytes = bytes + size > byteBudget;
+    if (current.length > 0 && (overCount || overChars || overBytes)) {
+      shards.push(current);
+      current = [];
+      chars = PR_BODY_FIXED_CHARS;
+      bytes = 0;
+    }
+    current.push(item);
+    chars += cost;
+    bytes += size;
+  }
+  if (current.length > 0) shards.push(current);
+  return shards;
+}
+
+export interface WavePlan<T> {
+  /** 本轮要做的片（≤ `maxShards`，分支名已分配）。 */
+  shards: ShardPlan<T>[];
+  /** 本轮不做的条目（按路径序，留到下一轮；**不要**在扫描阶段优化它们）。 */
+  deferred: T[];
+  /** 本轮不做的片数（诊断用）。 */
+  deferredShards: number;
+}
+
+/**
+ * 规划**一轮**的交付（§14.12 多轮交付）。
+ *
+ * 为什么在扫描前就切：优化是最贵的一步。先按三个上限切好、只优化本轮能交付的那几片，
+ * 剩下的留到下一轮（下一轮自然会看到它们还是"未优化"的候选），避免"优化完再丢弃"。
+ *
+ * 片数硬顶 `maxShards` 的含义也随之改变：**不是**把片放大（那会超字节预算），
+ * 而是把超出的片延后。调用方应把 `deferred` 计入本轮诊断（`runs` 之外的日志/仪表盘）。
+ */
+export function planWave<T extends ShardItem>(
+  items: readonly T[],
+  maxFilesPerPr: number,
+  options: Omit<ShardOptions, "maxFilesPerPr"> = {},
+): WavePlan<T> {
+  const limit = Math.max(1, options.maxShards ?? MAX_PR_SHARDS);
+  const all = planPrShards(items, maxFilesPerPr, options);
+  const shards = all.slice(0, limit);
+  const rest = all.slice(limit);
+  return {
+    shards,
+    deferred: rest.flatMap((shard) => shard.items),
+    deferredShards: rest.length,
+  };
+}
+
+/**
+ * 提交阶段的片数兜底（§14.12）：超出 `limit` 的尾部片按"可丢弃"逐片延后。
+ *
+ * `isDroppable` 用于保护重放：重放内容属于已经开着的 PR，不能因为片数超限就丢掉，
+ * 所以遇到含不可丢弃条目的尾部片就停手（宁可多开一两片），返回的 `shards` 也可能仍 > limit。
+ */
+export function trimShards<T>(
+  shards: readonly ShardPlan<T>[],
+  limit: number,
+  isDroppable: (item: T) => boolean,
+): { shards: ShardPlan<T>[]; deferred: T[] } {
+  const cut = Math.max(0, limit);
+  const head = shards.slice(0, cut);
+  const deferred: T[] = [];
+  const keptFromTail: ShardPlan<T>[] = [];
+  for (const shard of shards.slice(cut)) {
+    // 只推迟"整个片都能重做"的片；含重放的片属于已开着的 PR，留着（宁可多开一片）。
+    if (shard.items.every(isDroppable)) deferred.push(...shard.items);
+    else keptFromTail.push(shard);
+  }
+  return { shards: [...head, ...keptFromTail], deferred };
+}
+
+/**
+ * 是否把这次跳过写入负向缓存（"确定性不会再变小"）。
+ *
+ * 判据的核心是**这个结论还会不会变**：
+ * - `not_smaller` / `decode_failed`：确定性结论，缓存（否则每轮重试，白烧 CPU）；
+ * - `too_large` 且容器给出了 `error:not_smaller`：容器原生工具链也压不动 → 同样是确定性结论，
+ *   必须缓存（真仓实测：8 张 UHD 图因此每轮被重新送去容器）；
+ * - `too_large` 其它情况（容器未配置/超时/5xx）：环境相关，**不缓存**，下一轮重试；
+ * - `unsupported`：格式支持会演进，不缓存。
+ */
+export function isDefinitiveSkip(
+  reason: SkipReason,
+  containerTool?: string,
+): boolean {
+  if (reason === "not_smaller" || reason === "decode_failed") return true;
+  if (reason === "too_large") return containerTool === "error:not_smaller";
+  return false;
 }
 
 /**
@@ -285,5 +658,38 @@ export function splitCommitMessage(message: string): {
   return {
     headline: message.slice(0, idx),
     body: message.slice(idx + 1).replace(/^\n+|\n+$/g, ""),
+  };
+}
+
+/* -------------------------------------------------------------------------- */
+/* D18 P3：分片分支对账                                                        */
+/* -------------------------------------------------------------------------- */
+
+export interface ShardReconcilePlan {
+  /** 本轮计划内、要保留的分支。 */
+  keep: string[];
+  /** 仓库里多出来的旧分片分支：关 PR + 删分支。 */
+  remove: string[];
+}
+
+/**
+ * 分片分支对账（D18 P3 · 方案 A）。
+ *
+ * 不去猜“刚才合并了哪一片”（squash 合并会把分支历史拍平，事件里也没有分支名），
+ * 而是每轮拿仓库现状和本轮计划对一遍：
+ *   - 计划内 → 保留；
+ *   - 计划外 → 关 PR + 删分支（这一片已经没有内容了）。
+ *
+ * 幂等：事件丢失、用户手动关 PR、部署期间漏事件，下一轮都会收敛。
+ * 只会处理 `imgbot` / `imgbot-<n>`，其它分支一律不碰。
+ */
+export function planShardReconcile(
+  existing: readonly string[],
+  planned: readonly string[],
+): ShardReconcilePlan {
+  const shardBranches = existing.filter(isShardBranch);
+  return {
+    keep: shardBranches.filter((branch) => planned.includes(branch)),
+    remove: shardBranches.filter((branch) => !planned.includes(branch)),
   };
 }

@@ -879,7 +879,7 @@ function envWithAppKey(env: Env): Env {
   } as Env;
 }
 
-describe("handleWebhook 合并删分支", () => {
+describe("handleWebhook 合并后清理（D18 P3）", () => {
   it("web 合并 → 202 且 waitUntil 删除 refs/heads/imgbot", async () => {
     const { env, sent } = createHarness();
     const calls = stubGithubFetch(204);
@@ -895,54 +895,10 @@ describe("handleWebhook 合并删分支", () => {
     );
 
     expect(response.status).toBe(202);
-    // 合并 push 没有触碰图片 → 不入队，但删分支必须在后台发生。
+    // 合并 push 没有触碰图片 → 不入队；也不再直接删分支（交给分片对账）。
     expect(sent).toHaveLength(0);
-    expect(tasks).toHaveLength(1);
-    await Promise.all(tasks);
-
-    const deletes = calls.filter((call) => call.method === "DELETE");
-    expect(deletes).toHaveLength(1);
-    expect(deletes[0]!.url).toBe(
-      "https://api.github.com/repos/acme/site/git/refs/heads/imgbot",
-    );
-  });
-
-  it("删除返回 404（分支已不存在）→ 静默，不抛错", async () => {
-    const { env } = createHarness();
-    stubGithubFetch(404);
-    const { ctx, tasks } = createCtx();
-
-    const response = await handleWebhook(
-      await hookRequest(webMergePush([SQUASH_COMMIT]), {
-        event: "push",
-        delivery: "d-merge-404",
-      }),
-      envWithAppKey(env),
-      ctx,
-    );
-
-    expect(response.status).toBe(202);
-    await expect(Promise.all(tasks)).resolves.toBeDefined();
-  });
-
-  it("删除失败（500）不影响主流程：仍 202", async () => {
-    const { env } = createHarness();
-    stubGithubFetch(500);
-    const { ctx, tasks } = createCtx();
-    const spy = vi.spyOn(console, "error").mockImplementation(() => {});
-
-    const response = await handleWebhook(
-      await hookRequest(webMergePush([SQUASH_COMMIT]), {
-        event: "push",
-        delivery: "d-merge-500",
-      }),
-      envWithAppKey(env),
-      ctx,
-    );
-
-    expect(response.status).toBe(202);
-    await expect(Promise.all(tasks)).resolves.toBeDefined();
-    spy.mockRestore();
+    expect(tasks).toHaveLength(0);
+    expect(calls).toHaveLength(0);
   });
 
   it("非合并 push → 不注册删分支任务，也不发 GitHub 请求", async () => {

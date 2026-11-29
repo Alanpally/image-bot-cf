@@ -1,0 +1,402 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="theme-color" content="#f2eee4" />
+    <meta
+      name="description"
+      content="How Image-Bot-CF collects, uses, and retains data."
+    />
+    <title>Privacy policy — ImageBot</title>
+    <link rel="stylesheet" href="/styles.css" />
+    <link rel="stylesheet" href="/legal.css" />
+  </head>
+  <body>
+    <div class="docs-page">
+      <header class="docs-topbar">
+        <div class="docs-topbar-inner">
+          <a class="brand-lockup" href="/" aria-label="ImageBot home">
+            <span class="brand-mark" aria-hidden="true">i</span>
+            <span>ImageBot</span>
+          </a>
+          <nav class="legal-nav" aria-label="Site">
+            <a class="docs-home-link" href="/"
+              >Back to dashboard <span aria-hidden="true">↗</span></a
+            >
+            <a class="docs-home-link" href="/docs/">Documentation</a>
+            <a class="docs-home-link" href="/privacy.html" aria-current="page"
+              >Privacy</a
+            >
+            <a class="docs-home-link" href="/terms.html">Terms</a>
+          </nav>
+        </div>
+      </header>
+
+      <main>
+        <section class="docs-hero" aria-labelledby="privacy-title">
+          <div class="docs-hero-copy">
+            <h1 id="privacy-title">Privacy policy</h1>
+            <p class="docs-intro">Effective date: 2026-11-18</p>
+          </div>
+          <div class="docs-hero-seal" aria-hidden="true">
+            <span></span>
+            <i></i>
+          </div>
+        </section>
+
+        <div class="docs-layout">
+          <article class="docs-content">
+            <p class="docs-lead">
+              Image-Bot-CF ("the App") is a GitHub App that compresses images in
+              your repositories and opens pull requests with the optimized
+              files. This policy explains what information the App collects, how
+              it is used, how long it is kept, and what choices you have. It
+              applies to the GitHub App, its webhooks, and the dashboard at
+              https://imgbot.alanpally.com.
+            </p>
+
+            <section
+              class="docs-section"
+              id="information-we-collect"
+              aria-labelledby="collect-title"
+            >
+              <div class="docs-section-heading">
+                <span class="docs-section-index" aria-hidden="true">01</span>
+                <h2 id="collect-title">Information we collect</h2>
+              </div>
+              <p>
+                <strong>GitHub identity (dashboard sign-in only).</strong> When
+                you sign in to the dashboard, we authenticate through GitHub
+                OAuth and receive only your GitHub <strong>username</strong> and
+                numeric <strong>account ID</strong>. We request no OAuth scopes
+                beyond this basic identity. We do not receive your email
+                address, profile details, or private account data through this
+                flow.
+              </p>
+              <p>
+                <strong>Installation and repository metadata.</strong> When you
+                install the App, we record the installation ID, the owning
+                account's login and type (User or Organization), the names of
+                the repositories you enable, their default branches, and
+                per-repository configuration you set (such as a custom default
+                branch or skip rules).
+              </p>
+              <p>
+                <strong>Run history.</strong> For each optimization run we store
+                its trigger, state, timestamps, the number of images processed,
+                before/after byte totals, related pull request numbers and their
+                state, and error messages when a run fails.
+              </p>
+              <p>
+                <strong>Image content (transient).</strong> To do its job the
+                App downloads image files from the repositories it is installed
+                on and processes them in memory. While a run is in progress,
+                optimized candidates may be staged temporarily in Cloudflare R2
+                storage and are deleted when the run completes. We do not keep
+                your image files long-term; we retain only cryptographic hashes
+                and file sizes (used to skip unchanged images) in the
+                optimization cache.
+              </p>
+              <p>
+                <strong>Marketplace purchase events.</strong> If the App is
+                installed through GitHub Marketplace, GitHub sends us purchase
+                state changes (new purchase, upgrade, downgrade, cancellation).
+                We store the account ID, account login, plan name, and current
+                state so the App can apply plan limits.
+              </p>
+              <p>
+                <strong>Webhook delivery records.</strong> We keep webhook
+                delivery IDs and event types for operational tracing. We do not
+                store webhook payload bodies beyond what is needed to process
+                the events described above.
+              </p>
+              <p>
+                <strong>Session data.</strong> Dashboard sessions use an opaque
+                session cookie (<code>ib_session</code>) that contains only a
+                random session ID. GitHub access and refresh tokens are stored
+                server-side only (AES-256-GCM encrypted when an encryption key
+                is configured) and are never placed in cookies or exposed to the
+                browser.
+              </p>
+              <p>
+                <strong>Server logs.</strong> Like any web service, our hosting
+                platform (Cloudflare) records standard operational logs such as
+                request timestamps and error traces, used for debugging and
+                abuse prevention.
+              </p>
+            </section>
+
+            <section
+              class="docs-section"
+              id="how-we-use-information"
+              aria-labelledby="use-title"
+            >
+              <div class="docs-section-heading">
+                <span class="docs-section-index" aria-hidden="true">02</span>
+                <h2 id="use-title">How we use information</h2>
+              </div>
+              <p>
+                We use the information solely to operate and improve the App: to
+                detect image changes, compress images, open pull requests in
+                your repositories, display run history in the dashboard, enforce
+                plan limits, prevent abuse, and debug failures. We do not use
+                your repository content for advertising, analytics, or to train
+                machine learning models.
+              </p>
+            </section>
+
+            <section
+              class="docs-section"
+              id="retention"
+              aria-labelledby="retention-title"
+            >
+              <div class="docs-section-heading">
+                <span class="docs-section-index" aria-hidden="true">03</span>
+                <h2 id="retention-title">Retention</h2>
+              </div>
+              <p>
+                The table below summarizes how long each category of data is
+                kept.
+              </p>
+              <div class="table-scroll">
+                <table class="legal-table">
+                  <caption class="visually-hidden">
+                    How long each category of data is kept
+                  </caption>
+                  <thead>
+                    <tr>
+                      <th scope="col">Data</th>
+                      <th scope="col">Retention</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr>
+                      <th scope="row">Staged image files (R2)</th>
+                      <td>Deleted when the run completes</td>
+                    </tr>
+                    <tr>
+                      <th scope="row">Dashboard sessions and tokens</th>
+                      <td>
+                        7 days (deleted automatically on expiry; also removed on
+                        sign-out)
+                      </td>
+                    </tr>
+                    <tr>
+                      <th scope="row">Webhook delivery records</th>
+                      <td>30 days</td>
+                    </tr>
+                    <tr>
+                      <th scope="row">Debug/error captures</th>
+                      <td>90 days</td>
+                    </tr>
+                    <tr>
+                      <th scope="row">
+                        Image optimization cache (hashes and sizes)
+                      </th>
+                      <td>180 days</td>
+                    </tr>
+                    <tr>
+                      <th scope="row">Run history and pull request metadata</th>
+                      <td>365 days</td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+              <p>
+                Installation and repository configuration is kept until you
+                uninstall the App or delete the data on request (see below).
+              </p>
+            </section>
+
+            <section
+              class="docs-section"
+              id="sharing"
+              aria-labelledby="sharing-title"
+            >
+              <div class="docs-section-heading">
+                <span class="docs-section-index" aria-hidden="true">04</span>
+                <h2 id="sharing-title">Sharing</h2>
+              </div>
+              <p>
+                We do not sell or rent your information, and we do not share it
+                with third-party advertisers or analytics providers. Data is
+                processed by:
+              </p>
+              <ul>
+                <li>
+                  <strong>GitHub</strong> — as the platform the App integrates
+                  with; your images are read from and written back to GitHub
+                  repositories you control.
+                </li>
+                <li>
+                  <strong>Cloudflare</strong> — as the infrastructure provider
+                  that hosts the service (compute, D1 database, and transient
+                  object storage).
+                </li>
+              </ul>
+              <p>
+                Each processes data under its own terms of service and privacy
+                policy.
+              </p>
+            </section>
+
+            <section
+              class="docs-section"
+              id="cookies"
+              aria-labelledby="cookies-title"
+            >
+              <div class="docs-section-heading">
+                <span class="docs-section-index" aria-hidden="true">05</span>
+                <h2 id="cookies-title">Cookies</h2>
+              </div>
+              <p>
+                The dashboard uses only two cookies: the session cookie (
+                <code>ib_session</code>) and a short-lived OAuth anti-forgery
+                cookie (<code>ib_oauth_state</code>, expires within 30 minutes).
+                Both are <code>HttpOnly</code>, <code>Secure</code>, and
+                <code>SameSite=Lax</code>. We set no tracking or advertising
+                cookies.
+              </p>
+            </section>
+
+            <section
+              class="docs-section"
+              id="security"
+              aria-labelledby="security-title"
+            >
+              <div class="docs-section-heading">
+                <span class="docs-section-index" aria-hidden="true">06</span>
+                <h2 id="security-title">Security</h2>
+              </div>
+              <p>
+                All traffic is over HTTPS. GitHub access tokens are stored
+                server-side and encrypted at rest when an encryption key is
+                configured; the App uses least-privilege OAuth (basic identity
+                only for the dashboard) and per-install GitHub App tokens scoped
+                to the repositories you select. No system is perfectly secure,
+                but we follow current best practices and review access
+                regularly.
+              </p>
+            </section>
+
+            <section
+              class="docs-section"
+              id="your-choices-and-rights"
+              aria-labelledby="choices-title"
+            >
+              <div class="docs-section-heading">
+                <span class="docs-section-index" aria-hidden="true">07</span>
+                <h2 id="choices-title">Your choices and rights</h2>
+              </div>
+              <ul>
+                <li>
+                  <strong>Uninstall the App</strong> at any time from your
+                  GitHub settings. This stops all further access to your
+                  repositories.
+                </li>
+                <li>
+                  <strong>Sign out of the dashboard</strong> deletes your
+                  session and tokens immediately.
+                </li>
+                <li>
+                  <strong
+                    >Request access to, correction of, or deletion of</strong
+                  >
+                  the data we hold about you or your account (installation
+                  records, run history, sessions), and we will comply within a
+                  reasonable period.
+                </li>
+                <li>
+                  Your repository's images remain yours at all times; the App
+                  only proposes changes to them through pull requests you can
+                  accept or reject.
+                </li>
+              </ul>
+              <p>
+                To exercise any of these rights, contact us using the channel
+                below.
+              </p>
+            </section>
+
+            <section
+              class="docs-section"
+              id="childrens-privacy"
+              aria-labelledby="children-title"
+            >
+              <div class="docs-section-heading">
+                <span class="docs-section-index" aria-hidden="true">08</span>
+                <h2 id="children-title">Children's privacy</h2>
+              </div>
+              <p>
+                The App is not directed at children under 16, and we do not
+                knowingly collect personal information from them.
+              </p>
+            </section>
+
+            <section
+              class="docs-section"
+              id="changes-to-this-policy"
+              aria-labelledby="changes-title"
+            >
+              <div class="docs-section-heading">
+                <span class="docs-section-index" aria-hidden="true">09</span>
+                <h2 id="changes-title">Changes to this policy</h2>
+              </div>
+              <p>
+                We may update this policy as the service evolves. Material
+                changes will be reflected with a new effective date on this
+                page. Continued use of the App after changes take effect
+                constitutes acceptance of the revised policy.
+              </p>
+            </section>
+
+            <section
+              class="docs-section"
+              id="contact"
+              aria-labelledby="contact-title"
+            >
+              <div class="docs-section-heading">
+                <span class="docs-section-index" aria-hidden="true">10</span>
+                <h2 id="contact-title">Contact</h2>
+              </div>
+              <ul>
+                <li>
+                  Support and privacy requests:
+                  <a
+                    href="https://github.com/AlanVane/image-bot-cf/issues"
+                    rel="noopener"
+                    >https://github.com/AlanVane/image-bot-cf/issues</a
+                  >
+                </li>
+                <li>
+                  Security vulnerabilities: please report privately as described
+                  in
+                  <a
+                    href="https://github.com/AlanVane/image-bot-cf/blob/main/SECURITY.md"
+                    rel="noopener"
+                    >SECURITY.md</a
+                  >.
+                </li>
+              </ul>
+            </section>
+          </article>
+        </div>
+      </main>
+
+      <footer class="docs-footer">
+        <span>Image-Bot-CF · Effective date: 2026-11-18</span>
+        <nav aria-label="Footer">
+          <a href="/privacy.html">Privacy</a>
+          <a href="/terms.html">Terms</a>
+          <a href="/docs/">Documentation</a>
+          <a
+            href="https://github.com/AlanVane/image-bot-cf/issues"
+            rel="noopener"
+            >GitHub issues</a
+          >
+        </nav>
+      </footer>
+    </div>
+  </body>
+</html>

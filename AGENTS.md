@@ -7,11 +7,12 @@ Imgbot（GitHub 图片优化机器人）在 Cloudflare 上的完整重建：GitH
 ## 校验与部署
 
 ```bash
-npm run typecheck && npm test     # 完成判据：两者零错（329 tests）
+npm run typecheck && npm test     # 完成判据：两者零错（别写死数量，以输出为准）
 npx wrangler deploy               # 同时构建 container/ 的 Docker 镜像（首次较慢）
 ```
 
 - GitHub App 本地凭据在 `.dev.vars`（照 `.dev.vars.example` 填；PKCS#1 原样粘贴即可）。远端 secrets 用 `npx wrangler secret put`。
+- **本机 Docker 解析不了外网 DNS**（容器里 `Temporary failure resolving 'deb.debian.org'`，镜像构建的 `apt-get` 必失败）。部署时加 `WRANGLER_CI_OVERRIDE_NETWORK_MODE_HOST=1`，让 `docker build --network host` 借用宿主的 `127.0.0.1` 解析器。
 - 部署后立刻触发的 run 会踩**旧版本**（Workflow 实例在创建时钉住版本）：等 ~1 分钟再触发，或直接重触发一次。
 
 ## 真仓验证（e2e 仪式）
@@ -19,7 +20,14 @@ npx wrangler deploy               # 同时构建 container/ 的 Docker 镜像（
 推送一个带随机标记的 `.imgbotconfig` 变更即触发 run（**空 diff 提交会被正确过滤**，这是幂等设计，不是 bug）：
 
 ```bash
-node /tmp/opencode/trigger-real.mjs   # 或项目内等价脚本
+node scripts/trigger-real.mjs --dry-run   # 只读预览：将写入的 commit 与配置内容
+node scripts/trigger-real.mjs             # 真提交（默认测试仓 AlanVane/org-notes）
+```
+
+webhook 侧混沌（重复投递 / 伪造签名，会触发真实 run）：
+
+```bash
+node scripts/chaos-webhook.mjs   # CHAOS_REPO / CHAOS_INSTALLATION_ID 可覆盖目标
 ```
 
 | 观察点                        | 命令                                                                                                                                                |

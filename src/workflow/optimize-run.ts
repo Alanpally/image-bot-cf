@@ -59,18 +59,29 @@ import {
   createCommitMessage,
   createPrBody,
   createPrTitle,
+  prTemplateSettings,
 } from "../ux/templates";
 import { getCodecSet } from "./codecs-boot";
 import { checkPrivateQuota } from "./private-quota";
+import { resolveReplays, scanShardTips } from "./replay-plan";
 import {
   BATCH_SIZE,
-  MAX_PR_IMAGES,
-  MAX_PR_TOTAL_BYTES,
+  MAX_PR_SHARDS,
+  PR_SOURCE_BYTES_BUDGET,
+  classifyScanEntry,
   sha256Hex,
   splitCommitMessage,
   buildImageStats,
   bytesToKb,
   chunk,
+  deliveryRoute,
+  isDefinitiveSkip,
+  isStaleBase,
+  mapLimit,
+  planWave,
+  trimShards,
+  planPrShards,
+  planShardReconcile,
   shouldAbortForTruncatedReplays,
   shouldSkipDisabled,
   splitOwnerRepo,
@@ -80,6 +91,7 @@ import {
   tipViolatesGuard,
   withinContainerInputCap,
   withinPrBudget,
+  type CachedRow,
   type OptimizedImage,
 } from "./logic";
 
@@ -104,6 +116,11 @@ const IMAGE_PATH_PATTERN = /\.(png|jpe?g|gif|svg)$/i;
 const MAX_SCAN_ENTRIES = 2000;
 /** D1 `runs.error` 截断长度（避免把整页 HTML 写进库）。 */
 const MAX_ERROR_LENGTH = 500;
+/**
+ * 重放取 blob 的并发度（`commit` 步）。每张一次 GitHub 请求；串行时 200 张/片 ≈ 1 分钟，
+ * 640 条重放会把 5 分钟步骤超时撑爆（真实仓库实测）。内存上界 = 单片 10MB 预算。
+ */
+const REPLAY_FETCH_CONCURRENCY = 8;
 
 const STEP_CONFIG = {
   initRun: {
@@ -126,7 +143,8 @@ const STEP_CONFIG = {
   },
   commit: {
     retries: { limit: 3, delay: "1 minute", backoff: "exponential" },
-    timeout: "5 minutes",
+    // 多片时这一步要为每片取重放 blob + 提交 + 回填缓存；5 分钟在 20 片规模下不够。
+    timeout: "10 minutes",
   },
   openPr: {
     retries: { limit: 3, delay: "1 minute", backoff: "exponential" },
@@ -209,10 +227,16 @@ interface ScanResult {
   batches: TreeBlob[][];
   /** 参与扫描的图片数（忽略规则过滤后）。 */
   imagesTotal: number;
-  /** 命中 `image_cache` 而跳过的数量（§7.3，含正负向）。 */
+  /** 跳过扫描的数量（缓存命中含正负向 + 已是自己的产物）。 */
   cachedSkipped: number;
   /** 正向缓存命中（已优化且已提交）的统计，进 commit/open-pr 的全量口径。 */
   replayed: ReplayStat[];
+  /** base 里的内容已经是我们自己的产物（合并后）而跳过的数量（§7.3/§14.11）。 */
+  ownArtifactsSkipped: number;
+  /** 本轮不做、留到下一轮的图片数（§14.12 多轮交付）。 */
+  deferred: number;
+  /** 被推迟的片数（诊断用）。 */
+  deferredShards: number;
 }
 
 interface SkippedImage {
@@ -239,10 +263,26 @@ interface CommitResult {
     | "committed"
     | "skipped_nochange"
     | "skipped_threshold"
+    /** R9：base 落后于默认分支 head（乱序/重投旧事件），拒绝提交。 */
+    | "skipped_guard"
+    /** 单 PR 载荷超预算（>500 图或 >10MB）：用户配置问题，不计 failed。 */
+    | "skipped_payload"
     | "aborted"
     /** 显式失败（负载超预算 / 截断树丢重放）：已 `patchRun` failed，不再抛错重试。 */
     | "failed";
   commitSha?: string;
+  /** D18：多片时每片的产出（单片时为空，沿用旧字段）。 */
+  shards?: CommittedShard[];
+  /** 临时诊断：分片/重放计数（出现在 Workflow 步骤输出里，不落库）。 */
+  debug?: Record<string, number | string[]>;
+}
+
+/** D18：一片的提交结果。 */
+interface CommittedShard {
+  branch: string;
+  commitSha: string;
+  images: OptimizedImage[];
+  replays: ReplayStat[];
 }
 
 /* -------------------------------------------------------------------------- */
@@ -340,6 +380,133 @@ class RepoDisabledSignal extends Error {
     super(reason);
     this.name = "RepoDisabledSignal";
   }
+}
+
+/* -------------------------------------------------------------------------- */
+/* commit 步的两条交付通道                                                      */
+/* -------------------------------------------------------------------------- */
+
+/** 正向缓存回填：以新 commit 树里的真实 blob sha 记账（graphql / rest 两条通道共用）。 */
+async function backfillImageCache(args: {
+  env: Env;
+  client: GitDataClient;
+  owner: string;
+  repo: string;
+  installationId: number;
+  repoFullName: string;
+  commitSha: string;
+  images: readonly OptimizedImage[];
+  replays: readonly ReplayStat[];
+}): Promise<void> {
+  const tree = await args.client.getTreeRecursive(
+    args.owner,
+    args.repo,
+    args.commitSha,
+  );
+  const shaByPath = new Map(tree.tree.map((blob) => [blob.path, blob.sha]));
+  const nowIso = new Date().toISOString();
+  // 每条一张一个 D1 语句，串行 200 次 ≈ 数十秒；按批提交（仍按 100 条分组规避单请求上限）。
+  const writes = [
+    ...args.images.map((image) =>
+      args.env.DB.prepare(IMAGE_CACHE_UPSERT).bind(
+        args.installationId,
+        args.repoFullName,
+        image.path,
+        image.sourceSha,
+        shaByPath.get(image.path) ?? image.resultHash,
+        image.beforeBytes,
+        image.afterBytes,
+        nowIso,
+      ),
+    ),
+    ...args.replays.map((r) =>
+      args.env.DB.prepare(IMAGE_CACHE_UPSERT).bind(
+        args.installationId,
+        args.repoFullName,
+        r.path,
+        r.sourceHash,
+        shaByPath.get(r.path) ?? r.resultHash,
+        r.beforeBytes,
+        r.afterBytes,
+        nowIso,
+      ),
+    ),
+  ];
+  for (const group of chunk(writes, 100)) {
+    await args.env.DB.batch(group);
+  }
+}
+
+/**
+ * 走 REST 通道交付一片（§14.14）：blob 单独上传、commit 请求体只带 sha。
+ *
+ * 用途：压缩后仍 >10MB 的大图（GraphQL `createCommitOnBranch` 的 envelope 装不下）。
+ * 代价：该 commit 没有 GitHub 自动签名 → PR 没有 Verified 徽章（R1 的例外，仅大图分片）。
+ * 重放不重传：它们的 blob 已经在仓库里（`blobSha` 直接引用）。
+ */
+async function deliverShardViaRest(args: {
+  client: GitDataClient;
+  env: Env;
+  runId: string;
+  owner: string;
+  repo: string;
+  baseSha: string;
+  branch: string;
+  images: readonly OptimizedImage[];
+  replays: readonly (ReplayStat & { blobSha: string })[];
+  stats: readonly CompressionResult[];
+}): Promise<{ commitSha: string; included: ReplayStat[] }> {
+  const entries: Array<{ path: string; sha: string }> = [];
+  for (const image of args.images) {
+    const staged = await args.env.STAGING.get(
+      stagingKey(args.runId, image.path, "opt"),
+    );
+    if (!staged) {
+      throw new Error(`missing staged result for ${image.path}`);
+    }
+    const bytes = new Uint8Array(await staged.arrayBuffer());
+    entries.push({
+      path: image.path,
+      sha: await args.client.createBlob(args.owner, args.repo, bytes),
+    });
+  }
+  for (const r of args.replays) {
+    entries.push({ path: r.path, sha: r.blobSha });
+  }
+  const baseTreeSha = await args.client.getTreeRootSha(
+    args.owner,
+    args.repo,
+    args.baseSha,
+  );
+  const treeSha = await args.client.createTreeWithShas(
+    args.owner,
+    args.repo,
+    baseTreeSha,
+    entries,
+  );
+  const commitSha = await args.client.createCommit(args.owner, args.repo, {
+    message: createCommitMessage(args.stats),
+    treeSha,
+    parentSha: args.baseSha,
+    author: BOT_AUTHOR,
+  });
+  const branchRef = `heads/${args.branch}`;
+  const created = await args.client.ensureRef(
+    args.owner,
+    args.repo,
+    branchRef,
+    commitSha,
+  );
+  if (!created.created) {
+    await args.client.updateRef(args.owner, args.repo, branchRef, commitSha, {
+      force: true,
+    });
+  }
+  console.log(
+    `[OptimizeRun] ${args.repo}: shard ${args.branch} delivered via REST ` +
+      `(${args.images.length} new + ${args.replays.length} replays, unsigned commit)`,
+  );
+  return { commitSha, included: [...args.replays] };
 }
 
 /* -------------------------------------------------------------------------- */
@@ -673,6 +840,8 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
     let imagesTotal = 0;
     let optimized: OptimizedImage[] = [];
     let commitSha: string | null = null;
+    /** D18 P3：本轮保留的分片分支（对账用）；空 = 本轮没有要留的片。 */
+    let plannedBranches: string[] = [];
     // 确定赋值：load-config 步成功后才有值；失败路径 cleanup 里用 `loaded?.` 安全访问
     let loaded!: LoadConfigResult;
 
@@ -876,45 +1045,90 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
               "FROM image_cache WHERE installation_id = ? AND repo = ?",
           )
             .bind(installationId, params.repo)
-            .all<{
-              path: string;
-              source_hash: string;
-              result_hash: string | null;
-              source_size: number | null;
-              result_size: number | null;
-            }>();
+            .all<CachedRow>();
+          const rows = cached.results ?? [];
           const seen = new Map(
-            (cached.results ?? []).map((row) => [
-              cacheKey(row.path, row.source_hash),
-              row,
-            ]),
+            rows.map((row) => [cacheKey(row.path, row.source_hash), row]),
           );
+          // §7.3 补充：base 里的内容已经是**我们自己的产物**时也该跳过。
+          // 缓存键不含产物 sha，合并 PR 后这些文件从未命中 → 每次合并都把全仓已优化图
+          // 重压一遍（实测 60 张 ≈ 2 分钟的主要开销），个别还能再省几字节 →
+          // 冒出"只改 1 张图"的 PR。判定见 `classifyScanEntry`。
+          const ownArtifacts = new Map<string, Set<string>>();
+          for (const row of rows) {
+            if (row.result_hash === null) continue;
+            const set = ownArtifacts.get(row.path);
+            if (set) set.add(row.result_hash);
+            else ownArtifacts.set(row.path, new Set([row.result_hash]));
+          }
 
           const pending: TreeBlob[] = [];
           const replayed: ReplayStat[] = [];
+          let ownArtifactsSkipped = 0;
           for (const entry of candidates) {
-            const hit = seen.get(cacheKey(entry.path, entry.sha));
-            if (!hit) {
+            const verdict = classifyScanEntry(
+              entry.sha,
+              seen.get(cacheKey(entry.path, entry.sha)),
+              ownArtifacts.get(entry.path),
+            );
+            if (verdict.kind === "pending") {
               pending.push(entry);
               continue;
             }
-            if (
-              hit.result_hash !== null &&
-              hit.source_size !== null &&
-              hit.result_size !== null
-            ) {
-              replayed.push({
-                path: entry.path,
-                sourceHash: hit.source_hash,
-                resultHash: hit.result_hash,
-                beforeBytes: hit.source_size,
-                afterBytes: hit.result_size,
-                beforeKb: bytesToKb(hit.source_size),
-                afterKb: bytesToKb(hit.result_size),
-              });
+            if (verdict.kind === "own_artifact") {
+              ownArtifactsSkipped += 1;
+              continue;
             }
+            if (verdict.kind === "negative") continue;
+            const hit = verdict.row;
+            replayed.push({
+              path: entry.path,
+              sourceHash: hit.source_hash,
+              resultHash: hit.result_hash,
+              beforeBytes: hit.source_size,
+              afterBytes: hit.result_size,
+              beforeKb: bytesToKb(hit.source_size),
+              afterKb: bytesToKb(hit.result_size),
+            });
           }
-          const batches = chunk(pending, BATCH_SIZE);
+          // §14.12 多轮交付：先切好、只优化本轮能交付的那几片。
+          // 重放的产物同样要重传进 PR，所以先从片数预算里扣掉它们占的片。
+          const replayBytes = replayed.reduce(
+            (sum, r) => sum + r.afterBytes,
+            0,
+          );
+          const replayShards =
+            replayBytes > 0
+              ? Math.ceil(replayBytes / PR_SOURCE_BYTES_BUDGET)
+              : 0;
+          const shardBudget = MAX_PR_SHARDS - replayShards;
+          const wave =
+            shardBudget <= 0
+              ? {
+                  // 重放已经占满本轮片数：这一轮只刷新 PR，不做新图。
+                  shards: [],
+                  deferred: pending,
+                  deferredShards: 0,
+                }
+              : planWave(
+                  pending.map((entry) => ({
+                    entry,
+                    path: entry.path,
+                    beforeBytes: entry.size,
+                  })),
+                  loaded.config.maxFilesPerPr,
+                  { maxShards: shardBudget },
+                );
+          const batches = chunk(
+            wave.shards.flatMap((shard) => shard.items.map((i) => i.entry)),
+            BATCH_SIZE,
+          );
+          if (wave.deferred.length > 0) {
+            console.log(
+              `[OptimizeRun] ${params.repo}: wave 1 — ${wave.deferred.length} images ` +
+                `(${wave.deferredShards} shards) deferred to a later run`,
+            );
+          }
 
           await patchRun(env, runId, {
             state: "optimizing",
@@ -926,6 +1140,9 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
             imagesTotal: candidates.length,
             cachedSkipped: candidates.length - pending.length,
             replayed,
+            ownArtifactsSkipped,
+            deferred: wave.deferred.length,
+            deferredShards: wave.deferredShards,
           };
         },
       );
@@ -1014,9 +1231,10 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
                     reason,
                     tool: containerTool,
                   });
-                  // 负向缓存（§7.3）：确定性"不会更小"结论入库，免得每轮重试；
-                  // unsupported 不缓存（格式支持会演进）；too_large 不缓存（环境相关）
-                  if (reason === "not_smaller" || reason === "decode_failed") {
+                  // 负向缓存（§7.3）：确定性"不会更小"结论入库，免得每轮重试。
+                  // 注意：`too_large` 若是容器给出的 `error:not_smaller`，同样是确定性结论——
+                  // 不缓存会让这些大图每轮被重新送去容器（真仓实测 8 张 UHD 图）。
+                  if (isDefinitiveSkip(reason, containerTool)) {
                     await env.DB.prepare(IMAGE_CACHE_UPSERT)
                       .bind(
                         installationId,
@@ -1088,6 +1306,25 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
         STEP_CONFIG.commit,
         async () => {
           await this.heartbeat(runId, installationId, params.repo);
+
+          // R9（2026-11-28）：**过期 base 守卫**。push 的 base_sha 来自 payload；
+          // Redeliver 旧事件或乱序投递会把它钉在旧 commit 上 —— 照常提交会让 imgbot
+          // 分支建在旧树上，PR 相对新 master 就是一次回滚。宁可跳过，交给后到的事件
+          // 或 03:00 的定时任务（判据见 `isStaleBase`）。
+          const { client } = await githubContext(env, installationId);
+          const headNow = await client.getRefCommitSha(
+            owner,
+            repo,
+            loaded.baseRef,
+          );
+          if (isStaleBase(loaded.baseSha, headNow)) {
+            await patchRun(env, runId, {
+              state: "skipped_guard",
+              error: "stale_base",
+            });
+            return { status: "skipped_guard" as const };
+          }
+
           const summary = sumSizes(optimized);
 
           await patchRun(env, runId, {
@@ -1097,8 +1334,10 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
             bytes_after: summary.afterBytes,
           });
 
-          // §5.1：无优化结果 → skipped_nochange（不开 PR，不建分支）
-          if (optimized.length === 0) {
+          // §5.1：既没有新优化、也没有任何重放 → 无事可做。
+          // 注意：**只有重放**的 run 不能在这里返回 —— 待合并 PR 里的内容就是重放，
+          // 提前返回会让分片计划变成空，对账就会把待合并的 PR 当垃圾清掉（D18 P3 实测教训）。
+          if (optimized.length === 0 && scan.replayed.length === 0) {
             return { status: "skipped_nochange" as const };
           }
 
@@ -1125,41 +1364,19 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
           // §2.2：commit message 逐字用模板（含 `*Total` 与 Signed-off-by 原样行，D6）
           const message = createCommitMessage(fullResults);
 
-          const { client } = await githubContext(env, installationId);
-
-          // §2.1 人类改动中止：imgbot 分支 tip 非 bot 所为 → 中止（对照原版守卫）。
-          // 同时确定提交父节点与其树（差分基线）；分支缺失则首建于 base。
-          const oldTipTree = new Map<string, string>();
-          let parentTree: Map<string, string>;
-          let expectedHeadOid: string;
+          // §2.1 人类改动中止：`imgbot*` 任一 tip 非 bot 所为 → 中止（对照原版守卫）。
+          // D18 P3：守卫逐片做，顺带把各片 tip 树抓成快照——重放要跨分片查找（§14.10）。
+          // 这段抽在 `replay-plan.ts` 里，client 可注入，单测用假实现秒级复现。
+          const shardTips = await scanShardTips(client, owner, repo, BOT_NAME);
+          if (shardTips.humanBranch) {
+            await patchRun(env, runId, { state: "aborted_by_human" });
+            return { status: "aborted" as const };
+          }
           // P1(TOCTOU)：守卫时刻的 tip 快照，force 落地前复核用。
-          let guardTipSha: string | null = null;
-          try {
-            const tipSha = await client.getRefCommitSha(
-              owner,
-              repo,
-              IMGBOT_REF,
-            );
-            const tip = await client.getCommitAuthor(owner, repo, tipSha);
-            if (tip.name !== BOT_NAME) {
-              await patchRun(env, runId, { state: "aborted_by_human" });
-              return { status: "aborted" as const };
-            }
-            for (const blob of (
-              await client.getTreeRecursive(owner, repo, tipSha)
-            ).tree) {
-              oldTipTree.set(blob.path, blob.sha);
-            }
-            parentTree = oldTipTree;
-            expectedHeadOid = tipSha;
-            guardTipSha = tipSha;
-          } catch (err) {
-            if (!(err instanceof GithubApiError && err.status === 404)) {
-              throw err;
-            }
+          // 分支缺失 → 首建于 base（此时 tip = base 本身，force 落地的复核基线也随之取 base）。
+          let guardTipSha: string | null = shardTips.imgbotTipSha;
+          if (!guardTipSha) {
             await client.ensureRef(owner, repo, IMGBOT_REF, loaded.baseSha);
-            parentTree = new Map(); // 父 = base，树差分基线即 base 本身
-            expectedHeadOid = loaded.baseSha;
             guardTipSha = loaded.baseSha;
           }
 
@@ -1172,48 +1389,346 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
             loaded.entries.map((e) => [e.path, e.sha]),
           );
 
-          // P1（静默回滚修复）：重放产物只能从旧 imgbot tip 的树里取 blob。
-          // 旧 tip 树被 GitHub 截断（§9-R10）时，部分重放会找不到 oldSha 被丢弃，
+          // P1（静默回滚修复）：重放产物只能从 `imgbot*` tip 的树里取 blob。
+          // tip 树被 GitHub 截断（§9-R10）时，部分重放会找不到产物被丢弃，
           // 而 base 里是原图 → PR 里这些文件会**静默退回未优化版本**。
           // 截断对同一 base 快照是确定性的（重试无用），所以显式中止，不交出错误 PR。
+          const shardBranchesSeen = shardTips.branches;
+
           const replayCandidates = scan.replayed.filter(
             (r) => baseTreeMap.get(r.path) !== r.resultHash, // base 已含产物（合并后）→ 无需重放
           );
-          const droppedReplays = replayCandidates.filter(
-            (r) => !oldTipTree.has(r.path),
-          ).length;
+          // §14.11：重放只认"记账过的产物"。分片 tip 的树里含外片路径的**旧 base 版本**，
+          // 那可能是未优化的原图——按"与 base 不同"采信会静默回滚（实测：041 的原图被
+          // 提交进了 PR #25）。索引直接从 D1 取，避免把大 Map 塞进 step 结果（≤1MiB）。
+          const artifactRows = await env.DB.prepare(
+            "SELECT path, result_hash FROM image_cache " +
+              "WHERE installation_id = ? AND repo = ? AND result_hash IS NOT NULL",
+          )
+            .bind(installationId, params.repo)
+            .all<{ path: string; result_hash: string }>();
+          const ownArtifacts = new Map<string, Set<string>>();
+          for (const row of artifactRows.results ?? []) {
+            const set = ownArtifacts.get(row.path);
+            if (set) set.add(row.result_hash);
+            else ownArtifacts.set(row.path, new Set([row.result_hash]));
+          }
+          const { planned: plannedReplays, stale: staleReplays } =
+            resolveReplays(
+              replayCandidates,
+              baseTreeMap,
+              shardTips.tips,
+              ownArtifacts,
+            );
+          const droppedReplays = staleReplays.length;
           if (
-            shouldAbortForTruncatedReplays(loaded.treeTruncated, droppedReplays)
+            shouldAbortForTruncatedReplays(
+              loaded.treeTruncated || shardTips.truncated,
+              droppedReplays,
+            )
           ) {
             const note = `truncated_tree_lost_replays: ${droppedReplays} files`;
             console.warn(`[OptimizeRun] ${params.repo}: ${note}, aborting run`);
             await patchRun(env, runId, { state: "failed", error: note });
             return { status: "failed" as const };
           }
-          // 非截断树下的缺失只是陈旧缓存行（产物不可达）：丢弃并由后续轮自愈。
-          const plannedReplays = replayCandidates.filter((r) =>
-            oldTipTree.has(r.path),
-          );
+          // 非截断树下的缺失 = 陈旧缓存行（产物不可达）。**必须删掉**：否则正向行
+          // 会让后续每轮都判定"已优化但取不到 blob"，永远跳过（实测重推后 0 张被优化）。
+          for (const r of staleReplays) {
+            await env.DB.prepare(
+              "DELETE FROM image_cache WHERE installation_id = ? AND repo = ? " +
+                "AND path = ? AND source_hash = ?",
+            )
+              .bind(installationId, params.repo, r.path, r.sourceHash)
+              .run();
+          }
+          if (staleReplays.length > 0) {
+            console.log(
+              `[OptimizeRun] ${params.repo}: dropped ${staleReplays.length} stale cache rows for re-optimization`,
+            );
+          }
 
-          // PR 负载预算（§4.3）：在**读取任何 staged blob / 构造 base64 之前**预检。
-          // 超限即显式失败——巨型 payload 一旦开始组装，OOM 在 step 内炸掉既看不到原因也不可重试。
-          // 字节口径 = additions 的原始文件字节（含重放）；重放大小取 image_cache.result_size
-          // （= 当初产物字节数），陈旧行的实际 blob 可能略有出入，这里只作预检屏障。
+          // D18：多片路径。按 `maxFilesPerPr` 切片；单片仓继续走下面的旧路径（零变化）。
+          // 过滤后仍可能一场空（陈旧缓存行）：此时才是真正的 nochange。
+          const debug = {
+            optimized: optimized.length,
+            replayed: scan.replayed.length,
+            tipFiles: shardTips.tips.reduce(
+              (sum, tip) => sum + tip.tree.size,
+              0,
+            ),
+            planned: plannedReplays.length,
+            stale: staleReplays.length,
+            branches: shardBranchesSeen,
+          };
+          if (optimized.length === 0 && plannedReplays.length === 0) {
+            return { status: "skipped_nochange" as const, debug };
+          }
+
+          // D18/§14.12：按（张数 + 源字节 + 正文）切片；单片仓继续走下面的旧路径（零变化）。
+          // 源字节口径：新图用原图字节（严格变小 ⇒ 产物更小），重放用产物字节（就是要上传的量）。
+          const planned = trimShards(
+            planPrShards(
+              [
+                ...optimized.map((image) => ({
+                  path: image.path,
+                  kind: "opt" as const,
+                  image,
+                  beforeBytes: image.beforeBytes,
+                })),
+                ...plannedReplays.map((r) => ({
+                  path: r.path,
+                  kind: "replay" as const,
+                  replay: r,
+                  beforeBytes: r.afterBytes,
+                })),
+              ],
+              loaded.config.maxFilesPerPr,
+            ),
+            MAX_PR_SHARDS,
+            (item) => item.kind === "opt",
+          );
+          const shardPlan = planned.shards;
+          // 扫描阶段已按轮预算切过，这里再超限只可能是重放占位变化 → 把尾部新图延后
+          if (planned.deferred.length > 0) {
+            console.log(
+              `[OptimizeRun] ${params.repo}: commit deferred ${planned.deferred.length} ` +
+                "fresh results past the shard cap (they will be re-optimized next run)",
+            );
+          }
+          // 对账的权威依据：本轮计划里应该存在哪些分支
+          plannedBranches = shardPlan.map((plan) => plan.branch);
+
+          // 成本护栏：**只有重放、单片、且内容与现有 imgbot tip 完全一致**时不下发提交。
+          // 否则每次 push 都会把整份 PR 重新上传一遍（旧行为是直接 nochange）。
+          // 判据是"要提交的 blob 已经在 imgbot tip 里"，不是"缓存说要重放"。
+          const imgbotTipTree = shardTips.tips.find(
+            (tip) => tip.branch === "imgbot",
+          )?.tree;
+          if (
+            optimized.length === 0 &&
+            shardPlan.length === 1 &&
+            shardPlan[0].items.every(
+              (item) =>
+                item.kind === "replay" &&
+                imgbotTipTree?.get(item.replay.path)?.sha ===
+                  item.replay.blobSha,
+            )
+          ) {
+            return { status: "skipped_nochange" as const };
+          }
+
+          if (shardPlan.length > 1) {
+            const committedShards: CommittedShard[] = [];
+            for (const [index, plan] of shardPlan.entries()) {
+              const images = plan.items
+                .filter((item) => item.kind === "opt")
+                .map((item) => item.image);
+              const replays = plan.items
+                .filter((item) => item.kind === "replay")
+                .map((item) => item.replay);
+              if (images.length + replays.length === 0) continue;
+
+              const plannedBytes =
+                images.reduce((sum, image) => sum + image.afterBytes, 0) +
+                replays.reduce((sum, r) => sum + r.afterBytes, 0);
+              let route = deliveryRoute(
+                images.length + replays.length,
+                plannedBytes,
+              );
+
+              const shardStats: CompressionResult[] = [
+                ...replays.map((r) => ({
+                  title: `*${r.path}`,
+                  sizeBeforeKb: r.beforeKb,
+                  sizeAfterKb: r.afterKb,
+                })),
+                ...images.map((image) => ({
+                  title: `*${image.path}`,
+                  sizeBeforeKb: image.beforeKb,
+                  sizeAfterKb: image.afterKb,
+                })),
+              ];
+
+              let newSha: string;
+              let included: ReplayStat[] = [];
+              if (route === "graphql") {
+                const additions: Array<{
+                  path: string;
+                  contentsBase64: string;
+                }> = [];
+                let bytes = 0;
+                for (const image of images) {
+                  const staged = await env.STAGING.get(
+                    stagingKey(runId, image.path, "opt"),
+                  );
+                  if (!staged) {
+                    throw new Error(`missing staged result for ${image.path}`);
+                  }
+                  const buffer = new Uint8Array(await staged.arrayBuffer());
+                  bytes += buffer.length;
+                  additions.push({
+                    path: image.path,
+                    contentsBase64: toBase64(buffer),
+                  });
+                }
+                // 重放取 blob 是每张一次 GitHub 请求：串行时 200 张/片 ≈ 1 分钟，
+                // 640 条重放会把步骤超时撑爆（真实仓库实测）。并发 8 的内存上界 = 单片预算。
+                const replayPayloads = await mapLimit(
+                  replays,
+                  REPLAY_FETCH_CONCURRENCY,
+                  async (r) => {
+                    const blob = await client.getBlobRaw(
+                      owner,
+                      repo,
+                      r.blobSha,
+                    );
+                    return {
+                      path: r.path,
+                      contentsBase64: toBase64(blob),
+                      size: blob.length,
+                    };
+                  },
+                );
+                for (let i = 0; i < replays.length; i += 1) {
+                  const payload = replayPayloads[i];
+                  bytes += payload.size;
+                  additions.push({
+                    path: payload.path,
+                    contentsBase64: payload.contentsBase64,
+                  });
+                  included.push(replays[i]);
+                }
+                // 记录的 result_size 与实际 blob 可能略有出入（陈旧行）：真超了就改走 REST，
+                // 不把整轮判死（§14.14：大图必须能被交付）。
+                if (!withinPrBudget(additions.length, bytes)) {
+                  console.warn(
+                    `[OptimizeRun] ${params.repo}: shard ${plan.branch} payload ` +
+                      `${bytes} bytes > budget, falling back to the REST path`,
+                  );
+                  route = "rest";
+                } else {
+                  const { headline, body } = splitCommitMessage(
+                    createCommitMessage(shardStats),
+                  );
+                  const staging = stagingRefForRun(`${runId}-s${index}`);
+                  await client.ensureRef(owner, repo, staging, loaded.baseSha);
+                  await client.updateRef(owner, repo, staging, loaded.baseSha, {
+                    force: true,
+                  });
+                  newSha = await client.createCommitOnBranch(owner, repo, {
+                    branchName: staging,
+                    headline,
+                    body,
+                    additions,
+                    expectedHeadOid: loaded.baseSha,
+                  });
+                  await client.deleteRef(owner, repo, staging).catch(() => {});
+                }
+              }
+
+              if (route === "rest") {
+                const delivered = await deliverShardViaRest({
+                  client,
+                  env,
+                  runId,
+                  owner,
+                  repo,
+                  baseSha: loaded.baseSha,
+                  branch: plan.branch,
+                  images,
+                  replays,
+                  stats: shardStats,
+                });
+                newSha = delivered.commitSha;
+                included = delivered.included;
+              }
+
+              // 新分支要 CREATE，已存在的才 PATCH —— PATCH 不存在的 ref 会 422
+              // （实测：`Reference does not exist`）。
+              const branchRef = `heads/${plan.branch}`;
+              const createdRef = await client.ensureRef(
+                owner,
+                repo,
+                branchRef,
+                newSha!,
+              );
+              if (!createdRef.created) {
+                await client.updateRef(owner, repo, branchRef, newSha!, {
+                  force: true,
+                });
+              }
+
+              await backfillImageCache({
+                env,
+                client,
+                owner,
+                repo,
+                installationId,
+                repoFullName: params.repo,
+                commitSha: newSha!,
+                images,
+                replays: included,
+              });
+
+              committedShards.push({
+                branch: plan.branch,
+                commitSha: newSha!,
+                images,
+                replays: included,
+              });
+            }
+
+            if (committedShards.length === 0) {
+              return { status: "skipped_nochange" as const };
+            }
+            await patchRun(env, runId, {
+              commit_sha: committedShards[0].commitSha,
+            });
+            return {
+              status: "committed" as const,
+              commitSha: committedShards[0].commitSha,
+              shards: committedShards,
+              debug,
+            };
+          }
+
+          // §14.14：单片载荷超 GraphQL envelope 时改走 REST（blob 单独上传，请求体只带 sha），
+          // 否则"压缩后仍 >10MB"的文件永远送不出去——那与"处理全部图片"的目标冲突。
           const projectedCount = optimized.length + plannedReplays.length;
           const projectedBytes =
             optimized.reduce((sum, image) => sum + image.afterBytes, 0) +
             plannedReplays.reduce((sum, r) => sum + r.afterBytes, 0);
-          if (!withinPrBudget(projectedCount, projectedBytes)) {
-            const note =
-              `pr_payload_too_large: ${projectedCount} images / ${projectedBytes} bytes ` +
-              `exceeds cap (${MAX_PR_IMAGES} / ${MAX_PR_TOTAL_BYTES}); ` +
-              "use ignoredFiles or minKBReduced";
-            console.warn(`[OptimizeRun] ${params.repo}: ${note}`);
-            await patchRun(env, runId, {
-              state: "failed",
-              error: note.slice(0, MAX_ERROR_LENGTH),
+          if (deliveryRoute(projectedCount, projectedBytes) === "rest") {
+            const delivered = await deliverShardViaRest({
+              client,
+              env,
+              runId,
+              owner,
+              repo,
+              baseSha: loaded.baseSha,
+              branch: "imgbot",
+              images: optimized,
+              replays: plannedReplays,
+              stats: fullResults,
             });
-            return { status: "failed" as const };
+            await backfillImageCache({
+              env,
+              client,
+              owner,
+              repo,
+              installationId,
+              repoFullName: params.repo,
+              commitSha: delivered.commitSha,
+              images: optimized,
+              replays: delivered.included,
+            });
+            await patchRun(env, runId, { commit_sha: delivered.commitSha });
+            return {
+              status: "committed" as const,
+              commitSha: delivered.commitSha,
+              debug,
+            };
           }
 
           const additions: Array<{ path: string; contentsBase64: string }> = [];
@@ -1231,14 +1746,20 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
             });
           }
           const includedReplay: ReplayStat[] = [];
-          for (const r of plannedReplays) {
+          const replayPayloads = await mapLimit(
+            plannedReplays,
+            REPLAY_FETCH_CONCURRENCY,
+            async (r) => {
+              const blob = await client.getBlobRaw(owner, repo, r.blobSha);
+              return { path: r.path, contentsBase64: toBase64(blob) };
+            },
+          );
+          for (let i = 0; i < plannedReplays.length; i += 1) {
             additions.push({
-              path: r.path,
-              contentsBase64: toBase64(
-                await client.getBlobRaw(owner, repo, oldTipTree.get(r.path)!),
-              ),
+              path: replayPayloads[i].path,
+              contentsBase64: replayPayloads[i].contentsBase64,
             });
-            includedReplay.push(r);
+            includedReplay.push(plannedReplays[i]);
           }
           const { headline, body } = splitCommitMessage(message);
 
@@ -1310,50 +1831,32 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
 
           // 正向缓存回填（§7.3）：以新 commit 树里的真实 blob sha 记账
           //（产物可寻址——后续轮的重放与"base 已含"判断都靠它）
-          const newTree = await client.getTreeRecursive(
+          await backfillImageCache({
+            env,
+            client,
             owner,
             repo,
-            newCommitSha,
-          );
-          const shaByPath = new Map(
-            newTree.tree.map((blob) => [blob.path, blob.sha]),
-          );
-          const nowIso = new Date().toISOString();
-          for (const image of optimized) {
-            await env.DB.prepare(IMAGE_CACHE_UPSERT)
-              .bind(
-                installationId,
-                params.repo,
-                image.path,
-                image.sourceSha,
-                shaByPath.get(image.path) ?? image.resultHash,
-                image.beforeBytes,
-                image.afterBytes,
-                nowIso,
-              )
-              .run();
-          }
-          for (const r of includedReplay) {
-            // 刷新 result_hash 为真实 blob sha（自愈历史行）
-            await env.DB.prepare(IMAGE_CACHE_UPSERT)
-              .bind(
-                installationId,
-                params.repo,
-                r.path,
-                r.sourceHash,
-                shaByPath.get(r.path) ?? r.resultHash,
-                r.beforeBytes,
-                r.afterBytes,
-                nowIso,
-              )
-              .run();
-          }
+            installationId,
+            repoFullName: params.repo,
+            commitSha: newCommitSha,
+            images: optimized,
+            replays: includedReplay,
+          });
 
           await patchRun(env, runId, { commit_sha: newCommitSha });
-          return { status: "committed" as const, commitSha: newCommitSha };
+          return {
+            status: "committed" as const,
+            commitSha: newCommitSha,
+            debug,
+          };
         },
       );
       commitSha = committed.commitSha ?? null;
+      plannedBranches = committed.shards
+        ? committed.shards.map((shard) => shard.branch)
+        : committed.status === "committed"
+          ? ["imgbot"]
+          : [];
 
       /* ---------------------------------------------------------------- */
       /* ⑥ open-pr：建/更新 PR（模板逐字复刻）→ D1 pulls 记账              */
@@ -1363,16 +1866,69 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
           await this.heartbeat(runId, installationId, params.repo);
 
           // 与 `Stats.ParseStats(commitMessage)` 等价：`[0]` = Total（§2.2）
-          // 累积式提交下口径 = 全量（重放 + 本批），PR body 永远覆盖 PR 里的全部文件
-          const stats = buildImageStats([...scan.replayed, ...optimized]);
-          const settings = {
-            prTitle: loaded.config.prTitle,
-            prBody: loaded.config.prBody,
-          };
-          const body = createPrBody(stats, settings);
+          // D2/D17：模板只来自仓库配置，不看套餐。
+          const settings = prTemplateSettings(loaded.config);
           const title = createPrTitle(settings);
-
           const { client } = await githubContext(env, installationId);
+          const prOptions = { marketplaceUrl: env.MARKETPLACE_LISTING_URL };
+
+          // D18：多片时每片一个 PR（各自只统计本片文件）；单片仓走旧路径，零变化。
+          const shards = committed.shards;
+          if (shards && shards.length > 1) {
+            let firstPrNumber: number | null = null;
+            for (const shard of shards) {
+              const body = createPrBody(
+                buildImageStats([...shard.replays, ...shard.images]),
+                settings,
+                prOptions,
+              );
+              const head = `heads/${shard.branch}`;
+              const existing = await client.findOpenPullByHead(
+                owner,
+                repo,
+                head,
+              );
+              const prNumber = existing
+                ? existing.number
+                : (
+                    await client.createPull(owner, repo, {
+                      title,
+                      body,
+                      head,
+                      base: loaded.baseRef,
+                    })
+                  ).number;
+              if (existing) {
+                await client.updatePullBody(owner, repo, existing.number, body);
+              }
+
+              await env.DB.prepare(PULL_UPSERT)
+                .bind(
+                  installationId,
+                  params.repo,
+                  prNumber,
+                  shard.commitSha,
+                  new Date().toISOString(),
+                )
+                .run();
+              firstPrNumber ??= prNumber;
+            }
+
+            const prNumber = firstPrNumber ?? 0;
+            await patchRun(env, runId, {
+              state: "pr_open",
+              pr_number: prNumber,
+            });
+            return { prNumber };
+          }
+
+          // 累积式提交下口径 = 全量（重放 + 本批），PR body 永远覆盖 PR 里的全部文件
+          const body = createPrBody(
+            buildImageStats([...scan.replayed, ...optimized]),
+            settings,
+            prOptions,
+          );
+
           const existing = await client.findOpenPullByHead(
             owner,
             repo,
@@ -1434,6 +1990,65 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
       await step.do("cleanup", STEP_CONFIG.cleanup, async () => {
         await this.heartbeat(runId, installationId, params.repo);
         await deleteStagingPrefix(env, runId);
+
+        // D18 P3（方案 A）：分片对账。失败不影响 run —— 下一轮会再来。
+        if (
+          !failure &&
+          (terminalState === "pr_open" || terminalState === "skipped_nochange")
+        ) {
+          try {
+            const { client } = await githubContext(env, installationId);
+            const existingBranches = await client.listRefsWithPrefix(
+              owner,
+              repo,
+              "heads/imgbot",
+            );
+            const reconcile = planShardReconcile(
+              existingBranches,
+              plannedBranches,
+            );
+            for (const branch of reconcile.remove) {
+              // 计划外 = 这一片已被取代或已合并：连开着的 PR 也一起关掉，
+              // 否则会出现两个内容重叠的 PR（D18 P3 实测）。计划本身对
+              // skipped_nochange 也是权威的（重放已计入计划），不会误伤待合并的 PR。
+              const open = await client.findOpenPullByHead(
+                owner,
+                repo,
+                `heads/${branch}`,
+              );
+              if (open) {
+                await client
+                  .closePull(owner, repo, open.number)
+                  .catch(() => {});
+                await env.DB.prepare(
+                  "UPDATE pulls SET state = 'closed', closed_at = ? " +
+                    "WHERE installation_id = ? AND repo = ? AND pr_number = ?",
+                )
+                  .bind(
+                    new Date().toISOString(),
+                    installationId,
+                    params.repo,
+                    open.number,
+                  )
+                  .run()
+                  .catch(() => {});
+              }
+              await client
+                .deleteRef(owner, repo, `heads/${branch}`)
+                .catch(() => {});
+            }
+            if (reconcile.remove.length > 0) {
+              console.log(
+                `[OptimizeRun] ${params.repo}: reconciled away ${reconcile.remove.join(", ")}`,
+              );
+            }
+          } catch (error) {
+            console.warn(
+              `[OptimizeRun] ${params.repo}: shard reconcile failed`,
+              error,
+            );
+          }
+        }
 
         const summary = sumSizes(optimized);
         const patch: RunPatch = {

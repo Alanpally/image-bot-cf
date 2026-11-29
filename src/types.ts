@@ -30,6 +30,8 @@ export interface RepoConfig {
   aggressiveCompression: boolean;
   compressWiki: boolean;
   minKBReduced: number;
+  /** 单个 PR 最多装多少张图（D19）；超出则拆成多个 PR，见 §14。 */
+  maxFilesPerPr: number;
   prTitle: string | null;
   prBody: string | null;
 }
@@ -62,6 +64,11 @@ export type RunState =
   | "skipped_threshold"
   | "skipped_nochange"
   | "skipped_guard"
+  /**
+   * 单 PR 载荷超预算（>500 图或 >10MB）：**用户配置问题，不是故障**，不计 failed。
+   * 收尾附 `error: pr_payload_too_large: …`（含实际数量与上限）。
+   */
+  | "skipped_payload"
   /**
    * 本轮直接收尾、不扫描：仪表盘停用该仓库（`repos.enabled = 0`），
    * 或 D16 私有仓库数超过当前 Marketplace 计划上限。
@@ -156,6 +163,11 @@ export interface Env {
   GITHUB_APP_ID: string;
   GITHUB_PRIVATE_KEY: string;
   GITHUB_WEBHOOK_SECRET: string;
+  /**
+   * GitHub Marketplace listing URL（可选）：listing 上线后设置，仅用于 PR 页脚的
+   * `🏪 marketplace` 链接；未设置 = 直连安装页（`MARKETPLACE_URL`）。
+   */
+  MARKETPLACE_LISTING_URL?: string;
   /** P3 仪表盘 OAuth（App 页 OAuth credentials 生成）。 */
   GITHUB_CLIENT_ID: string;
   GITHUB_CLIENT_SECRET: string;
