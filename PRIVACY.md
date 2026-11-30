@@ -128,6 +128,6 @@ after changes take effect constitutes acceptance of the revised policy.
 
 ## Contact
 
-- Support and privacy requests: <https://github.com/AlanVane/image-bot-cf/issues>
+- Support and privacy requests: <https://github.com/Alanpally/image-bot-cf/issues>
 - Security vulnerabilities: please report privately as described in
-  [SECURITY.md](https://github.com/AlanVane/image-bot-cf/blob/main/SECURITY.md)
+  [SECURITY.md](https://github.com/Alanpally/image-bot-cf/blob/main/SECURITY.md)
