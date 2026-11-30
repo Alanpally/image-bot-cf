@@ -4,6 +4,9 @@ const BASE_URL = "http://127.0.0.1:4173";
 
 export default defineConfig({
   testDir: "e2e",
+  // The real Worker + D1 lane has its own config (playwright.real.config.ts)
+  // and needs wrangler dev; keep it out of the fast mocked suite.
+  testIgnore: "real/**",
   fullyParallel: true,
   forbidOnly: Boolean(process.env.CI),
   retries: process.env.CI ? 1 : 0,
