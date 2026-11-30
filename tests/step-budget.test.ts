@@ -41,11 +41,19 @@ describe("splitByDecodeBudget（§14.16 步骤累计预算）", () => {
     });
   });
 
-  it("null 估算按 0 计（不限制）", () => {
+  it("null 估算按满额计：未知那张独占一步，其后的都延后", () => {
     const entries = [entry("a.png"), entry("b.png"), entry("c.png")];
     expect(splitByDecodeBudget(entries, [10, null, 20], 30)).toEqual({
-      head: entries,
-      leftovers: [],
+      head: [entries[0]],
+      leftovers: [entries[1], entries[2]],
+    });
+  });
+
+  it("开头就是 null → 只有它自己进 head", () => {
+    const entries = [entry("unknown.bin"), entry("b.png")];
+    expect(splitByDecodeBudget(entries, [null, 5], 30)).toEqual({
+      head: [entries[0]],
+      leftovers: [entries[1]],
     });
   });
 
