@@ -658,12 +658,15 @@ export interface WaveDeliverable {
 }
 
 /**
- * §14.22：把**重放和新图放进同一份分片计划**，只挑出前 `maxShards` 片里的新图。
+ * §14.22：只挑出"本轮真的能交付"的新图——判据是**提交期那份计划本身**。
  *
- * 旧实现按 `ceil(replayBytes / PR_SOURCE_BYTES_BUDGET)` 估重放占几片，再给新图留预算；
- * 提交期 `trimShards` 却是按**实际合片数**裁的。两个口径一旦不一致（慢合并窗口里很常见），
- * 尾部新图就会"优化完再被丢弃"，下一轮重新优化再丢一次——每轮白烧 5–6 张（真仓 run
- * `84c18e47` 实测）。用同一份计划选，提交期就没有可丢的新图了。
+ * 为什么不能只看扫描期的片序：重放属于已经开着的 PR，**超出片数上限也照样提交**；
+ * 它们在提交期排的片会把扫描期选中的新图挤出 20 片（真仓 run `0373477b`：14 张新图
+ * 只交付 6 张，8 张被 `trimShards` 丢掉）。所以这里直接把"全部重放 + 候选新图"按
+ * 提交期同样的贪心规则打包，再从**尾部**丢掉新图，直到合片数 ≤ `maxShards`。
+ *
+ * 丢的是尾部新图：路径序稳定 ⇒ 每轮丢的是同一批邻居，不会来回抖动。
+ * 重放全保留（丢它们是数据回退），所以重放本身就超上限时返回 0 张新图。
  */
 export function planDeliverableWave<T extends WaveDeliverable>(
   items: readonly T[],
@@ -674,31 +677,50 @@ export function planDeliverableWave<T extends WaveDeliverable>(
   deferredFresh: number;
   deferredShards: number;
 } {
-  const all = planPrShards(items, maxFilesPerPr);
-  const kept = all.slice(0, maxShards);
-  const rest = all.slice(maxShards);
+  const all = [...items].sort((a, b) =>
+    a.path < b.path ? -1 : a.path > b.path ? 1 : 0,
+  );
+  const candidates = all.filter(
+    (item): item is Extract<T, { kind: "opt" }> => item.kind === "opt",
+  );
+  const dropped = new Set<string>();
+  let chosen: Extract<T, { kind: "opt" }>[] = [];
+
+  for (let guard = 0; guard <= candidates.length; guard += 1) {
+    const list = all.filter(
+      (item) => item.kind === "replay" || !dropped.has(item.path),
+    );
+    const shards = shardForPullRequests(list, { maxFilesPerPr });
+    if (shards.length <= maxShards) {
+      chosen = list.filter(
+        (item): item is Extract<T, { kind: "opt" }> => item.kind === "opt",
+      );
+      break;
+    }
+    // 从最后一片开始丢新图；末片全是重放就往前找最近的一片新图。
+    const victims = [...shards]
+      .reverse()
+      .find((shard) => shard.some((item) => item.kind === "opt"));
+    if (!victims) break; // 只剩重放也不够：一张新图都不碰
+    const fresh = victims.filter(
+      (item): item is Extract<T, { kind: "opt" }> => item.kind === "opt",
+    );
+    for (const item of fresh) dropped.add(item.path);
+  }
+
+  // 诊断：整份计划里真正落在 cap 之后、且含新图的片数。
+  const full = shardForPullRequests(all, { maxFilesPerPr });
+  const deferredShards = full
+    .slice(maxShards)
+    .filter((shard) => shard.some((item) => item.kind === "opt")).length;
+
   return {
-    fresh: kept
-      .flatMap((shard) => shard.items)
-      .filter((item): item is Extract<T, { kind: "opt" }> => item.kind === "opt"),
-    deferredFresh: rest
-      .flatMap((shard) => shard.items)
-      .filter((item) => item.kind === "opt").length,
-    deferredShards: rest.filter((shard) =>
-      shard.items.some((item) => item.kind === "opt"),
-    ).length,
+    fresh: chosen,
+    deferredFresh: candidates.length - chosen.length,
+    deferredShards,
   };
 }
 
-/**
- * 规划**一轮**的交付（§14.12 多轮交付）。
- *
- * 为什么在扫描前就切：优化是最贵的一步。先按三个上限切好、只优化本轮能交付的那几片，
- * 剩下的留到下一轮（下一轮自然会看到它们还是"未优化"的候选），避免"优化完再丢弃"。
- *
- * 片数硬顶 `maxShards` 的含义也随之改变：**不是**把片放大（那会超字节预算），
- * 而是把超出的片延后。调用方应把 `deferred` 计入本轮诊断（`runs` 之外的日志/仪表盘）。
- */
 export function planWave<T extends ShardItem>(
   items: readonly T[],
   maxFilesPerPr: number,

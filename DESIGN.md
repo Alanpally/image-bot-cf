@@ -1404,7 +1404,7 @@ commit deferred 6 fresh results past the shard cap (they will be re-optimized ne
 核对 `image_cache`：那 6 张（`Itaimbezinho` / `JTNPMilkyWay` / `JapanCrane` / `JinliStreet` /
 `KagamiMirror` / `Kinkakuji`）**一行都没写** —— 没交付、没缓存，下一轮重新优化、再被裁一次。
 
-**根因：两套口径。**
+**根因一：两套口径。**
 
 | 阶段 | 口径 |
 | --- | --- |
@@ -1414,18 +1414,29 @@ commit deferred 6 fresh results past the shard cap (they will be re-optimized ne
 重放 48 张的产物字节只算出 8 片预算，实际混排后却是 17 个重放片 + 4 个新图片 = 21 片，
 于是尾部新图整片被延后——**优化已经发生，结果被扔掉**。
 
-**修法**：`planDeliverableWave(items, maxFilesPerPr, maxShards = 20)` —— 把重放和新图放进
-**同一份** `planPrShards` 结果，取前 20 片里的 `opt` 项作为本轮优化集；被延后的新图**根本不优化**。
+**第一版修法与它为什么不够**：改为"把重放和新图放进同一份 `planPrShards`，只取前 20 片里的
+新图"（PR #25）。真仓复跑（run `0373477b`）**仍然**只交付了 14 张里的 6 张：
 
-- **单调性保证**：提交期的列表是扫描期列表的子集（优化失败、陈旧重放只会让列表变短），
-  贪心按路径装片时片数只减不增 ⇒ 提交期不可能再出现"超 20 片的新图片"。
-  `trimShards` 保留为兜底（防止未来口径再次漂移）。
-- 扫描期返回的 `deferred` 改为"本轮不优化的**新图**数"——重放不受这片数上限影响，
-  它们属于已经开着的 PR。
+- 扫描期那份计划里有 1104 张待处理图，重放被稀释到前 20 片之内；
+- 提交期只有 14 张新图 + 49 张重放，却重新排成 **23 片**——因为**重放属于已经开着的 PR，
+  超出片数上限也照样提交**，它们把扫描期选中的新图挤出了 20 片；
+- `trimShards` 于是又丢掉尾部 8 张（`HuntsMesa` / `IPBDMom` / `IsolaBella` / `Itaimbezinho` /
+  `JTNPMilkyWay` / `JapanCrane` / `JinliStreet` / `KagamiMirror`），`image_cache` 停在 55 行。
 
-**验证**（`tests/pr-shards.test.ts`）：重放占满 20 片 → 0 张新图入选、重放占 10 片 → 只取前 10 片、
-装得下时全取、以及"选中的新图 + 全部重放重切后 ≤ 20 片"这条不变式；接线断言从 `planWave(`
-换成 `planDeliverableWave(`。
+**根因二**：白丢的判据必须是**提交期那份计划本身**，而不是"扫描期前 20 片"。扫描期的片序
+包含大量本轮不会交付的待处理图，片边界与提交期不一致。
 
-**没做**：没有为这条修法再跑一轮真仓。下一次慢合并窗口应看到
-`wave 1 — N new images … deferred`，而 `commit deferred … past the shard cap` 消失。
+**最终修法（`planDeliverableWave`）**：直接把"**全部重放 + 候选新图**"按提交期同样的贪心
+规则打包，再从**尾部**丢掉新图，直到合片数 ≤ `MAX_PR_SHARDS`。
+
+- 重放永远保留（丢它们是数据回退），所以重放本身就超上限时，返回 0 张新图——这一轮只刷新 PR。
+- 丢尾部新图：路径序稳定，每轮丢的是同一批邻居，不会来回抖动。
+- 不变式：提交期列表 = 选中的新图 + 全部重放（优化失败只会更短），按同一规则重切后必然
+  ≤ 20 片 ⇒ `trimShards` 再也找不到可丢的新图（保留为兜底）。
+
+**验证**（`tests/pr-shards.test.ts`）：重放占满 20 片 → 0 张新图；重放占 10 片 → 只取能装下的
+部分；装得下 → 全取；外加一条**回归用例**还原 run `0373477b` 的构图（15 张 11MB 重放在路径
+之后 + 40 张 5MB 新图在前），断言"选中的新图 + 全部重放"重切后 ≤ 20 片。接线断言从
+`planWave(` 换成 `planDeliverableWave(`。
+
+**真仓复跑（2026-11-30）**：见下一节。
