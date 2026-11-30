@@ -90,12 +90,16 @@ CREATE TABLE pulls (
   installation_id INTEGER NOT NULL,
   repo            TEXT NOT NULL,
   pr_number       INTEGER NOT NULL,
+  branch          TEXT,                  -- D11：分片分支名（imgbot / imgbot-2…），旧行可为 NULL
   head_sha        TEXT,
   state           TEXT,                  -- open|closed|merged
   opened_at       TEXT,
   closed_at       TEXT,
   PRIMARY KEY (installation_id, repo, pr_number)
 );
+-- D11 既有库升级：
+--   ALTER TABLE pulls ADD COLUMN branch TEXT;
+
 
 CREATE TABLE settings (
   installation_id INTEGER NOT NULL,

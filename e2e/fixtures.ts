@@ -90,12 +90,14 @@ export const STATS = {
   pulls: [
     {
       prNumber: 12,
+      branch: "imgbot",
       state: "open",
       openedAt: new Date(Date.now() - 3 * 3_600_000).toISOString(),
       closedAt: null,
     },
     {
       prNumber: 9,
+      branch: "imgbot-2",
       state: "merged",
       openedAt: new Date(Date.now() - 72 * 3_600_000).toISOString(),
       closedAt: new Date(Date.now() - 48 * 3_600_000).toISOString(),

@@ -38,6 +38,7 @@ interface PullsSeed {
   installation_id: number;
   repo: string;
   pr_number: number;
+  branch?: string | null;
   state?: string | null;
   opened_at?: string | null;
   closed_at?: string | null;
@@ -264,7 +265,9 @@ class FakeD1 {
       return row ? [{ value: row.value }] : [];
     }
 
-    if (norm.startsWith("SELECT pr_number, state, opened_at, closed_at")) {
+    if (
+      norm.startsWith("SELECT pr_number, branch, state, opened_at, closed_at")
+    ) {
       const [installationId, repo, limit] = args as [number, string, number];
       return this.pulls
         .filter(
@@ -274,6 +277,7 @@ class FakeD1 {
         .slice(0, Number(limit))
         .map((row) => ({
           pr_number: row.pr_number,
+          branch: row.branch ?? null,
           state: row.state ?? null,
           opened_at: row.opened_at ?? null,
           closed_at: row.closed_at ?? null,
@@ -1868,6 +1872,7 @@ describe("GET /api/repos/{owner}/{name}/stats", () => {
             installation_id: 42,
             repo: "o/r",
             pr_number: 7,
+            branch: "imgbot",
             state: "open",
             opened_at: "2026-11-17T10:01:00Z",
             closed_at: null,
@@ -1876,6 +1881,7 @@ describe("GET /api/repos/{owner}/{name}/stats", () => {
             installation_id: 42,
             repo: "o/r",
             pr_number: 6,
+            branch: "imgbot-2",
             state: "merged",
             opened_at: "2026-11-10T10:01:00Z",
             closed_at: "2026-11-11T10:01:00Z",
@@ -1919,12 +1925,14 @@ describe("GET /api/repos/{owner}/{name}/stats", () => {
     expect(body.pulls).toEqual([
       {
         prNumber: 7,
+        branch: "imgbot",
         state: "open",
         openedAt: "2026-11-17T10:01:00Z",
         closedAt: null,
       },
       {
         prNumber: 6,
+        branch: "imgbot-2",
         state: "merged",
         openedAt: "2026-11-10T10:01:00Z",
         closedAt: "2026-11-11T10:01:00Z",

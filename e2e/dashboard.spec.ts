@@ -166,5 +166,10 @@ test.describe("dashboard with mocked API", () => {
     await expect(
       panel.locator('a[href="https://github.com/acme/website/pull/12"]'),
     ).toHaveCount(2);
+    // D11：每个 PR 行标明所属分片分支。
+    await expect(panel.locator(".pull-branch")).toHaveText([
+      "imgbot",
+      "imgbot-2",
+    ]);
   });
 });
