@@ -13,11 +13,12 @@ import { fixtureBytes, loadWasmModule } from "./wasm";
 import type { CodecSet } from "../src/types";
 import {
   JPEG_AGGRESSIVE_QUALITY,
+  MAX_INLINE_DECODE_BYTES,
   MAX_INPUT_BYTES,
-  MAX_PIXELS,
   detectFormat,
   exceedsByteLimit,
-  exceedsPixelLimit,
+  exceedsDecodeBudget,
+  estimatePeakDecodeBytes,
   initCodecsFromModules,
   optimizeImage,
 } from "../src/optimize/dispatch";
@@ -106,12 +107,44 @@ describe("守卫（§6.2 内存墙）", () => {
     expect(exceedsByteLimit(MAX_INPUT_BYTES + 1)).toBe(true);
   });
 
-  it("像素守卫边界", () => {
-    expect(exceedsPixelLimit(MAX_PIXELS, 1)).toBe(false);
-    expect(exceedsPixelLimit(MAX_PIXELS + 1, 1)).toBe(true);
-    expect(exceedsPixelLimit(4000, 3000)).toBe(true); // 12MP
-    expect(exceedsPixelLimit(2000, 1500)).toBe(false); // 3MP
-    expect(exceedsPixelLimit(0, 0)).toBe(false);
+  it("解码峰值守卫：8-bit 等价 8MP（与旧像素墙零回归）", () => {
+    expect(MAX_INLINE_DECODE_BYTES).toBe(8_000_000 * 12);
+    // 8-bit：12B/px，8MP 恰好 96MB（边界算通过）
+    expect(exceedsDecodeBudget({ width: 4000, height: 2000 })).toBe(false);
+    expect(exceedsDecodeBudget({ width: 4000, height: 2001 })).toBe(true);
+    expect(exceedsDecodeBudget({ width: 4000, height: 3000 })).toBe(true); // 12MP
+    expect(exceedsDecodeBudget({ width: 2000, height: 1500 })).toBe(false); // 3MP
+    expect(exceedsDecodeBudget({ width: 0, height: 0 })).toBe(false);
+  });
+
+  it("解码峰值守卫：16-bit 每像素更贵，等价上限降到 6MP（§14.16 ①）", () => {
+    // 16-bit RGBA（PNG colorType 6）= 8B/px → 16B/px 峰值
+    expect(
+      exceedsDecodeBudget({
+        width: 3000,
+        height: 2000,
+        sourceBytesPerPixel: 8,
+      }),
+    ).toBe(false); // 6MP × 16 = 96MB，边界
+    expect(
+      exceedsDecodeBudget({
+        width: 3000,
+        height: 2001,
+        sourceBytesPerPixel: 8,
+      }),
+    ).toBe(true);
+    // 同一张 6.5MP 图：8-bit 放行、16-bit 拦截
+    expect(exceedsDecodeBudget({ width: 3600, height: 1800 })).toBe(false);
+    expect(
+      exceedsDecodeBudget({
+        width: 3600,
+        height: 1800,
+        sourceBytesPerPixel: 8,
+      }),
+    ).toBe(true);
+    expect(estimatePeakDecodeBytes({ width: 1000, height: 1000 })).toBe(
+      12_000_000,
+    );
   });
 });
 
@@ -313,6 +346,50 @@ describe("分派与守卫的异常路径", () => {
 
     expect(outcome.skipped).toBe("too_large");
     expect(decode).not.toHaveBeenCalled();
+  });
+
+  it("同样 6.5MP：8-bit PNG 进解码，16-bit 在解码前判 too_large（§14.16 ①）", async () => {
+    const pngHeader = (
+      width: number,
+      height: number,
+      bitDepth: number,
+      colorType: number,
+    ) => {
+      const header = new Uint8Array(33);
+      header.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a], 0);
+      const view = new DataView(header.buffer);
+      view.setUint32(8, 13); // IHDR length
+      header.set([0x49, 0x48, 0x44, 0x52], 12);
+      view.setUint32(16, width);
+      view.setUint32(20, height);
+      header[24] = bitDepth;
+      header[25] = colorType;
+      return header;
+    };
+    const decode = vi.fn(async () => {
+      throw new Error("decoder must not run for the 16-bit image");
+    });
+    const spied: CodecSet = {
+      png: { decode, encode: vi.fn(async () => new Uint8Array(1)) },
+    };
+
+    // 3600×1800 ≈ 6.5MP：8-bit（12B/px ≈ 78MB）放行，16-bit RGBA（16B/px ≈ 104MB）拦截
+    const wide = await optimizeImage(
+      "wide16.png",
+      pngHeader(3600, 1800, 16, 6),
+      { codecs: spied },
+    );
+    expect(wide.skipped).toBe("too_large");
+    expect(decode).not.toHaveBeenCalled();
+
+    const narrow = await optimizeImage(
+      "wide8.png",
+      pngHeader(3600, 1800, 8, 6),
+      { codecs: spied },
+    );
+    // 过了守卫才会碰解码器；解码器故意抛错 → decode_failed
+    expect(narrow.skipped).toBe("decode_failed");
+    expect(decode).toHaveBeenCalledTimes(1);
   });
 });
 

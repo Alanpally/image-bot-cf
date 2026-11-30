@@ -38,7 +38,7 @@ import { GifReader } from "omggif";
 // @ts-expect-error -- gifenc 无类型声明
 import { GIFEncoder, applyPalette, nearestColorIndex, quantize } from "gifenc";
 
-/** §6.2 像素墙（RGBA 4B/px；与 dispatch 的 MAX_PIXELS 同值，避免循环依赖）。 */
+/** §6.2 像素墙（RGBA 4B/px；与 dispatch 的 8MP 等价位同值，避免循环依赖）。 */
 const MAX_DECODE_PIXELS = 8_000_000;
 /**
  * 合成路径（帧窗口）额外持有 canvas + 还原快照 + 窗口缓冲，峰值约为 4×RGBA；
