@@ -473,6 +473,8 @@ function skipReasonCopy(entry: SkippedImageInfo): string {
       return "too large for the inline optimizer (over 8 MP or 15 MB)";
     case "out_of_memory":
       return "exceeded the Worker memory limit";
+    case "product_too_large":
+      return "stays above 20 MB after optimization (over the signed-commit limit)";
     case "decode_failed":
       return "could not be decoded (corrupt or truncated file)";
     case "unsupported":

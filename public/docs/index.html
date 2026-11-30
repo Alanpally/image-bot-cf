@@ -256,6 +256,14 @@
                       its own PR is reported as
                       <code>skipped_payload</code> with the numbers.
                     </p>
+                    <p>
+                      An image whose optimized output would still be larger than
+                      20&nbsp;MB is <em>not</em> delivered: there is no signed
+                      way to commit it, and unsigned commits are not used. Such
+                      files (rare) show up in the PR's "Not optimized" section
+                      with <code>stays above 20 MB after optimization</code>, and
+                      we stop retrying them on later runs.
+                    </p>
                   </dd>
                 </div>
 

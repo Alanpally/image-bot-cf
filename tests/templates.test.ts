@@ -418,6 +418,24 @@ describe("PR body「未优化」披露（§2.2 D20）", () => {
     expect(body).toContain(
       "| wallpaper/noise.png | exceeded the Worker memory limit | 7.0 MB |",
     );
+    const huge = createPrBody(stats, undefined, {
+      skips: {
+        entries: [
+          {
+            path: "wallpaper/huge.png",
+            reason: "product_too_large" as const,
+            sizeBytes: 24 * 1024 * 1024,
+          },
+        ],
+        omitted: 0,
+        noGain: 0,
+        deferred: 0,
+        beyondScanCap: 0,
+      },
+    });
+    expect(huge).toContain(
+      "| wallpaper/huge.png | stays above 20 MB after optimization (over the signed-commit limit) | 24.0 MB |",
+    );
     expect(body).toContain("…and 3 more not shown.");
     expect(body).toContain("4 images are already as small as we can make them.");
     expect(body).toContain("2 images are deferred to a later run");
