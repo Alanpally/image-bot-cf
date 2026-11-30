@@ -173,3 +173,37 @@ test.describe("dashboard with mocked API", () => {
     ]);
   });
 });
+
+test.describe("手动触发的 60s 冷却（§13.7）", () => {
+  test("请求成功后按钮置灰到冷却结束", async ({ page }) => {
+    await mockApi(page);
+    await page.goto("/");
+
+    const card = repoCard(page, "acme/website");
+    await card.getByRole("button", { name: "Request new optimization" }).click();
+
+    await expect(card.locator(".repo-notice")).toContainText(
+      "Optimization queued.",
+    );
+    const cooling = card.getByRole("button", {
+      name: "Just requested — try again in a minute",
+    });
+    await expect(cooling).toBeVisible();
+    await expect(cooling).toBeDisabled();
+  });
+
+  test("429 cooldown → 提示剩余秒数并置灰", async ({ page }) => {
+    await mockApi(page, { optimize: "cooldown" });
+    await page.goto("/");
+
+    const card = repoCard(page, "acme/website");
+    await card.getByRole("button", { name: "Request new optimization" }).click();
+
+    await expect(card.locator(".repo-notice")).toContainText("Try again in 42s");
+    await expect(
+      card.getByRole("button", {
+        name: "Just requested — try again in a minute",
+      }),
+    ).toBeDisabled();
+  });
+});
