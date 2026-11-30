@@ -42,7 +42,7 @@ Image-Bot-CF watches your repository for image changes and optimizes the PNG, JP
 ## Why this wording
 
 - **Formats**：`IMAGE_EXTENSIONS` = `png/jpg/jpeg/gif/svg`（`src/ingress/events.ts`）；WebP 三层入口都拒绝（DESIGN §6.5），所以写 “the … images it supports” + “WebP is left untouched”。
-- **Coverage**：交付受预算约束，不是“找到就压完”——每片 200 图 / 20MB 源字节 / 正文 60k，每轮最多 20 片，余量延后到下一轮（DESIGN §14.13、§14.20）；单产物 >20MB 走 REST（§14.14、§14.19）。因此不写 “every … it finds”。
+- **Coverage**：交付受预算约束，不是“找到就压完”——每片 200 图 / 20MB 源字节 / 正文 60k，每轮最多 20 片，余量延后到下一轮（DESIGN §14.13、§14.20）；单产物 >20MB 不再交付，跳过并在 PR body 披露（§14.23）。因此不写 “every … it finds”。
 - **Large images**：≥8MP 或 ≥15MB 走容器通道（§6.3）。
 - **PR 模板**：`prTitle` / `prBody` 对所有套餐免费（D2/D17），但只覆盖标题与正文。
 

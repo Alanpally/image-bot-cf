@@ -6,6 +6,7 @@
  */
 
 import type {
+  DeliverySkipReason,
   ImageStat,
   SkipReason,
   SkippedImageInfo,
@@ -764,17 +765,20 @@ export function trimShards<T>(
  * 是否把这次跳过写入负向缓存（"确定性不会再变小"）。
  *
  * 判据的核心是**这个结论还会不会变**：
- * - `not_smaller` / `decode_failed`：确定性结论，缓存（否则每轮重试，白烧 CPU）；
+ * - `not_smaller` / `decode_failed` / `product_too_large`：确定性结论，缓存（否则每轮重试，白烧 CPU）；
  * - `too_large` 且容器给出了 `error:not_smaller`：容器原生工具链也压不动 → 同样是确定性结论，
  *   必须缓存（真仓实测：8 张 UHD 图因此每轮被重新送去容器）；
  * - `too_large` 其它情况（容器未配置/超时/5xx）：环境相关，**不缓存**，下一轮重试；
  * - `unsupported`：格式支持会演进，不缓存。
  */
 export function isDefinitiveSkip(
-  reason: SkipReason,
+  reason: SkipReason | DeliverySkipReason,
   containerTool?: string,
 ): boolean {
   if (reason === "not_smaller" || reason === "decode_failed") return true;
+  // §14.23：产物超过签名提交上限是确定性的（同一源 + 同一工具链 ⇒ 同一产物），
+  // 不写负向缓存的话每轮都会重新压一遍再丢。
+  if (reason === "product_too_large") return true;
   if (reason === "too_large") return containerTool === "error:not_smaller";
   return false;
 }

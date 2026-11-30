@@ -48,6 +48,7 @@ import { MAX_CONTAINER_INPUT_BYTES } from "../container/limits";
 import { optimizeImage } from "../optimize/dispatch";
 import type {
   CodecSet,
+  DeliverySkipReason,
   CompressionResult,
   Env,
   RepoConfig,
@@ -271,7 +272,7 @@ interface ScanResult {
 
 interface SkippedImage {
   path: string;
-  reason: SkipReason;
+  reason: SkipReason | DeliverySkipReason;
   /** 兜底通道的诊断标签（如容器工具名/错误原因）。 */
   tool?: string;
   /** 源文件字节数（§2.2 D20：PR body 披露时渲染尺寸列）。 */
@@ -1276,6 +1277,40 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
         codecs: CodecSet,
       ): Promise<BatchResult> => {
         const outcome: BatchResult = { optimized: [], skipped: [] };
+        /**
+         * §14.23：产物超过 GitHub 签名提交（GraphQL）的 20MB 上限 → **不交付**。
+         *
+         * 产品决定：这类图稀有，与其为它维护一条无徽章的 REST 旁路，不如忽略并在 PR 里披露。
+         * 判定是确定性的（同一源 + 同一工具链 ⇒ 同一产物），所以写负向缓存，别每轮重压一遍。
+         */
+        const skipOverSignedCeiling = async (
+          productBytes: number,
+          sourceBytes: number,
+        ): Promise<boolean> => {
+          if (productBytes <= GRAPHQL_PRODUCT_CEILING) return false;
+          console.warn(
+            `[OptimizeRun] ${entry.path}: ${productBytes} bytes exceeds the ` +
+              `signed-commit ceiling (${GRAPHQL_PRODUCT_CEILING}); skipping (product_too_large)`,
+          );
+          outcome.skipped.push({
+            path: entry.path,
+            reason: "product_too_large",
+            sizeBytes: sourceBytes,
+          });
+          await env.DB.prepare(IMAGE_CACHE_UPSERT)
+            .bind(
+              installationId,
+              params.repo,
+              entry.path,
+              entry.sha,
+              null,
+              sourceBytes,
+              null,
+              new Date().toISOString(),
+            )
+            .run();
+          return true;
+        };
         try {
           const original = await client.getBlobRaw(owner, repo, entry.sha);
           await env.STAGING.put(
@@ -1314,6 +1349,9 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
               }
             }
             if (rescued) {
+              if (await skipOverSignedCeiling(rescued.length, original.length)) {
+                return outcome;
+              }
               await env.STAGING.put(
                 stagingKey(runId, entry.path, "opt"),
                 rescued,
@@ -1352,6 +1390,15 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
                 )
                 .run();
             }
+            return outcome;
+          }
+
+          if (
+            await skipOverSignedCeiling(
+              optimizedImage.optimizedSize,
+              optimizedImage.originalSize,
+            )
+          ) {
             return outcome;
           }
 

@@ -1453,3 +1453,33 @@ commit deferred 6 fresh results past the shard cap (they will be re-optimized ne
 
 - 窗口 A 说明"重放占满时一张都不优化、只刷新 PR"这条分支在真仓生效；
 - 窗口 B 说明"装得下的新图仍然照常交付"，不是把优化整体关掉。
+
+### 14.23 产物 >20MB 的图不再交付（2026-11-30）
+
+**决定**：优化后仍 >20MB 的图**不交付**——判 `product_too_large`、写负向缓存、在 PR body 的
+"Not optimized" 段落披露（`stays above 20 MB after optimization (over the signed-commit limit)`），
+public docs 写明。**不做自签方案**。
+
+**为什么可以不做**：这类图稀有（`pictures` 1153 张里产物最大 17.4MB，>20MB 一次都没出现）；
+为它维护一条无徽章的 REST 旁路，成本（第二条交付通道 + 无签名 + 额外测试面）远大于收益。
+R1"一律 Verified"从此没有例外。
+
+**行为变化**：
+
+| | 旧（§14.14/§14.19） | 新 |
+| --- | --- | --- |
+| 单张产物 >20MB | 走 REST 交付（无 Verified 徽章） | 跳过 + PR 披露 + 负向缓存 |
+| `deliveryRoute` 按大小转 REST | 可达 | **不可达**（20MB 源预算 ⇒ 产物和 <20MB；单张超大图已被跳过） |
+| REST 通道 | 大图 + fail-open 兜底 | 只剩 GraphQL 故障时的 fail-open（§14.19） |
+
+**实现**：`DeliverySkipReason = "out_of_memory" | "product_too_large"`；`skipOverSignedCeiling()`
+在内联产物与容器救回产物**两条路径之后**判定；`isDefinitiveSkip("product_too_large") === true`
+（同一源 + 同一工具链 ⇒ 同一产物，缓存后不再每轮重压）。
+
+**测试**：`isDefinitiveSkip` 新增一例；模板测试钉住披露文案（`tests/templates.test.ts`）。
+
+**文档**：`README.md`、`docs/marketplace-listing.md`、`public/docs/index.html` 同步；后者新增一段
+说明"产物 >20MB 不交付、也不会重试"。
+
+**没做**：没有真仓夹具（构造一张"压完仍 >20MB 且能被默认通道接受"的图成本高）；判定逻辑是纯
+数值比较 + 一条负向缓存写入，已由单测覆盖。

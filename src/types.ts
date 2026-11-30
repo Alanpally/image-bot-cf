@@ -82,6 +82,15 @@ export type SkipReason =
   "not_smaller" | "too_large" | "decode_failed" | "unsupported" | "ignored";
 
 /**
+ * 交付约束造成的跳过（不是 codec 的结论，由编排层判定）。
+ *
+ * `out_of_memory` = 步级隔离在 128MB 墙后补记；
+ * `product_too_large` = 产物超过 GitHub 签名提交（GraphQL）的 20MB 上限——按产品决定
+ * 不再走 REST 交付，直接跳过并在 PR 里披露（§14.23）。
+ */
+export type DeliverySkipReason = "out_of_memory" | "product_too_large";
+
+/**
  * 单张"没优化成"的结论（§2.2 D20：PR body 披露给仓库维护者）。
  *
  * `out_of_memory` 不是 codec 的结论（它是步级隔离在 128MB 墙后补记的），
@@ -89,7 +98,7 @@ export type SkipReason =
  */
 export interface SkippedImageInfo {
   path: string;
-  reason: SkipReason | "out_of_memory";
+  reason: SkipReason | DeliverySkipReason;
   /** 源文件字节数（渲染 Detail 尺寸列）。 */
   sizeBytes?: number;
   /** 兜底通道诊断标签（容器工具名/错误码），仅排查用，不进 PR 正文。 */

@@ -616,6 +616,10 @@ describe("跳过结论是否入库（§7.3：不缓存就会每轮重试）", ()
     expect(isDefinitiveSkip("too_large", "error:not_smaller")).toBe(true);
   });
 
+  it("产物超过签名上限（§14.23）→ 确定性结论，必须缓存", () => {
+    expect(isDefinitiveSkip("product_too_large")).toBe(true);
+  });
+
   it("容器故障 / 未配置 → 不缓存（下一轮重试）", () => {
     expect(isDefinitiveSkip("too_large")).toBe(false);
     expect(isDefinitiveSkip("too_large", "error:no_binding")).toBe(false);
