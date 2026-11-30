@@ -271,6 +271,11 @@ interface ScanResult {
   deferred: number;
   /** 被推迟的片数（诊断用）。 */
   deferredShards: number;
+  /**
+   * 扫描时刻已存在的 `imgbot*` 分支名（§14.24 粘性分片的片位快照）。
+   * 提交期用它分配新片，保证步骤重试时计划与首次一致。
+   */
+  branchesInUse: string[];
 }
 
 interface SkippedImage {
@@ -1259,6 +1264,9 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
             negativeCached,
             deferred: freshPlan.deferredFresh,
             deferredShards,
+            // §14.24：提交期必须用**同一份**片位快照，否则步骤重试（例如 commit 步 OOM）
+            // 会因为自己刚创建的分支而重排计划，把已优化的新图挤成"延后"（真仓实测丢 5 张）。
+            branchesInUse,
           };
         },
       );
@@ -1720,25 +1728,32 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
             const legacy = legacyPlan();
             shardPlan = legacy.shards;
             deferredFresh = legacy.deferred.length;
+            console.log(
+              `[OptimizeRun] ${params.repo}: truncated shard tips; falling back to full repack`,
+            );
           } else {
             const sticky = assembleStickyShards({
               replays: replayItems,
               fresh: freshItems,
               maxFilesPerPr: loaded.config.maxFilesPerPr,
-              branchesInUse: shardTips.tips.map((tip) => tip.branch),
+              // 用扫描期快照（而不是本轮 tips）：重试时计划必须与首次一致，
+              // 已提交的片由 `shardMatchesTip` 幂等跳过。
+              branchesInUse: scan.branchesInUse,
               maxShards: MAX_PR_SHARDS,
             });
-            if (sticky.deferredFresh > 0) {
-              // 新图装不下：保留旧行为（延后新图，重放绝不丢）。
-              const legacy = legacyPlan();
-              shardPlan = legacy.shards;
-              deferredFresh = legacy.deferred.length;
-            } else {
-              shardPlan = sticky.shards.map((shard) => ({
-                branch: shard.branch,
-                items: [...shard.replays, ...shard.fresh],
-              }));
-            }
+            // §14.24：`deferredFresh > 0` 是正常情况（重放占满片位），**不是**重排的理由——
+            // 重排会把所有旧片的内容挪一遍，反而把 §14.18 的整片跳过全部打掉（真仓实测：
+            // 8 个旧片里 5 个 head 变了）。装不下的新图延后即可，重放原样保留。
+            shardPlan = sticky.shards.map((shard) => ({
+              branch: shard.branch,
+              items: [...shard.replays, ...shard.fresh],
+            }));
+            deferredFresh = sticky.deferredFresh;
+            console.log(
+              `[OptimizeRun] ${params.repo}: sticky plan — ${shardPlan.length} shards ` +
+                `(${replayItems.length} replays, ${freshItems.length} fresh, ` +
+                `${deferredFresh} fresh deferred)`,
+            );
           }
           // 扫描阶段已按轮预算切过，这里再超限只可能是重放占位变化 → 把尾部新图延后
           if (deferredFresh > 0) {
