@@ -32,6 +32,7 @@ interface RunsSeed {
   bytes_after?: number | null;
   pr_number?: number | null;
   created_at: string;
+  finished_at?: string | null;
 }
 
 interface PullsSeed {
@@ -145,6 +146,22 @@ class FakeD1 {
 
   query(sql: string, args: unknown[]): Row[] {
     const norm = sql.replace(/\s+/g, " ").trim();
+
+    if (norm.startsWith("SELECT finished_at FROM runs")) {
+      const [installationId, repo] = args as [number, string];
+      const rows = this.runs
+        .filter(
+          (row) =>
+            row.installation_id === installationId &&
+            row.repo === repo &&
+            row.trigger === "manual" &&
+            row.finished_at != null,
+        )
+        .sort((a, b) =>
+          String(b.finished_at).localeCompare(String(a.finished_at)),
+        );
+      return rows.length > 0 ? [{ finished_at: rows[0].finished_at }] : [];
+    }
 
     if (norm.startsWith("SELECT COUNT(*) AS run_count")) {
       const [installationId, repo] = args as [number, string];
@@ -1986,5 +2003,69 @@ describe("路径编码", () => {
     expect(res?.status).toBe(202);
     expect(harness.lock.calls[0].name).toBe("repo:7/my org/my repo");
     expect(harness.lock.calls[0].desc.repo).toBe("my org/my repo");
+  });
+});
+
+describe("手动触发的 60s 冷却（§13.7 生产验收）", () => {
+  const run = (finishedAt: string | null) => ({
+    run_id: "run-1",
+    installation_id: 42,
+    repo: "o/r",
+    trigger: "manual",
+    state: "skipped_nochange",
+    created_at: new Date(Date.now() - 5 * 60_000).toISOString(),
+    finished_at: finishedAt,
+  });
+
+  it("上一次 manual run 刚结束 → 429 + retryAfterSeconds，且不启动 run", async () => {
+    const harness = makeHarness({
+      handlers: repoHandlers("o/r"),
+      seed: { runs: [run(new Date(Date.now() - 10_000).toISOString())] },
+    });
+
+    const res = await callApi(harness, "/api/repos/o/r/optimize", {
+      method: "POST",
+    });
+
+    expect(res?.status).toBe(429);
+    expect(res?.headers.get("retry-after")).toBeTruthy();
+    const body = (await res?.json()) as {
+      error: string;
+      retryAfterSeconds: number;
+    };
+    expect(body.error).toBe("cooldown");
+    expect(body.retryAfterSeconds).toBeGreaterThan(40);
+    expect(body.retryAfterSeconds).toBeLessThanOrEqual(50);
+    expect(harness.lock.calls).toHaveLength(0);
+  });
+
+  it("上一次 manual run 结束超过 60s → 正常 202", async () => {
+    const harness = makeHarness({
+      handlers: repoHandlers("o/r"),
+      seed: { runs: [run(new Date(Date.now() - 120_000).toISOString())] },
+    });
+
+    const res = await callApi(harness, "/api/repos/o/r/optimize", {
+      method: "POST",
+    });
+
+    expect(res?.status).toBe(202);
+    const body = (await res?.json()) as { cooldownSeconds: number };
+    expect(body.cooldownSeconds).toBe(60);
+    expect(harness.lock.calls).toHaveLength(1);
+  });
+
+  it("仍在跑的那一轮（finished_at 为空）→ 不判冷却，交给并发锁合并", async () => {
+    const harness = makeHarness({
+      handlers: repoHandlers("o/r"),
+      seed: { runs: [run(null)] },
+    });
+
+    const res = await callApi(harness, "/api/repos/o/r/optimize", {
+      method: "POST",
+    });
+
+    expect(res?.status).toBe(202);
+    expect(harness.lock.calls).toHaveLength(1);
   });
 });

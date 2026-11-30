@@ -14,13 +14,16 @@ const state = {
   repoNotices: new Map(),
   savingSettings: new Set(),
   optimizing: new Set(),
+  /** §13.7：手动触发的冷却截止时间（fullName → epoch ms），后端 60s 闸的前端镜像。 */
+  optimizeCooldown: new Map(),
   stats: new Map(),
 };
 
 class ApiError extends Error {
-  constructor(message, status) {
+  constructor(message, status, payload = null) {
     super(message);
     this.status = status;
+    this.payload = payload;
   }
 }
 
@@ -92,6 +95,8 @@ async function api(path, options = {}) {
         "This installation has reached its daily optimization quota. Try again tomorrow.",
       private_quota_exceeded:
         "You reached the limit of private repositories on your current plan. Upgrade on GitHub Marketplace to enable more.",
+      cooldown:
+        "You just requested an optimization for this repository. Try again in a minute.",
       github_error: "GitHub could not be reached. Please try again.",
       internal_error: "The service had a problem. Please try again.",
     };
@@ -100,7 +105,7 @@ async function api(path, options = {}) {
       messages[response.status] ||
       data?.error ||
       "Something went wrong. Please try again.";
-    throw new ApiError(message, response.status);
+    throw new ApiError(message, response.status, data);
   }
   return data;
 }
@@ -825,11 +830,16 @@ function renderRepo(repo) {
     () => openSettings(repo),
   );
   const optimizing = state.optimizing.has(repo.fullName);
+  const cooling = (state.optimizeCooldown.get(repo.fullName) ?? 0) > Date.now();
   const optimizeButton = button(
-    optimizing ? "Requesting ..." : "Request new optimization",
+    optimizing
+      ? "Requesting ..."
+      : cooling
+        ? "Just requested — try again in a minute"
+        : "Request new optimization",
     "button button-primary optimize-button",
     () => requestOptimization(repo),
-    optimizing,
+    optimizing || cooling,
   );
   actions.append(settingsButton, detailButton, optimizeButton);
   controls.append(actions);
@@ -1174,6 +1184,16 @@ async function clearBranchSetting(repo) {
   await saveBranchSetting(repo);
 }
 
+/** 置灰按钮到指定秒数后（与后端冷却同源；到期自动恢复）。 */
+function startCooldown(key, seconds) {
+  if (!Number.isFinite(seconds) || seconds <= 0) return;
+  state.optimizeCooldown.set(key, Date.now() + seconds * 1000);
+  setTimeout(() => {
+    state.optimizeCooldown.delete(key);
+    render();
+  }, seconds * 1000);
+}
+
 async function requestOptimization(repo) {
   const key = repo.fullName;
   state.optimizing.add(key);
@@ -1188,20 +1208,32 @@ async function requestOptimization(repo) {
           "An optimization is already in progress for this repository. Your request was grouped with it.",
       });
     } else if (result.started) {
+      startCooldown(key, Number(result.cooldownSeconds) || 60);
       state.repoNotices.set(key, {
         kind: "success",
         message:
           "Optimization queued. We’ll update this repository when it’s ready.",
       });
     } else {
+      startCooldown(key, Number(result.cooldownSeconds) || 60);
       state.repoNotices.set(key, {
         kind: "info",
         message: "Your optimization request was received.",
       });
     }
   } catch (error) {
-    if (!handleUnauthorized(error))
+    if (handleUnauthorized(error)) return;
+    // §13.7：后端 60s 冷却（并发锁之外的第二道闸）→ 置灰并按服务端给的秒数恢复。
+    if (error.status === 429 && error.payload?.error === "cooldown") {
+      const seconds = Number(error.payload.retryAfterSeconds) || 60;
+      startCooldown(key, seconds);
+      state.repoNotices.set(key, {
+        kind: "info",
+        message: `You just requested an optimization for this repository. Try again in ${seconds}s.`,
+      });
+    } else {
       state.repoNotices.set(key, { kind: "error", message: error.message });
+    }
   } finally {
     state.optimizing.delete(key);
     render();

@@ -60,8 +60,9 @@ wrangler d1 execute image-bot-db --remote --json --command \
 
 预期：新增一行 `trigger=manual`，几秒内到 `skipped_nochange`，**不产生 PR**。
 
-**已知**：并发锁只拦"正在跑"的 run；该仓一个 run 只活 4–5 秒，所以间隔十几秒的连点会各开一个
-run。这是当前口径，不是缺陷。
+**冷却**：上一次 **manual** run 结束 60 秒内再点，接口返回 **429** `cooldown`（带
+`retryAfterSeconds`），按钮置灰；只有"上一轮还在跑"才会走 202 `coalesced`。所以第二次点击如果
+距上次结束不足 60 秒，预期是 429 而不是 202。
 
 ## 收尾
 

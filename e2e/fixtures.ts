@@ -123,7 +123,7 @@ export type MockOptions = {
   /** Repos served by /api/repos (mutated in place as the app saves). */
   repos?: RepoFixture[];
   /** Response shape for a repo optimize request. */
-  optimize?: "started" | "coalesced";
+  optimize?: "started" | "coalesced" | "cooldown";
   /** Gate the optimize response so specs can observe the busy label. */
   optimizeGate?: Promise<void>;
   /** Called with every mocked request, useful for asserting payloads. */
@@ -200,10 +200,14 @@ export async function mockApi(page: Page, options: MockOptions = {}) {
             coalesced: true,
           });
         }
+        if (options.optimize === "cooldown") {
+          return json(route, 429, { error: "cooldown", retryAfterSeconds: 42 });
+        }
         return json(route, 202, {
           runId: "run_20261118",
           started: true,
           coalesced: false,
+          cooldownSeconds: 60,
         });
       }
 

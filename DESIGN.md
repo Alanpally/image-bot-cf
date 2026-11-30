@@ -670,9 +670,16 @@ GET  /api/repos/{o}/{r}/stats           → {totals, recentRuns[], pulls[]}
    | 远程 D1 写链路 | 仪表盘开关 → `repos.enabled` 1（打开）→ 0（关闭），D1 是唯一真相源 |
    | 手动触发 run | 202 → `runs` 落行（`trigger=manual`）→ **4.3–5.0s** 到 `skipped_nochange`（该仓已全部优化） |
 
-   **已知（产品口径待定）**：手动按钮没有冷却，只有并发锁。实测 5 次点击（间隔 12–30s）
-   产生 5 个 run，因为每个 run 只活 4–5 秒——锁只拦并发、不拦接连。`QUOTA_DAILY_RUNS` 默认 0
-   （不限），所以连点/脚本会持续消耗 CPU。是否加 60s 冷却（后端 + 前端置灰）待决定。
+   **冷却（2026-12-01 决定并落地）**：验收时发现并发锁只拦"正在跑"，拦不住接连点击
+   （实测 5 次点击产生 5 个 run，因为每个 run 只活 4–5 秒）。现在加第二道闸：
+
+   - **后端**：`optimizeRepo` 在并发锁之前查"上一次 **manual** run 的 `finished_at`"，
+     距今 <60s 就返回 **429** `{error:"cooldown", retryAfterSeconds}` + `Retry-After` 头，
+     不启动 run；正在跑的那一轮仍是 202 `coalesced`（锁语义不变）。
+   - **前端**：成功后按钮置灰并显示 `Just requested — try again in a minute`；
+     429 时按服务端给的秒数置灰，并在提示里写出剩余秒数。
+   - 测试：`tests/api.test.ts` 三例（刚结束 → 429 / 已过 60s → 202 / 仍在跑 → 交给锁），
+     e2e 两例（置灰、429 文案）。
 2. user token 在 D1 明文（平台静态加密）；如需应用层加密加 AES-GCM 即可，当前判定不必要。
 
 ---

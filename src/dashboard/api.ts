@@ -277,10 +277,17 @@ function appInstallUrl(env: Env): string | null {
   return slug ? `https://github.com/apps/${slug}/installations/new` : null;
 }
 
-function jsonResponse(body: unknown, status: number): Response {
+function jsonResponse(
+  body: unknown,
+  status: number,
+  extraHeaders: Record<string, string> = {},
+): Response {
   return new Response(JSON.stringify(body), {
     status,
-    headers: { "content-type": "application/json; charset=utf-8" },
+    headers: {
+      "content-type": "application/json; charset=utf-8",
+      ...extraHeaders,
+    },
   });
 }
 
@@ -684,6 +691,35 @@ async function listRepos(
 /* POST /api/repos/{owner}/{name}/optimize                                     */
 /* -------------------------------------------------------------------------- */
 
+/**
+ * 手动触发的冷却窗口（§13.7 生产验收发现：并发锁只拦"正在跑"，拦不住接连点击）。
+ *
+ * 一个 skipped_nochange 的 run 只活 4–5 秒，所以 10 秒后的第二次点击会合法地再开一个。
+ * 这里按"上一次 **manual** run 的 finished_at"再设一道 60s 闸；同时返回
+ * `retryAfterSeconds`，前端据此置灰按钮。
+ */
+export const MANUAL_COOLDOWN_MS = 60_000;
+
+/** 距离下次可触发还剩几秒（0 = 可以触发）。只统计**已结束**的手动 run。 */
+async function manualCooldownSeconds(
+  env: Env,
+  installationId: number,
+  repo: string,
+  now: number = Date.now(),
+): Promise<number> {
+  const row = await env.DB.prepare(
+    "SELECT finished_at FROM runs WHERE installation_id = ? AND repo = ? " +
+      "AND trigger = 'manual' AND finished_at IS NOT NULL " +
+      "ORDER BY finished_at DESC LIMIT 1",
+  )
+    .bind(installationId, repo)
+    .first<{ finished_at: string | null }>();
+  const finishedAt = row?.finished_at ? Date.parse(row.finished_at) : NaN;
+  if (!Number.isFinite(finishedAt)) return 0;
+  const left = finishedAt + MANUAL_COOLDOWN_MS - now;
+  return left > 0 ? Math.ceil(left / 1000) : 0;
+}
+
 async function optimizeRepo(
   env: Env,
   user: SessionUser,
@@ -698,6 +734,19 @@ async function optimizeRepo(
   }
   // URL 段大小写可能与 GitHub 规范名不一致 → 后续锁键/D1/描述符一律用规范名（P1）。
   fullName = access.fullName;
+
+  // 冷却在"并发锁"之前判：正在跑的那一轮由锁合并（202 coalesced），
+  // 这里只拦"上一轮刚结束就又点"。
+  const cooldown = await manualCooldownSeconds(
+    env,
+    access.installationId,
+    fullName,
+  );
+  if (cooldown > 0) {
+    return jsonResponse({ error: "cooldown", retryAfterSeconds: cooldown }, 429, {
+      "retry-after": String(cooldown),
+    });
+  }
 
   const desc: RunDescriptor = {
     run_id: crypto.randomUUID(),
@@ -721,6 +770,7 @@ async function optimizeRepo(
       runId: desc.run_id,
       started: result.started,
       coalesced: result.coalesced,
+      cooldownSeconds: MANUAL_COOLDOWN_MS / 1000,
     },
     202,
   );
