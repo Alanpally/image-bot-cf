@@ -904,6 +904,7 @@ button:focus-visible, a:focus-visible, input:focus-visible {
 .pull-list { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; margin: 0; padding: 0; list-style: none; }
 .pull-item { display: flex; min-width: 0; align-items: center; justify-content: space-between; gap: 10px; padding: 10px; border: 1px solid var(--line-strong); background: var(--paper-light); }
 .pull-summary { display: flex; align-items: center; gap: 8px; }
+.pull-branch { color: var(--muted); font-size: 11px; font-weight: 600; font-family: ui-monospace, "SFMono-Regular", Menlo, monospace; }
 .pull-dates { display: flex; flex-direction: column; gap: 3px; color: var(--muted); font-size: 11px; text-align: right; }
 .stats-loading { display: flex; align-items: center; gap: 9px; padding: 9px 0; color: var(--ink-soft); font-size: 12px; }
 .stats-error, .inline-error { display: flex; align-items: center; gap: 11px; color: var(--red-dark); font-size: 12px; }

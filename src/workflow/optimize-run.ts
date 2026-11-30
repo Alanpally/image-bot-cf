@@ -398,10 +398,10 @@ const IMAGE_CACHE_UPSERT =
   "result_size = excluded.result_size, optimized_at = excluded.optimized_at";
 
 const PULL_UPSERT =
-  "INSERT INTO pulls (installation_id, repo, pr_number, head_sha, state, opened_at) " +
-  "VALUES (?, ?, ?, ?, 'open', ?) " +
+  "INSERT INTO pulls (installation_id, repo, pr_number, branch, head_sha, state, opened_at) " +
+  "VALUES (?, ?, ?, ?, ?, 'open', ?) " +
   "ON CONFLICT(installation_id, repo, pr_number) DO UPDATE SET " +
-  "head_sha = excluded.head_sha, state = 'open', closed_at = NULL";
+  "branch = excluded.branch, head_sha = excluded.head_sha, state = 'open', closed_at = NULL";
 
 /** `image_cache` 命中键：`(repo, path, source_hash)`（§7.3）。 */
 function cacheKey(path: string, sourceHash: string): string {
@@ -2224,6 +2224,7 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
                   installationId,
                   params.repo,
                   prNumber,
+                  shard.branch,
                   shard.commitSha,
                   new Date().toISOString(),
                 )
@@ -2272,6 +2273,7 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
               installationId,
               params.repo,
               prNumber,
+              "imgbot",
               commitSha,
               new Date().toISOString(),
             )

@@ -466,11 +466,14 @@ CREATE TABLE pulls (
   installation_id INTEGER NOT NULL,
   repo            TEXT NOT NULL,
   pr_number       INTEGER NOT NULL,
+  branch          TEXT,                  -- D11：imgbot / imgbot-2…（旧行 NULL）
   head_sha        TEXT,
   state           TEXT,                  -- open|closed|merged
   opened_at       TEXT, closed_at        TEXT,
   PRIMARY KEY (installation_id, repo, pr_number)
 );
+-- D11 迁移（老库手动执行，`db/schema.sql` 已含新列）：
+--   ALTER TABLE pulls ADD COLUMN branch TEXT;
 
 CREATE TABLE settings (                  -- 仪表盘/手动覆盖项（分支覆盖等）
   installation_id INTEGER NOT NULL,

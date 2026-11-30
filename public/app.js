@@ -1042,6 +1042,7 @@ function renderPulls(repo, pulls) {
     const item = node("li", "pull-item");
     const summary = node("div", "pull-summary");
     summary.append(githubLink(repo.fullName, pull.prNumber));
+    if (pull.branch) summary.append(node("span", "pull-branch", pull.branch));
     summary.append(
       node(
         "span",

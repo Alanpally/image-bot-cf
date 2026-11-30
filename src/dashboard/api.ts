@@ -91,6 +91,8 @@ export interface RepoStats {
   }>;
   pulls: Array<{
     prNumber: number;
+    /** D11：分片分支名；旧行（迁移前）为 null。 */
+    branch: string | null;
     state: string | null;
     openedAt: string | null;
     closedAt: string | null;
@@ -955,12 +957,13 @@ async function repoStats(
     }>();
 
   const pullRows = await env.DB.prepare(
-    "SELECT pr_number, state, opened_at, closed_at FROM pulls " +
+    "SELECT pr_number, branch, state, opened_at, closed_at FROM pulls " +
       "WHERE installation_id = ? AND repo = ? ORDER BY opened_at DESC LIMIT ?",
   )
     .bind(installationId, fullName, RECENT_LIMIT)
     .all<{
       pr_number: number;
+      branch: string | null;
       state: string | null;
       opened_at: string | null;
       closed_at: string | null;
@@ -984,6 +987,7 @@ async function repoStats(
     })),
     pulls: (pullRows.results ?? []).map((row) => ({
       prNumber: row.pr_number,
+      branch: row.branch ?? null,
       state: row.state ?? null,
       openedAt: row.opened_at ?? null,
       closedAt: row.closed_at ?? null,
