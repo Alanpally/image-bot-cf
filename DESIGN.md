@@ -1440,3 +1440,16 @@ commit deferred 6 fresh results past the shard cap (they will be re-optimized ne
 `planWave(` 换成 `planDeliverableWave(`。
 
 **真仓复跑（2026-11-30）**：见下一节。
+
+**真仓复跑（2026-11-30，部署版本 `42b4b594`）**：
+
+| 窗口 | 构图 | run | 结果 |
+| --- | --- | --- | --- |
+| A | 26 张重放接近占满片位 + 1098 张待处理 | `e43f17ae` | `images_optimized: 0`；`image_cache` 55 → 55；PR 数 20 → 20 |
+| B | 关掉 10 个 PR 并删掉它们的缓存行（重放降到 26 张） | `b1635114` | `images_optimized: 26`；`image_cache` **26 → 52（+26）** |
+
+不变式 **`rows_after − rows_before == images_optimized`** 在两个窗口都成立。修复前同一构图是
+"14 张优化、+6 张落库"，8 张白烧。
+
+- 窗口 A 说明"重放占满时一张都不优化、只刷新 PR"这条分支在真仓生效；
+- 窗口 B 说明"装得下的新图仍然照常交付"，不是把优化整体关掉。
