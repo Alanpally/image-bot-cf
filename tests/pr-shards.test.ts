@@ -21,8 +21,10 @@ import {
   MAX_PR_SHARDS,
   PR_BODY_CHAR_BUDGET,
   PR_SOURCE_BYTES_BUDGET,
+  assembleStickyShards,
   estimatePrBodyChars,
   planDeliverableWave,
+  planFreshShards,
   planWave,
   trimShards,
   isShardBranch,
@@ -211,12 +213,19 @@ describe("workflow 接线（D18 P2）", () => {
     expect(helper).toContain("createCommit(");
   });
 
-  it("scan 用 planDeliverableWave 切本轮预算，commit 用 trimShards 兜底", () => {
+  it("scan 只用新图竞争空闲片位，commit 用粘性装配（§14.24）", () => {
     const scanAt = workflow.indexOf('"scan-tree"');
     const commitAt = workflow.indexOf('"commit"');
     const openPrAt = workflow.indexOf('step.do("open-pr"');
-    // §14.22：扫描期必须与提交期共用同一份合片计划，否则尾部新图会白优化。
-    expect(workflow.slice(scanAt, commitAt)).toContain("planDeliverableWave(");
+    // §14.24：重放固定留在产物分支，新图只看空闲片位；不再把它们混在一起重排。
+    expect(workflow.slice(scanAt, commitAt)).toContain("planFreshShards(");
+    expect(workflow.slice(scanAt, commitAt)).not.toContain(
+      "planDeliverableWave(",
+    );
+    expect(workflow.slice(commitAt, openPrAt)).toContain(
+      "assembleStickyShards(",
+    );
+    // 截断树 / 新图装不下时仍回退旧装配。
     expect(workflow.slice(commitAt, openPrAt)).toContain("trimShards(");
     expect(workflow.slice(commitAt, openPrAt)).toContain("MAX_PR_SHARDS");
   });
@@ -254,7 +263,7 @@ describe("workflow 接线（D18 P2）", () => {
     const openPrAt = workflow.indexOf('step.do("open-pr"');
     expect(openPrAt).toBeGreaterThan(-1);
     const openPr = workflow.slice(openPrAt);
-    expect(openPr).toContain("shards && shards.length > 1");
+    expect(openPr).toContain("shards && shards.length > 0");
     expect(openPr).toContain("findOpenPullByHead");
   });
 });
@@ -431,5 +440,147 @@ describe("§14.22：扫描期与提交期用同一份分片计划", () => {
     // 且确实有一部分新图被延后（不是把 40 张全选进来再丢）。
     expect(wave.deferredFresh).toBeGreaterThan(0);
     expect(wave.fresh.length + wave.deferredFresh).toBe(40);
+  });
+});
+
+describe("§14.24 粘性分片：新图只竞争空闲片位", () => {
+  const freshItem = (i: number, bytes = 1_000) => ({
+    path: `fresh/${String(i).padStart(4, "0")}.jpg`,
+    beforeBytes: bytes,
+  });
+
+  it("planFreshShards：装得下全取，按现有规则切片", () => {
+    const plan = planFreshShards(
+      Array.from({ length: 201 }, (_, i) => freshItem(i)),
+      200,
+      20,
+    );
+    expect(plan.shards.map((s) => s.length)).toEqual([200, 1]);
+    expect(plan.deferredFresh).toBe(0);
+  });
+
+  it("planFreshShards：超出片位的新图延后", () => {
+    const plan = planFreshShards(
+      Array.from({ length: 300 }, (_, i) => freshItem(i)),
+      50,
+      2,
+    );
+    expect(plan.shards).toHaveLength(2);
+    expect(plan.shards.flat()).toHaveLength(100);
+    expect(plan.deferredFresh).toBe(200);
+  });
+
+  it("planFreshShards：片位上限为 0 时全部延后", () => {
+    const plan = planFreshShards([freshItem(0), freshItem(1)], 200, 0);
+    expect(plan.shards).toEqual([]);
+    expect(plan.deferredFresh).toBe(2);
+  });
+
+  type Replay = { path: string; branch: string; beforeBytes: number };
+  const replay = (
+    path: string,
+    branch: string,
+    beforeBytes = 800,
+  ): Replay => ({ path, branch, beforeBytes });
+
+  it("assembleStickyShards：重放按分支分组，组内/组间稳定排序", () => {
+    const result = assembleStickyShards({
+      replays: [
+        replay("b.png", "imgbot"),
+        replay("z.png", "imgbot-2"),
+        replay("a.png", "imgbot"),
+      ],
+      fresh: [],
+      maxFilesPerPr: 200,
+      branchesInUse: ["imgbot-2", "imgbot"],
+      maxShards: MAX_PR_SHARDS,
+    });
+
+    expect(result.deferredFresh).toBe(0);
+    expect(result.shards.map((s) => s.branch)).toEqual(["imgbot", "imgbot-2"]);
+    expect(result.shards[0].replays.map((r) => r.path)).toEqual([
+      "a.png",
+      "b.png",
+    ]);
+    expect(result.shards[1].replays.map((r) => r.path)).toEqual(["z.png"]);
+    expect(result.shards.every((s) => s.fresh.length === 0)).toBe(true);
+  });
+
+  it("assembleStickyShards：新图跳过已占用分支名（imgbot/imgbot-2 → imgbot-3）", () => {
+    const result = assembleStickyShards({
+      replays: [replay("a.png", "imgbot")],
+      fresh: [freshItem(0), freshItem(1)],
+      maxFilesPerPr: 200,
+      branchesInUse: ["imgbot-2", "imgbot"],
+      maxShards: MAX_PR_SHARDS,
+    });
+
+    expect(result.shards.map((s) => s.branch)).toEqual([
+      "imgbot",
+      "imgbot-3",
+    ]);
+    expect(result.shards[1].fresh.map((f) => f.path)).toEqual([
+      "fresh/0000.jpg",
+      "fresh/0001.jpg",
+    ]);
+    expect(result.deferredFresh).toBe(0);
+  });
+
+  it("assembleStickyShards：没有空闲片位时新图全延后，重放原样保留", () => {
+    const replays = [
+      replay("a.png", "imgbot"),
+      replay("b.png", "imgbot-2"),
+    ];
+    const result = assembleStickyShards({
+      replays,
+      fresh: [freshItem(0), freshItem(1)],
+      maxFilesPerPr: 200,
+      branchesInUse: ["imgbot", "imgbot-2"],
+      maxShards: 2,
+    });
+
+    expect(result.shards.map((s) => s.branch)).toEqual(["imgbot", "imgbot-2"]);
+    expect(result.shards.flatMap((s) => s.replays)).toEqual(replays);
+    expect(result.shards.every((s) => s.fresh.length === 0)).toBe(true);
+    expect(result.deferredFresh).toBe(2);
+  });
+
+  it("assembleStickyShards：打乱输入顺序结果一致", () => {
+    const replays = [
+      replay("c.png", "imgbot-3"),
+      replay("a.png", "imgbot"),
+      replay("b.png", "imgbot-2"),
+    ];
+    const fresh = [freshItem(0), freshItem(1), freshItem(2)];
+    const ordered = assembleStickyShards({
+      replays,
+      fresh,
+      maxFilesPerPr: 2,
+      branchesInUse: ["imgbot", "imgbot-3"],
+      maxShards: MAX_PR_SHARDS,
+    });
+    const shuffled = assembleStickyShards({
+      replays: [...replays].reverse(),
+      fresh: [...fresh].reverse(),
+      maxFilesPerPr: 2,
+      branchesInUse: ["imgbot-3", "imgbot"],
+      maxShards: MAX_PR_SHARDS,
+    });
+
+    expect(shuffled).toEqual(ordered);
+  });
+
+  it("assembleStickyShards：只有非 imgbot 的重放时仍留在原分支", () => {
+    const result = assembleStickyShards({
+      replays: [replay("a.png", "imgbot-2")],
+      fresh: [],
+      maxFilesPerPr: 200,
+      branchesInUse: ["imgbot-2"],
+      maxShards: MAX_PR_SHARDS,
+    });
+
+    expect(result.shards).toHaveLength(1);
+    expect(result.shards[0].branch).toBe("imgbot-2");
+    expect(result.deferredFresh).toBe(0);
   });
 });

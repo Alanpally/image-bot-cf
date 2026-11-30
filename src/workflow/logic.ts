@@ -641,6 +641,121 @@ export function shardForPullRequests<T extends ShardItem>(
   return shards;
 }
 
+/** 只装新图的分片计划（§14.24 粘性分片：新图不参与重放所在片的竞争）。 */
+export interface FreshShardPlan<T> {
+  /** 本轮能交付的新图片（≤ `maxShards`）。 */
+  shards: T[][];
+  /** 因片位不足被延后到下一轮的新图张数。 */
+  deferredFresh: number;
+}
+
+/**
+ * 只把**新图**按 {@link shardForPullRequests} 的规则装片，最多 `maxShards` 片。
+ *
+ * 与 {@link planDeliverableWave} 的区别：重放不在这里占片位——它们固定留在产物所在的
+ * 已有分支上（§14.24），所以新图只需要竞争"空闲片位"。
+ */
+export function planFreshShards<T extends ShardItem>(
+  fresh: readonly T[],
+  maxFilesPerPr: number,
+  maxShards: number,
+): FreshShardPlan<T> {
+  const cap = Number.isFinite(maxShards)
+    ? Math.max(0, Math.floor(maxShards))
+    : 0;
+  const all = shardForPullRequests(fresh, { maxFilesPerPr });
+  const shards = all.slice(0, cap);
+  const deferredFresh = all
+    .slice(cap)
+    .reduce((sum, shard) => sum + shard.length, 0);
+  return { shards, deferredFresh };
+}
+
+/** 粘性分片的输入条目：重放必须带产物所在分支。 */
+export interface StickyReplay extends ShardItem {
+  branch: string;
+}
+
+/** 粘性分片：重放回到它产物所在的分支，新图独占空闲分支。 */
+export interface StickyShard<T extends StickyReplay, F extends ShardItem> {
+  branch: string;
+  replays: T[];
+  fresh: F[];
+}
+
+export interface StickyShardOptions<
+  T extends StickyReplay,
+  F extends ShardItem,
+> {
+  replays: readonly T[];
+  fresh: readonly F[];
+  maxFilesPerPr: number;
+  /** 当前 open 的 `imgbot*` 分支名（内部排序，调用方顺序无关）。 */
+  branchesInUse: readonly string[];
+  maxShards: number;
+}
+
+/**
+ * §14.24 粘性分片装配：**重放固定留在产物所在的分支，新图只进空闲分支**。
+ *
+ * 旧装配把"全部重放 + 新图"按路径序重排，新增几张图就会挪动几乎所有片的边界，
+ * 让 `shardMatchesTip`（§14.18 整片跳过）失效、每轮全量重传。这里按分支分组：
+ *   - 同一分支的重放合成一片（组内按 path 排序，组间按 branch 排序）；
+ *   - 新图用 {@link planFreshShards} 竞争 `maxShards - branchesInUse.length` 个空闲片位，
+ *     片名从 {@link shardBranch} 递增选取，并跳过已占用的名字。
+ *
+ * 无 I/O；`branchesInUse` 在内部排序，保证同一输入的确定性输出。
+ */
+export function assembleStickyShards<
+  T extends StickyReplay,
+  F extends ShardItem,
+>(
+  options: StickyShardOptions<T, F>,
+): { shards: Array<StickyShard<T, F>>; deferredFresh: number } {
+  const { replays, fresh, maxFilesPerPr, branchesInUse, maxShards } = options;
+  const inUse = [...new Set(branchesInUse)].sort((a, b) =>
+    a < b ? -1 : a > b ? 1 : 0,
+  );
+
+  const groups = new Map<string, T[]>();
+  for (const replay of replays) {
+    const group = groups.get(replay.branch);
+    if (group) group.push(replay);
+    else groups.set(replay.branch, [replay]);
+  }
+  const replayShards: Array<StickyShard<T, F>> = [...groups.keys()]
+    .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
+    .map((branch) => ({
+      branch,
+      replays: [...(groups.get(branch) ?? [])].sort((a, b) =>
+        a.path < b.path ? -1 : a.path > b.path ? 1 : 0,
+      ),
+      fresh: [] as F[],
+    }));
+
+  const freeSlots = Math.max(0, maxShards - inUse.length);
+  const freshPlan = planFreshShards(fresh, maxFilesPerPr, freeSlots);
+
+  const used = new Set<string>([
+    ...inUse,
+    ...replayShards.map((shard) => shard.branch),
+  ]);
+  const freshShards: Array<StickyShard<T, F>> = [];
+  let index = 0;
+  for (const items of freshPlan.shards) {
+    while (used.has(shardBranch(index))) index += 1;
+    const branch = shardBranch(index);
+    used.add(branch);
+    index += 1;
+    freshShards.push({ branch, replays: [], fresh: items });
+  }
+
+  return {
+    shards: [...replayShards, ...freshShards],
+    deferredFresh: freshPlan.deferredFresh,
+  };
+}
+
 export interface WavePlan<T> {
   /** 本轮要做的片（≤ `maxShards`，分支名已分配）。 */
   shards: ShardPlan<T>[];
