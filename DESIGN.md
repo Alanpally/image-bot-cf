@@ -564,7 +564,7 @@ DoD：§1.1 清单除仪表盘/计费外全部勾掉；R3/R5 关闭。
 
 DoD：仪表盘操作与原版 `Web/` 行为对齐；多租户限额生效。
 
-**状态（2026-11-28）**：仪表盘已落地（`public/` SPA + `src/dashboard/` OAuth/REST，操作对齐原版、文案见 D9）；计费层已落地（D17：五档 → 私有仓上限，`BILLING_MODE` 缺省 `off`，见 `src/quota.ts`）；Marketplace listing 文案已定稿并入库 `docs/marketplace-listing.md`；线上草稿仍未应用边界段（2026-11-30 核对：`isDraft: true`、`isPublic: false`，`fullDescription` 仍是旧句 “compresses every …”）。多租户限额**实现完毕**（D10/D16/D17），实际生效取决于 `BILLING_MODE`。
+**状态（2026-11-28）**：仪表盘已落地（`public/` SPA + `src/dashboard/` OAuth/REST，操作对齐原版、文案见 D9）；计费层已落地（D17：五档 → 私有仓上限，`BILLING_MODE` 缺省 `off`，见 `src/quota.ts`）；Marketplace listing 文案已定稿并入库 `docs/marketplace-listing.md`；线上草稿已应用且三段逐字一致（2026-11-30 复核；listing 仍 `isDraft: true`、`isPublic: false`，待审核/发布）。多租户限额**实现完毕**（D10/D16/D17），实际生效取决于 `BILLING_MODE`。
 
 **已撤下全部付费档（2026-11-28 后台删除，`GET /marketplace_listing/plans` 核实）：listing 只剩 `Open source`（15312，FREE \$0，`state: published`），原 Agency/Enterprise/Gold/Platinum（15417–15420）作废。** 依据是硬门槛而不是时机：付费计划要求 App 属组织（已转 `Alanpally`，✓）+ verified publisher + **≥100 installations**（实测 1，`scripts/installations.mjs`）；且这些计划删除前已 `state: "published"`，published 后不可编辑——改价只能删档重建、`plan_id` 随之变化。当时 0 订阅者，是唯一的零成本撤回窗口。
 
@@ -783,7 +783,7 @@ A 的“够用”没有依据）；② 接受 `imgbot-2` 这类分支与多个 P
 | P1   | 分片计算：按（≤`maxFilesPerPr` 图 且 正文 ≤60k 字符）切分 `optimized + plannedReplays`，路径序稳定                                                                                                                                                   | 单测覆盖长路径提前切片、恰好边界、单片小仓行为不变（✅ 2026-11-28）                                                   |
 | P2   | commit/open-pr 循环：每片 `base + 单 commit`，分支 `imgbot`/`imgbot-2`…，重放从各片 tip 树合并查找                                                                                                                                                   | ✅ 单测 + 接线断言；真仓 60 图 / 2 片 + 合并后收敛已验证（2026-11-28，§14.11）；**「800 图 / 4 片」不再单独跑**——同等规模已被 `pictures` 真仓覆盖：843 张 → 5 片（200×4 + 40），合并首片后跨片重放重打包成 4 片、640 个文件逐字节核对（§14.12）；1153 张全仓放开后按波次交付（≤20 片/波，D1 记录 11 轮 `pr_open`，19–44 张/轮），含 16.6MB 分片全 GraphQL Verified（§14.14、§14.19）                  |
 | P3   | 对账（方案 A）：每轮列 `imgbot*` 分支与本轮计划比对，计划外即清（连开着的 PR 一起关，否则会出现内容重叠的两个 PR）；计划在 `skipped_nochange` 时也权威——重放计入计划，待合并的 PR 因此不会被误删；webhook 不再盲删；巡检按 `imgbot(-n)?` 逐分支补 PR | ✅ 单测 4 条 + 接线断言；真仓：合并第一片后 `imgbot-2` 被关闭并删分支，合并完零残留（2026-11-28）；巡检多分片补 PR 的接线测试 4 条（2026-11-30，`tests/scheduled-sweep.test.ts`：逐分支补 PR / open PR 跳过 / 人类 tip 不碰 / 无分支零调用）                     |
-| P4   | 文案：`/docs/`、README、listing（“可能开多个 PR”）                                                                                                                                                                                                   | ✅ README + `/docs/`（2026-11-28，含 `maxFilesPerPr` 字段与“每片只报本片”）；**Marketplace listing 文案已入库 `docs/marketplace-listing.md`，线上草稿仍需人工粘贴**（2026-11-30 核对：`isDraft`，旧 intro 未改） |
+| P4   | 文案：`/docs/`、README、listing（“可能开多个 PR”）                                                                                                                                                                                                   | ✅ README + `/docs/`（2026-11-28，含 `maxFilesPerPr` 字段与“每片只报本片”）；**Marketplace listing 文案已入库并应用到线上草稿**（2026-11-30 复核三段逐字一致；仍 `isDraft`/未公开，待发布） |
 
 **P3 之后的收尾语义**：合并不再触发“盲删 imgbot”；改由下一轮 run 在 cleanup 里对账——
 列 `imgbot*` 分支、与本轮计划比对，计划外的关 PR + 删分支。计划的计算**先于**“无事可做”

@@ -8,8 +8,9 @@ gh api graphql -f query='query { marketplaceListing(slug:"image-bot-cf") {
   isDraft isPublic shortDescription fullDescription extendedDescription } }'
 ```
 
-核对结果：`extendedDescription` 已是 WebP 修正后的版本；**`fullDescription` 仍是被点名的旧句**
-“compresses every PNG, JPEG, GIF and SVG it finds”，没有大图/超量仓的边界披露。
+核对结果（2026-11-30 第二次，人工编辑后）：**Short / Full / Extended 三段与本文逐字一致**，
+`fullDescription` 已无 “compresses every …”。listing 仍 `isDraft: true`、`isPublic: false`
+（公开页 404），等 GitHub 审核/发布——文案已就绪，剩下的只是发布。
 
 下面这段是应该粘贴进草稿的最终文案（GraphQL 没有编辑 listing 的 mutation，只能后台人工改）。
 
