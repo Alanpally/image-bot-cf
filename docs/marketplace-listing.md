@@ -1,18 +1,19 @@
 # Marketplace listing copy
 
-**状态（2026-11-30 核对）**：线上 listing 仍是草稿——`isDraft: true`、`isPublic: false`
-（公开页 `https://github.com/marketplace/image-bot-cf` 404）。核对方式（只读）：
+**状态（2026-11-30 人工修改完成）**：线上 listing 的三段文案已按本文更新并提交审核——
+`isDraft: false`、`isPublic: false`（非草稿、未公开 = 审核中；公开页
+`https://github.com/marketplace/image-bot-cf` 暂 404）。核对方式（只读）：
 
 ```bash
 gh api graphql -f query='query { marketplaceListing(slug:"image-bot-cf") {
   isDraft isPublic shortDescription fullDescription extendedDescription } }'
 ```
 
-核对结果（2026-11-30 第二次，人工编辑后）：**Short / Full / Extended 三段与本文逐字一致**，
-`fullDescription` 已无 “compresses every …”。listing 仍 `isDraft: true`、`isPublic: false`
-（公开页 404），等 GitHub 审核/发布——文案已就绪，剩下的只是发布。
+核对结果（2026-11-30，人工编辑后）：**Short / Full / Extended 三段与本文逐字一致**，
+`fullDescription` 已无旧版 “compresses every PNG, JPEG, GIF and SVG it finds”。
+剩余外部事项只有 GitHub 审核通过后的公开发布，文案无需再改。
 
-下面这段是应该粘贴进草稿的最终文案（GraphQL 没有编辑 listing 的 mutation，只能后台人工改）。
+以下为线上生效文案的正本（GraphQL 只有读接口，后续改动仍需后台人工编辑）。
 
 ## Short description
 
@@ -47,7 +48,7 @@ Image-Bot-CF watches your repository for image changes and optimizes the PNG, JP
 
 ## 手工应用步骤
 
-1. GitHub → `Alanpally` → Settings → Developer settings → GitHub Apps → **Image-Bot-CF** → Edit。
-2. 打开 **Marketplace listing**，把上面三段分别粘到 Short / Full / Extended description。
-3. Save（草稿状态可保存）；发布仍走 GitHub 审核。
-4. 复核：再跑一次上面的 GraphQL 查询，确认 `fullDescription` 不再含 “compresses every”。
+1. ~~GitHub → `Alanpally` → Settings → Developer settings → GitHub Apps → **Image-Bot-CF** → Edit。~~
+2. ~~打开 **Marketplace listing**，把上面三段分别粘到 Short / Full / Extended description。~~
+3. ~~Save（草稿状态可保存）；发布仍走 GitHub 审核。~~（2026-11-30 已完成：已保存并提交审核）
+4. ✅ 复核：GraphQL 查询三段逐字一致，`fullDescription` 已无 “compresses every”。
