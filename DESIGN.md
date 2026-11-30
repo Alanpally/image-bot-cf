@@ -1321,32 +1321,60 @@ REST 降级）**，commit 步没有踩 128MB 内存墙：
 
 ### 14.21 解码内存闸门（2026-11-30，关闭 §14.16 ①）
 
-**问题**：旧守卫只看**面积**（>8MP）和**体积**（>15MB），但隔离内存吃的是解码后的
-**每像素字节**。同一张 6000×2000 的 PNG，8-bit 峰值 ≈ 72MB（能跑），16-bit 峰值 ≈ 96MB+
-（同一道闸门放行，然后撞 128MB 墙）。体积也不是代理指标：扁平 PNG 文件小、解码不小。
+**问题**：旧守卫只看**面积**（>8MP）和**体积**（>15MB），但 128MB 隔离内存吃的是
+"解码后的每像素字节 **＋ 工具链工作集**"。两种图会漏过去：16-bit PNG（解码缓冲翻倍）、
+以及任何走 oxipng 的大 PNG（见下）。
 
-**模型**：`峰值 ≈ 3 × (宽 × 高 × 4) + 宽 × 高 × max(0, 源每像素字节 − 4)`
+**模型**：`峰值 ≈ 宽 × 高 × (3×4 + max(0, 源每像素字节 − 4) + 额外工作集)`
 
-- `3×` 沿用 §6.2 的实测经验值（解码 RGBA ＋ 编码输入 ＋ 编码输出）；
-- 8-bit（PNG 8-bit / palette、JPEG、GIF）＝ 12 B/px ⇒ `MAX_INLINE_DECODE_PIXELS = 8,000,000`
-  对应 96MB，**与旧像素墙逐像素等价（零回归）**；
-- 16-bit RGBA PNG（`colorType 6`）源宽 8 B/px ⇒ 16 B/px，等价面积上限降到 **6MP**。
+| 路径 | 每像素峰值 | 等价内联上限 |
+| --- | --- | --- |
+| JPEG / GIF / 无额外工作集 | 12 B | 8.0MP（与旧像素墙**逐像素等价**） |
+| PNG 8-bit | 12 + **24（oxipng）** = 36 B | **2.66MP** |
+| PNG 16-bit（`colorType 6`） | 16 + 24 = 40 B | 2.4MP |
+
+**oxipng 的 24 B/px 是实测**（`tests/tmp` 相位剖析，本地 Node）：
+
+| 阶段 | 耗时 | RSS |
+| --- | --- | --- |
+| chunk 剥离 | 0ms | 不变 |
+| **oxipng** | **13,269ms** | 98MB → 257MB（**Δ159MB**） |
+| decode | 90ms | +52MB |
+| encode | 68ms | +5MB |
+
+它比整条 codec 管线还重——这就是旧 8MP 墙对 PNG 一直不安全的原因。
+
+**真仓验收（2026-11-30，`AlanVane/pictures`，run `6d2e6c9f`，版本 `bf14e49c`）**：
+两张 3600×1800 夹具（16-bit RGBA 678KB / 8-bit RGBA 939KB，各含 300KB tEXt）：
+
+| 夹具 | 判定 | 结果 |
+| --- | --- | --- |
+| `wide16.png`（40 B/px ≈ 249MB） | `too_large` → 容器 | 694,181 → **349,784（−49.6%）**，正向缓存行，PR 里可见 |
+| `wide8.png`（36 B/px ≈ 233MB） | 修前放行 → **OOM** | 批量步与单图兜底步各挂一次，`runs.error` 记 `out_of_memory` |
+
+`wide8` 的 OOM 是**既有缺陷**（旧 8MP 墙同样放行），本次验收把它测出来了；36 B/px 落地后
+同一张图改走容器。
 
 **实现**（`src/optimize/{dispatch,png}.ts`）：
 
 - `readPngHeader` 从 IHDR 读 `bitDepth`/`colorType`，`PNG_CHANNELS` 换算源每像素字节；
   JPEG 记 3、GIF 记 1；**读不到头部 → 不拦**（维持原行为，不因嗅探失败误杀）。
-- `exceedsDecodeBudget(header)` 取代 `exceedsPixelLimit`；解码后的复核走同一函数（兜"头部撒谎"）。
-- 超预算仍是 `too_large`——**不是跳过**：编排层 `optimize-run.ts:1311` 把它转容器通道
+- `pipelineBytesPerPixel` 单独表达工具链工作集（PNG 记 24），不与"源数据宽度"混在一起。
+- 超预算仍是 `too_large`——**不是跳过**：编排层 `optimize-run.ts:1311` 转容器通道
   （`optimizeViaContainer`，单张 ≤40MB）；容器压不动才落 `error:not_smaller` 并进负向缓存。
 
-**测试**（`tests/optimize.test.ts`）：8-bit 边界（8.0MP 过 / 8.0MP+1 拦）、16-bit 6MP 边界、
-同一 6.5MP 尺寸"8-bit 放行 / 16-bit 解码前拦截"、81MP 头部、`estimatePeakDecodeBytes` 数值。
+**代价（已接受的取舍）**：PNG 内联上限从 8MP 降到 2.66MP。1920×1080 截图仍内联（75MB）；
+**2560×1440 及以上转容器**——包括本仓 2000×1500 的标准夹具。文档站/设计稿站的大截图会走
+0.5 vCPU 的容器、当前逐张串行，run 变长、按实例时间计费。换来的是 3MP+ PNG 不再有 OOM 可能，
+且压缩率不降级（容器里是 `optipng -o2`；实测对比：oxipng −53% vs 只剥 chunk −32%，差约 21 个百分点）。
+
+**测试**：8-bit / 16-bit 边界、PNG 36 B/px 的三个尺寸档（2.07MP 内联、3.7MP 与 6.48MP 转容器）、
+81MP 头部。夹具拆分：`shot-small.png`（1000×750，0.75MP）承接内联编解码契约，
+`shot.png`（2000×1500，3MP）只用于尺寸/结构断言与 bench。
 
 **没做/待验证**：
 
-- 没有 16-bit PNG 真仓夹具。预期路径是"容器通道 → sharp"，但 sharp 对 16-bit PNG 是否
-  严格变小未实测；若 `not_smaller`，该图会进负向缓存（确定性结论，不再每轮重试）。
+- 容器里 `optipng` 对这批尺寸的实际压缩率没有做对照（本次只验证了路由与交付）。
 - 1/2/4-bit PNG 仍按 1 B/px 保守计，没有利用"源更窄"的余量——保守方向，不动。
 - 波次切块（`planOptimizeUnits`）仍按源字节 8MB 收口：切块发生在读取 blob 之前，拿不到头部；
   真正的逐块解码预算要等一次"头探针扫描"才做得了。

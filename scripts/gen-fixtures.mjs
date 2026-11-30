@@ -12,7 +12,7 @@
  *
  * 用法：node scripts/gen-fixtures.mjs
  */
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 
 const require = createRequire(import.meta.url);
@@ -136,15 +136,59 @@ async function shotPng() {
   ]);
 }
 
+/**
+ * shot-small.png：同 shot.png 的画面但 1000×750（0.75MP）。
+ *
+ * 用途：`dispatch` 的解码峰值闸门（§14.21）只放行 ≤2.6MP 的 PNG——3MP 的 shot.png 会转容器，
+ * 所以"内联编解码契约"类测试用这张小图；shot.png 保留给尺寸/结构与 bench 场景。
+ */
+async function shotSmall() {
+  // 读**已提交**的 shot.png 再缩放：重新生成 shotPng() 会因 sharp 版本差异产出不同字节，
+  // 那会把现有夹具基线一起改掉（§6.1 数字失准）。
+  const big = readFileSync(`${root}tests/fixtures/shot.png`);
+  const resized = await sharp(big)
+    .resize(1000, 750, { kernel: "nearest" })
+    .png({ compressionLevel: 6 })
+    .toBuffer();
+  const chunks = [
+    pngChunk("tEXt", Buffer.from(`Comment\x00${"generated fixture ".repeat(80)}`)),
+    pngChunk("eXIf", Buffer.from([0x4d, 0x4d, 0x00, 0x2a, 0x00, 0x00, 0x00, 0x08])),
+  ];
+  const bytes = new Uint8Array(resized);
+  let insertAt = 8;
+  for (;;) {
+    const length =
+      (bytes[insertAt] << 24) |
+      (bytes[insertAt + 1] << 16) |
+      (bytes[insertAt + 2] << 8) |
+      bytes[insertAt + 3];
+    const type = String.fromCharCode(
+      ...bytes.subarray(insertAt + 4, insertAt + 8),
+    );
+    if (type === "IDAT") break;
+    insertAt += 12 + length;
+  }
+  return Buffer.concat([
+    Buffer.from(bytes.subarray(0, insertAt)),
+    ...chunks,
+    Buffer.from(bytes.subarray(insertAt)),
+  ]);
+}
+
 const outputs = [
-  ["tests/fixtures/photo.jpg", await photoJpeg()],
-  ["tests/fixtures/shot.png", await shotPng()],
+  ["tests/fixtures/photo.jpg", await photoJpeg(), true],
+  ["tests/fixtures/shot.png", await shotPng(), true],
+  ["tests/fixtures/shot-small.png", await shotSmall(), false],
 ];
 
 mkdirSync(`${root}bench`, { recursive: true });
-for (const [rel, buf] of outputs) {
+for (const [rel, buf, mirror] of outputs) {
   writeFileSync(`${root}${rel}`, buf);
-  const benchRel = rel.replace("tests/fixtures/", "bench/");
-  writeFileSync(`${root}${benchRel}`, buf);
-  console.log(`${rel} + ${benchRel} <- ${buf.length} B`);
+  if (mirror) {
+    const benchRel = rel.replace("tests/fixtures/", "bench/");
+    writeFileSync(`${root}${benchRel}`, buf);
+    console.log(`${rel} + ${benchRel} <- ${buf.length} B`);
+  } else {
+    console.log(`${rel} <- ${buf.length} B`);
+  }
 }
