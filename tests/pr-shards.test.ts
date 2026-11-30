@@ -120,7 +120,7 @@ describe("shardForPullRequests（D18）", () => {
     }
   });
 
-  it("片数硬顶 20 改为\"延后\"：3000 张 @50 = 60 片，本轮只做 20 片", () => {
+  it('片数硬顶 20 改为"延后"：3000 张 @50 = 60 片，本轮只做 20 片', () => {
     const items = Array.from({ length: 3000 }, (_, i) => item(i));
     // 切片本身不做硬顶（放大片会突破字节预算）
     expect(shardForPullRequests(items, { maxFilesPerPr: 50 })).toHaveLength(60);
@@ -296,8 +296,9 @@ describe("字节闸门（§14.12：交付天花板是字节不是张数）", () 
     beforeBytes: bytes,
   });
 
-  it("大图按字节切，而不是按张数：3 张 6MB → 3 片", () => {
-    const items = [sized(1, 6 * MB), sized(2, 6 * MB), sized(3, 6 * MB)];
+  it("大图按字节切，而不是按张数：3 张 11MB → 3 片", () => {
+    // 两张 11MB = 22MB > 20MB 预算（§14.20），所以每片只能 1 张。
+    const items = [sized(1, 11 * MB), sized(2, 11 * MB), sized(3, 11 * MB)];
     const shards = shardForPullRequests(items, { maxFilesPerPr: 200 });
     expect(shards.map((s) => s.length)).toEqual([1, 1, 1]);
   });
@@ -327,16 +328,24 @@ describe("字节闸门（§14.12：交付天花板是字节不是张数）", () 
     ]);
   });
 
-  it("默认字节预算 = 单 PR 产物预算（源字节是产物的安全上界）", () => {
-    expect(PR_SOURCE_BYTES_BUDGET).toBe(10 * 1024 * 1024);
-    const items = Array.from({ length: 40 }, (_, i) => sized(i, 6 * MB));
+  it("默认字节预算 = GraphQL 产物上限（源字节是产物的安全上界）", () => {
+    expect(PR_SOURCE_BYTES_BUDGET).toBe(20 * 1024 * 1024);
+    const items = Array.from({ length: 40 }, (_, i) => sized(i, 11 * MB));
     const wave = planWave(items, 200);
-    // 每片 1 张（6MB），40 片 → 本轮 20 片、延后 20 张
+    // 每片 1 张（11MB；两张 22MB > 20MB），40 片 → 本轮 20 片、延后 20 张
     expect(wave.shards).toHaveLength(MAX_PR_SHARDS);
     expect(wave.deferred).toHaveLength(20);
   });
 
-  it("trimShards 只延后\"全是新优化\"的片，含重放的片必须保留", () => {
+  it("§14.20：壁纸尺寸（5.3MB 源）每片 3 张，而不是 1 张", () => {
+    const items = Array.from({ length: 6 }, (_, i) =>
+      sized(i, Math.round(5.3 * MB)),
+    );
+    const shards = shardForPullRequests(items, { maxFilesPerPr: 200 });
+    expect(shards.map((s) => s.length)).toEqual([3, 3]);
+  });
+
+  it('trimShards 只延后"全是新优化"的片，含重放的片必须保留', () => {
     type Item = { path: string; kind: "opt" | "replay" };
     const opt = (p: string): Item => ({ path: p, kind: "opt" });
     const replay = (p: string): Item => ({ path: p, kind: "replay" });
@@ -347,10 +356,7 @@ describe("字节闸门（§14.12：交付天花板是字节不是张数）", () 
     ];
 
     const trimmed = trimShards(shards, 2, (item) => item.kind === "opt");
-    expect(trimmed.shards.map((s) => s.branch)).toEqual([
-      "imgbot",
-      "imgbot-2",
-    ]);
+    expect(trimmed.shards.map((s) => s.branch)).toEqual(["imgbot", "imgbot-2"]);
     expect(trimmed.deferred.map((i) => i.path)).toEqual(["c"]);
   });
 });

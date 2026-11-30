@@ -331,9 +331,9 @@ describe("P1 修复辅助（staging ref 按 run 唯一 / tip 守卫复核）", (
 });
 
 describe("PR 负载预算（§4.3：张数 + 原始字节双上限）", () => {
-  it("常量按任务书口径：500 张 / 10MB", () => {
+  it("常量按任务书口径：500 张 / 20MB（= GraphQL 产物上限，§14.20）", () => {
     expect(MAX_PR_IMAGES).toBe(500);
-    expect(MAX_PR_TOTAL_BYTES).toBe(10 * 1024 * 1024);
+    expect(MAX_PR_TOTAL_BYTES).toBe(20 * 1024 * 1024);
   });
 
   it("边界：恰好等于上限通过，超一个单位失败", () => {
@@ -556,8 +556,9 @@ describe("mapLimit（commit 步重放取 blob 的并发闸门）", () => {
 });
 
 describe("交付通道选择（§14.14 / §14.19：GraphQL 安全区 vs REST blob 通道）", () => {
-  it("常量按实测口径：切片预算 10MB，GraphQL 产物上限 20MB", () => {
-    expect(MAX_PR_TOTAL_BYTES).toBe(10 * 1024 * 1024);
+  it("切片预算 = GraphQL 产物上限 20MB（§14.20：源字节是产物的安全上界）", () => {
+    // 产物 < 源 ⇒ 20MB 源预算永远不会产出 >20MB 的片；两个常量必须同值。
+    expect(MAX_PR_TOTAL_BYTES).toBe(GRAPHQL_PRODUCT_CEILING);
     expect(GRAPHQL_PRODUCT_CEILING).toBe(20 * 1024 * 1024);
   });
 

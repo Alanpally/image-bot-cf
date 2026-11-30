@@ -27,14 +27,6 @@ export const BATCH_SIZE = 10;
 export const MAX_PR_IMAGES = 500;
 
 /**
- * PR 负载预算（§4.3）：单 PR 的**原始文件字节**上限（additions 含重放）。
- *
- * 这是**切片预算**（决定一个 PR 装多少文件，管的是审阅体验），不是传输上限。
- * 传输上限见 {@link GRAPHQL_PRODUCT_CEILING}。
- */
-export const MAX_PR_TOTAL_BYTES = 10 * 1024 * 1024;
-
-/**
  * 单片**产物**字节还能走 GraphQL 通道的上限（§14.19 实测重定）。
  *
  * 三个数字来自 2026-11-29 的探针（Worker 发送端，不是本机）：
@@ -48,6 +40,17 @@ export const MAX_PR_TOTAL_BYTES = 10 * 1024 * 1024;
  * 超这个上限才降级到 REST（无 GitHub 签名 → 无 Verified 徽章）。
  */
 export const GRAPHQL_PRODUCT_CEILING = 20 * 1024 * 1024;
+
+/**
+ * PR 负载预算（§4.3）：单 PR 的**原始文件字节**上限（additions 含重放）。
+ *
+ * = {@link GRAPHQL_PRODUCT_CEILING}（§14.20）。这是**切片预算**（决定一个 PR 装多少文件），
+ * 之所以可以取到产物上限：契约是"严格变小才替换"，**产物 < 源**恒成立，所以 20MB 源预算
+ * ⇒ 单片产物之和 ≤ 20MB ⇒ 永远落在 GraphQL 安全区，不会因为"装得多"被降级到 REST。
+ * 以前是 10MB（§14.13 的旧产物预算）；实测照片产物/源 ≈ 0.85，10MB 源预算把 20MB 的
+ * GraphQL 余量浪费了 15%，直接表现为"壁纸仓 1 张/PR、~14 轮"（§14.20）。
+ */
+export const MAX_PR_TOTAL_BYTES = GRAPHQL_PRODUCT_CEILING;
 
 /**
  * GraphQL 提交失败能否**降级到 REST** 而不是判死整轮（§14.19）。
@@ -517,13 +520,15 @@ export const PR_BODY_FIXED_CHARS = 400;
 export const MAX_PR_SHARDS = 20;
 
 /**
- * 单片的**源字节**预算（默认 = 产物预算 {@link MAX_PR_TOTAL_BYTES}）。
+ * 单片的**源字节**预算（= 产物预算 {@link MAX_PR_TOTAL_BYTES} = {@link GRAPHQL_PRODUCT_CEILING}）。
  *
  * 为什么可以用源字节当闸门：契约是"严格变小才替换"（`dispatch` 只接受
  * `candidate.length < originalSize`），所以 **产物字节 < 源字节** 恒成立，源字节之和是
  * 产物之和的安全上界——按它切片永远不会在提交时才发现超预算。
  *
- * 代价是保守：照片通常压缩 5–10 倍，10MB 源预算只装得下 1–2 张。
+ * 为什么是 20MB 而不是更小：实测照片**产物/源 ≈ 0.85**（§14.20 的 D1 数据），
+ * 按更小的源预算切等于按不到预算就把片收口，代价是 PR 数成倍增加（壁纸仓 10MB 时 1 张/PR）。
+ * 注意 20MB 是**源**字节，产物最多 ~17MB，距 26.7MB body 仍有 §14.19 的余量。
  */
 export const PR_SOURCE_BYTES_BUDGET = MAX_PR_TOTAL_BYTES;
 
