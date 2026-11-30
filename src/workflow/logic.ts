@@ -649,6 +649,47 @@ export interface WavePlan<T> {
   deferredShards: number;
 }
 
+/** 交付波次里的一个条目：新图（`opt`）或已有产物的重放（`replay`）。 */
+export interface WaveDeliverable {
+  path: string;
+  /** 切片口径的字节数：新图用源字节，重放用产物字节。 */
+  beforeBytes?: number;
+  kind: "opt" | "replay";
+}
+
+/**
+ * §14.22：把**重放和新图放进同一份分片计划**，只挑出前 `maxShards` 片里的新图。
+ *
+ * 旧实现按 `ceil(replayBytes / PR_SOURCE_BYTES_BUDGET)` 估重放占几片，再给新图留预算；
+ * 提交期 `trimShards` 却是按**实际合片数**裁的。两个口径一旦不一致（慢合并窗口里很常见），
+ * 尾部新图就会"优化完再被丢弃"，下一轮重新优化再丢一次——每轮白烧 5–6 张（真仓 run
+ * `84c18e47` 实测）。用同一份计划选，提交期就没有可丢的新图了。
+ */
+export function planDeliverableWave<T extends WaveDeliverable>(
+  items: readonly T[],
+  maxFilesPerPr: number,
+  maxShards: number = MAX_PR_SHARDS,
+): {
+  fresh: Extract<T, { kind: "opt" }>[];
+  deferredFresh: number;
+  deferredShards: number;
+} {
+  const all = planPrShards(items, maxFilesPerPr);
+  const kept = all.slice(0, maxShards);
+  const rest = all.slice(maxShards);
+  return {
+    fresh: kept
+      .flatMap((shard) => shard.items)
+      .filter((item): item is Extract<T, { kind: "opt" }> => item.kind === "opt"),
+    deferredFresh: rest
+      .flatMap((shard) => shard.items)
+      .filter((item) => item.kind === "opt").length,
+    deferredShards: rest.filter((shard) =>
+      shard.items.some((item) => item.kind === "opt"),
+    ).length,
+  };
+}
+
 /**
  * 规划**一轮**的交付（§14.12 多轮交付）。
  *

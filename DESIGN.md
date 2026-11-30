@@ -1390,3 +1390,42 @@ REST 降级）**，commit 步没有踩 128MB 内存墙：
 - 1/2/4-bit PNG 仍按 1 B/px 保守计，没有利用"源更窄"的余量——保守方向，不动。
 - 波次切块（`planOptimizeUnits`）仍按源字节 8MB 收口：切块发生在读取 blob 之前，拿不到头部；
   真正的逐块解码预算要等一次"头探针扫描"才做得了。
+
+### 14.22 扫描期与提交期共用一份分片计划（2026-11-30）
+
+**症状（§14.18 真仓验收时抓到）**：慢合并窗口里连跑两轮（15 个 PR 全不合并），每轮都有
+5–6 张图被"优化完再丢弃"。run `84c18e47` 的日志同时出现：
+
+```
+wave 1 — 1089 images (69 shards) deferred to a later run
+commit deferred 6 fresh results past the shard cap (they will be re-optimized next run)
+```
+
+核对 `image_cache`：那 6 张（`Itaimbezinho` / `JTNPMilkyWay` / `JapanCrane` / `JinliStreet` /
+`KagamiMirror` / `Kinkakuji`）**一行都没写** —— 没交付、没缓存，下一轮重新优化、再被裁一次。
+
+**根因：两套口径。**
+
+| 阶段 | 口径 |
+| --- | --- |
+| 扫描（`planWave`） | `shardBudget = 20 − ceil(replayBytes / 20MB)`，把剩下的片位给新图 |
+| 提交（`trimShards`） | 按**实际合片数**裁，重放与新图按路径混排 |
+
+重放 48 张的产物字节只算出 8 片预算，实际混排后却是 17 个重放片 + 4 个新图片 = 21 片，
+于是尾部新图整片被延后——**优化已经发生，结果被扔掉**。
+
+**修法**：`planDeliverableWave(items, maxFilesPerPr, maxShards = 20)` —— 把重放和新图放进
+**同一份** `planPrShards` 结果，取前 20 片里的 `opt` 项作为本轮优化集；被延后的新图**根本不优化**。
+
+- **单调性保证**：提交期的列表是扫描期列表的子集（优化失败、陈旧重放只会让列表变短），
+  贪心按路径装片时片数只减不增 ⇒ 提交期不可能再出现"超 20 片的新图片"。
+  `trimShards` 保留为兜底（防止未来口径再次漂移）。
+- 扫描期返回的 `deferred` 改为"本轮不优化的**新图**数"——重放不受这片数上限影响，
+  它们属于已经开着的 PR。
+
+**验证**（`tests/pr-shards.test.ts`）：重放占满 20 片 → 0 张新图入选、重放占 10 片 → 只取前 10 片、
+装得下时全取、以及"选中的新图 + 全部重放重切后 ≤ 20 片"这条不变式；接线断言从 `planWave(`
+换成 `planDeliverableWave(`。
+
+**没做**：没有为这条修法再跑一轮真仓。下一次慢合并窗口应看到
+`wave 1 — N new images … deferred`，而 `commit deferred … past the shard cap` 消失。

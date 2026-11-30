@@ -22,6 +22,7 @@ import {
   PR_BODY_CHAR_BUDGET,
   PR_SOURCE_BYTES_BUDGET,
   estimatePrBodyChars,
+  planDeliverableWave,
   planWave,
   trimShards,
   isShardBranch,
@@ -210,11 +211,12 @@ describe("workflow 接线（D18 P2）", () => {
     expect(helper).toContain("createCommit(");
   });
 
-  it("scan 用 planWave 切本轮预算，commit 用 trimShards 兜底", () => {
+  it("scan 用 planDeliverableWave 切本轮预算，commit 用 trimShards 兜底", () => {
     const scanAt = workflow.indexOf('"scan-tree"');
     const commitAt = workflow.indexOf('"commit"');
     const openPrAt = workflow.indexOf('step.do("open-pr"');
-    expect(workflow.slice(scanAt, commitAt)).toContain("planWave(");
+    // §14.22：扫描期必须与提交期共用同一份合片计划，否则尾部新图会白优化。
+    expect(workflow.slice(scanAt, commitAt)).toContain("planDeliverableWave(");
     expect(workflow.slice(commitAt, openPrAt)).toContain("trimShards(");
     expect(workflow.slice(commitAt, openPrAt)).toContain("MAX_PR_SHARDS");
   });
@@ -358,5 +360,59 @@ describe("字节闸门（§14.12：交付天花板是字节不是张数）", () 
     const trimmed = trimShards(shards, 2, (item) => item.kind === "opt");
     expect(trimmed.shards.map((s) => s.branch)).toEqual(["imgbot", "imgbot-2"]);
     expect(trimmed.deferred.map((i) => i.path)).toEqual(["c"]);
+  });
+});
+
+describe("§14.22：扫描期与提交期用同一份分片计划", () => {
+  const MB = 1024 * 1024;
+  const item = (kind: "opt" | "replay", i: number, mb: number) => ({
+    kind,
+    path: `${kind === "replay" ? "a" : "b"}/${String(i).padStart(4, "0")}.jpg`,
+    beforeBytes: mb * MB,
+  });
+
+  it("重放占满 20 片时，一张新图都不优化（旧实现会白优化尾部新图）", () => {
+    // 100 张重放 × 5MB：每片 4 张（20MB）→ 25 片，前 20 片全是重放
+    const items = [
+      ...Array.from({ length: 100 }, (_, i) => item("replay", i, 5)),
+      ...Array.from({ length: 10 }, (_, i) => item("opt", i, 5)),
+    ];
+    const wave = planDeliverableWave(items, 200);
+    expect(wave.fresh).toHaveLength(0);
+    expect(wave.deferredFresh).toBe(10);
+    expect(wave.deferredShards).toBeGreaterThan(0);
+  });
+
+  it("重放占 10 片时，新图只取前 10 片能装下的部分", () => {
+    // 40 张重放 = 10 片；80 张新图 = 20 片。合计 30 片 → 只剩 10 片给新图 = 40 张
+    const items = [
+      ...Array.from({ length: 40 }, (_, i) => item("replay", i, 5)),
+      ...Array.from({ length: 80 }, (_, i) => item("opt", i, 5)),
+    ];
+    const wave = planDeliverableWave(items, 200);
+    expect(wave.fresh).toHaveLength(40);
+    expect(wave.deferredFresh).toBe(40);
+  });
+
+  it("装得下时全部优化，一件不延后", () => {
+    const items = [
+      ...Array.from({ length: 8 }, (_, i) => item("replay", i, 5)),
+      ...Array.from({ length: 12 }, (_, i) => item("opt", i, 5)),
+    ];
+    const wave = planDeliverableWave(items, 200);
+    expect(wave.fresh).toHaveLength(12);
+    expect(wave.deferredFresh).toBe(0);
+    expect(wave.deferredShards).toBe(0);
+  });
+
+  it("提交期不算白丢：选中的新图 + 全部重放重切后 ≤ 20 片", () => {
+    const items = [
+      ...Array.from({ length: 40 }, (_, i) => item("replay", i, 5)),
+      ...Array.from({ length: 80 }, (_, i) => item("opt", i, 5)),
+    ];
+    const wave = planDeliverableWave(items, 200);
+    const replays = items.filter((i) => i.kind === "replay");
+    const commitShards = planPrShards([...replays, ...wave.fresh], 200);
+    expect(commitShards.length).toBeLessThanOrEqual(MAX_PR_SHARDS);
   });
 });

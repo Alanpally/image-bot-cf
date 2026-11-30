@@ -77,7 +77,6 @@ import {
   GRAPHQL_PRODUCT_CEILING,
   MAX_PR_IMAGES,
   MAX_PR_SHARDS,
-  PR_SOURCE_BYTES_BUDGET,
   classifyScanEntry,
   sha256Hex,
   splitCommitMessage,
@@ -91,7 +90,7 @@ import {
   isStaleBase,
   mapLimit,
   planOptimizeUnits,
-  planWave,
+  planDeliverableWave,
   recoverableCommitFailure,
   trimShards,
   planPrShards,
@@ -1209,40 +1208,29 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
               afterKb: bytesToKb(hit.result_size),
             });
           }
-          // §14.12 多轮交付：先切好、只优化本轮能交付的那几片。
-          // 重放的产物同样要重传进 PR，所以先从片数预算里扣掉它们占的片。
-          const replayBytes = replayed.reduce(
-            (sum, r) => sum + r.afterBytes,
-            0,
+          // §14.22：重放和新图放进**同一份**分片计划，只优化"本轮真的能交付"的新图。
+          // 旧实现按字节估算重放占片、提交期再按实际片数裁剪，两个口径不一致时尾部新图
+          // 会"优化完再丢弃"，慢合并窗口里每轮白烧 5–6 张（真仓 run `84c18e47` 实测）。
+          const wave = planDeliverableWave(
+            [
+              ...replayed.map((r) => ({
+                kind: "replay" as const,
+                path: r.path,
+                beforeBytes: r.afterBytes,
+              })),
+              ...pending.map((entry) => ({
+                kind: "opt" as const,
+                path: entry.path,
+                beforeBytes: entry.size,
+                entry,
+              })),
+            ],
+            loaded.config.maxFilesPerPr,
           );
-          const replayShards =
-            replayBytes > 0
-              ? Math.ceil(replayBytes / PR_SOURCE_BYTES_BUDGET)
-              : 0;
-          const shardBudget = MAX_PR_SHARDS - replayShards;
-          const wave =
-            shardBudget <= 0
-              ? {
-                  // 重放已经占满本轮片数：这一轮只刷新 PR，不做新图。
-                  shards: [],
-                  deferred: pending,
-                  deferredShards: 0,
-                }
-              : planWave(
-                  pending.map((entry) => ({
-                    entry,
-                    path: entry.path,
-                    beforeBytes: entry.size,
-                  })),
-                  loaded.config.maxFilesPerPr,
-                  { maxShards: shardBudget },
-                );
-          const batches = planOptimizeUnits(
-            wave.shards.flatMap((shard) => shard.items.map((i) => i.entry)),
-          );
-          if (wave.deferred.length > 0) {
+          const batches = planOptimizeUnits(wave.fresh.map((i) => i.entry));
+          if (wave.deferredFresh > 0) {
             console.log(
-              `[OptimizeRun] ${params.repo}: wave 1 — ${wave.deferred.length} images ` +
+              `[OptimizeRun] ${params.repo}: wave 1 — ${wave.deferredFresh} new images ` +
                 `(${wave.deferredShards} shards) deferred to a later run`,
             );
           }
@@ -1259,7 +1247,7 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
             replayed,
             ownArtifactsSkipped,
             negativeCached,
-            deferred: wave.deferred.length,
+            deferred: wave.deferredFresh,
             deferredShards: wave.deferredShards,
           };
         },
