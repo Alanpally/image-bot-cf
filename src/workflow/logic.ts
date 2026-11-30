@@ -149,6 +149,53 @@ export function planOptimizeUnits<T extends { size: number }>(
 }
 
 /**
+ * 单个 `optimize-*` 步骤的**累计估算解码内存**预算（§14.16）。
+ *
+ * 与单图守卫的 `MAX_INLINE_DECODE_BYTES`（96MB）同量级，但口径是**一步之内的累计**：
+ * 源字节只是解码内存的代理（10 张 800KB 的 8MP 扁平 PNG 合计 8MB 源，解码却可达
+ * 260MB+），所以按 {@link estimateImageDecodeBytes} 累加收口。超出的图不丢、也不改
+ * 切块规则，交给后续步骤继续跑。
+ */
+export const OPTIMIZE_STEP_DECODE_BUDGET = 96 * 1024 * 1024;
+
+/**
+ * 按**估算解码内存**把一批条目切成"本步能扛的 head"与"留到后续步骤的 leftovers"。
+ *
+ * 契约（顺序即契约）：
+ *   1. 按输入顺序累加 `estimates[i] ?? 0`；
+ *   2. 累加后会超过 `budget` 的那张**及其后所有条目**进入 `leftovers`（不重排、
+ *      不跨组挑，避免同样输入重放时步骤序列漂移）；
+ *   3. `null` 估算（拿不到文件头）按 0 计，即不限制；
+ *   4. 第一张就超预算 → `head` 为空、`leftovers` 为全部——由调用方让它独占一步，
+ *      再交给单图兜底逻辑；
+ *   5. `estimates` 长度与 `entries` 不一致 → `RangeError`（调用方 bug，不能静默丢条目）。
+ */
+export function splitByDecodeBudget<T extends { path: string }>(
+  entries: readonly T[],
+  estimates: readonly (number | null)[],
+  budget: number = OPTIMIZE_STEP_DECODE_BUDGET,
+): { head: T[]; leftovers: T[] } {
+  if (estimates.length !== entries.length) {
+    throw new RangeError(
+      `estimates length (${estimates.length}) must match entries length (${entries.length})`,
+    );
+  }
+  const head: T[] = [];
+  const leftovers: T[] = [];
+  let used = 0;
+  for (let i = 0; i < entries.length; i += 1) {
+    const estimate = estimates[i] ?? 0;
+    if (leftovers.length > 0 || used + estimate > budget) {
+      leftovers.push(entries[i]);
+      continue;
+    }
+    head.push(entries[i]);
+    used += estimate;
+  }
+  return { head, leftovers };
+}
+
+/**
  * 步骤失败是不是 128MB 内存墙（§14.16）。
  *
  * 平台只给出错误文本（workerd 杀进程后没有结构化 code 可用），所以做保守匹配：

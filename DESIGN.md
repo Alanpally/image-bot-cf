@@ -1409,11 +1409,27 @@ REST 降级）**，commit 步没有踩 128MB 内存墙：
 - 容器单张耗时：7.4MB / 3MP 那条批量步 **14s**（含冷启动），6.48MP 那条 **19s**（同批还带了 2 张 JPEG）。
   都在步骤的 10 分钟预算内，但确实比内联（2.6s / 8.5s）慢一个量级。
 
+**步骤级解码预算（2026-12-01，设计师场景）**：
+
+- **症状**：10 张 800KB 的 8MP 扁平 PNG（合计正好 8MB 源字节）会被 `planOptimizeUnits` 放进
+  **同一步**，解压后 260MB+，整步 OOM。设计师导出的"大画布、低细节"PNG 正是这种形态——源字节
+  这个代理指标在这里判错得最离谱。
+- **做法**：批次步骤先一次性取下本块 blob（块本身 ≤8MB 源字节，不会因此变大），用
+  `estimateImageDecodeBytes`（复用头部解析 + `estimatePeakDecodeBytes`，含 oxipng 的 24 B/px）
+  逐个估算，再由 `splitByDecodeBudget` 按**原顺序**切出 `head`（累计 ≤96MB）与 `leftovers`。
+  `leftovers` 以确定性步骤名 `optimize-batch-{i}-r{k}` 插回队列继续跑（不丢、不重排）。
+- **首张就超预算**时让它独占这一步——否则 leftovers 会原样回插、死循环；这一张仍由单图守卫
+  与兜底逻辑裁决。
+- **不做头探针预扫**：扫描期拿不到 blob，为读头部额外下载一遍不划算。代价只有 leftovers 在
+  下一步重新下载（每张一次小块请求）。
+- **不变式**：单步累计估算 ≤96MB（单张超时独占）；顺序保持；`planOptimizeUnits` 的源字节/张数
+  上限、单图兜底步、`isMemoryLimitError` 判定全部保留。`OPTIMIZE_STEP_DECODE_BUDGET = 96MB`
+  与 `MAX_INLINE_DECODE_BYTES` 同量级：JPEG 仍约 3 张/步（与今天一致），设计师那类 PNG 变成
+  1 张/步（今天会炸）。
+
 **没做/待验证**：
 
 - 1/2/4-bit PNG 仍按 1 B/px 保守计，没有利用"源更窄"的余量——保守方向，不动。
-- 波次切块（`planOptimizeUnits`）仍按源字节 8MB 收口：切块发生在读取 blob 之前，拿不到头部；
-  真正的逐块解码预算要等一次"头探针扫描"才做得了。
 
 ### 14.22 扫描期与提交期共用一份分片计划（2026-11-30）
 
