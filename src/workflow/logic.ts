@@ -162,10 +162,11 @@ export const OPTIMIZE_STEP_DECODE_BUDGET = 96 * 1024 * 1024;
  * 按**估算解码内存**把一批条目切成"本步能扛的 head"与"留到后续步骤的 leftovers"。
  *
  * 契约（顺序即契约）：
- *   1. 按输入顺序累加 `estimates[i] ?? 0`；
+ *   1. 按输入顺序累加估算；
  *   2. 累加后会超过 `budget` 的那张**及其后所有条目**进入 `leftovers`（不重排、
  *      不跨组挑，避免同样输入重放时步骤序列漂移）；
- *   3. `null` 估算（拿不到文件头）按 0 计，即不限制；
+ *   3. `null` 估算（拿不到文件头 / 不认识的格式）按**满额**计 → 该图独占一步。
+ *      按 0 计会把它当"免费"，正是真仓 `optimize-batch-24` 仍 OOM 的形态；
  *   4. 第一张就超预算 → `head` 为空、`leftovers` 为全部——由调用方让它独占一步，
  *      再交给单图兜底逻辑；
  *   5. `estimates` 长度与 `entries` 不一致 → `RangeError`（调用方 bug，不能静默丢条目）。
@@ -184,7 +185,10 @@ export function splitByDecodeBudget<T extends { path: string }>(
   const leftovers: T[] = [];
   let used = 0;
   for (let i = 0; i < entries.length; i += 1) {
-    const estimate = estimates[i] ?? 0;
+    // 估算未知（读不到头部 / 不认识的格式）按**满额**计，让它独占一步：
+    // 按 0 计会把一批"看起来免费"的图放进同一步，正是真仓 `optimize-batch-24`
+    // 仍然 OOM 的形态（2026-12-01 验收）。宁慢不炸。
+    const estimate = estimates[i] ?? budget;
     if (leftovers.length > 0 || used + estimate > budget) {
       leftovers.push(entries[i]);
       continue;
