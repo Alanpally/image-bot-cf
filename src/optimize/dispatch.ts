@@ -153,6 +153,25 @@ export function exceedsDecodeBudget(header: ImageHeader): boolean {
   return estimatePeakDecodeBytes(header) > MAX_INLINE_DECODE_BYTES;
 }
 
+/**
+ * 按路径与源字节估算**解码峰值内存**（§14.16 编排层的步骤预算用）。
+ *
+ * 复用单图守卫的同一套模型：`detectFormat`（`.gif` 走 `isGifPath`）→
+ * `readDeclaredHeader` → `estimatePeakDecodeBytes`（PNG 含 oxipng 的 24 B/px 工作集）。
+ * 拿不到格式或文件头（未知扩展名 / 字节损坏）→ `null`，调用方按 0 计即不限制。
+ */
+export function estimateImageDecodeBytes(
+  path: string,
+  bytes: Uint8Array,
+): number | null {
+  const format: InternalFormat | null =
+    detectFormat(path) ?? (isGifPath(path) ? "gif" : null);
+  if (!format) return null;
+  const header = readDeclaredHeader(bytes, format);
+  if (!header) return null;
+  return estimatePeakDecodeBytes(header);
+}
+
 /** 按格式读头部并换算每像素源字节；拿不到头部返回 null。 */
 function readDeclaredHeader(
   bytes: Uint8Array,

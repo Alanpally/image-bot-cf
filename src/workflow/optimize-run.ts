@@ -45,7 +45,7 @@ import {
 } from "../github/wiki-git";
 import { optimizeViaContainer } from "../container/oversize-client";
 import { MAX_CONTAINER_INPUT_BYTES } from "../container/limits";
-import { optimizeImage } from "../optimize/dispatch";
+import { estimateImageDecodeBytes, optimizeImage } from "../optimize/dispatch";
 import type {
   CodecSet,
   DeliverySkipReason,
@@ -93,6 +93,7 @@ import {
   isStaleBase,
   mapLimit,
   planOptimizeUnits,
+  splitByDecodeBudget,
   planFreshShards,
   recoverableCommitFailure,
   shardForPullRequests,
@@ -290,6 +291,14 @@ interface SkippedImage {
 interface BatchResult {
   optimized: OptimizedImage[];
   skipped: SkippedImage[];
+}
+
+/**
+ * 批次步骤的产出：除统计外还携带**因估算解码内存超预算**没跑的条目，
+ * 由编排层插回队列作为后续步骤继续跑（不丢、不重排）。
+ */
+interface BatchStepResult extends BatchResult {
+  leftovers: TreeBlob[];
 }
 
 /** wiki 通道（§2.3 compressWiki）的单步产出。 */
@@ -1292,6 +1301,7 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
         entry: TreeBlob,
         client: GitDataClient,
         codecs: CodecSet,
+        preloaded?: Uint8Array,
       ): Promise<BatchResult> => {
         const outcome: BatchResult = { optimized: [], skipped: [] };
         /**
@@ -1329,7 +1339,9 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
           return true;
         };
         try {
-          const original = await client.getBlobRaw(owner, repo, entry.sha);
+          // 批次步骤已一次性取过 blob：优先复用，避免同一张图在同一轮下载两次。
+          const original =
+            preloaded ?? (await client.getBlobRaw(owner, repo, entry.sha));
           await env.STAGING.put(
             stagingKey(runId, entry.path, "orig"),
             original,
@@ -1366,7 +1378,9 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
               }
             }
             if (rescued) {
-              if (await skipOverSignedCeiling(rescued.length, original.length)) {
+              if (
+                await skipOverSignedCeiling(rescued.length, original.length)
+              ) {
                 return outcome;
               }
               await env.STAGING.put(
@@ -1460,22 +1474,71 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
         return outcome;
       };
 
+      /**
+       * 批次队列（步骤名确定性，重放同一输入得到同一序列）：
+       *   - 初始项 = scan-tree 切出的 `optimize-batch-{i}`；
+       *   - 某步按估算解码内存收口后，剩余条目以 `optimize-batch-{i}-r{k}` 插回队列
+       *     继续跑（`k` 对同一原始批次从 0 递增，不丢不重排）。
+       */
+      interface BatchTask {
+        name: string;
+        index: number;
+        /** 后续步骤的轮次 `k`（`optimize-batch-{i}-r{k}`）；原批次缺省。 */
+        followup?: number;
+        entries: TreeBlob[];
+      }
+
       const batchResults: BatchResult[] = [];
-      for (let index = 0; index < scan.batches.length; index++) {
-        const batch = scan.batches[index];
+      const batchQueue: BatchTask[] = scan.batches.map((entries, index) => ({
+        name: `optimize-batch-${index}`,
+        index,
+        entries,
+      }));
+      const followupCounts = scan.batches.map(() => 0);
+
+      while (batchQueue.length > 0) {
+        const task = batchQueue.shift()!;
+        const { index } = task;
         try {
-          const result = await step.do<BatchResult>(
-            `optimize-batch-${index}`,
+          const result = await step.do<BatchStepResult>(
+            task.name,
             STEP_CONFIG.optimizeBatch,
             async () => {
               await this.heartbeat(runId, installationId, params.repo);
               const { client } = await githubContext(env, installationId);
               const codecs = await getCodecSet();
-              const outcome: BatchResult = { optimized: [], skipped: [] };
+              const outcome: BatchStepResult = {
+                optimized: [],
+                skipped: [],
+                leftovers: [],
+              };
 
-              // §6.2：块内并发 = 1（128MB 内存墙）
-              for (const entry of batch) {
-                const one = await optimizeOne(entry, client, codecs);
+              // 块本身 ≤8MB 源字节：一次性取下来，按顺序与 entries 对齐。
+              // 并发 = 1（§6.2：128MB 内存墙）。
+              const blobs = await mapLimit(task.entries, 1, (entry) =>
+                client.getBlobRaw(owner, repo, entry.sha),
+              );
+              // §14.16：按**累计估算解码内存**收口，而不是只信源字节代理。
+              // 超出的条目原样进 leftovers，由编排层插回队列继续跑。
+              const estimates = blobs.map((blob, i) =>
+                estimateImageDecodeBytes(task.entries[i].path, blob),
+              );
+              const plan = splitByDecodeBudget(task.entries, estimates);
+              // 第一张就超预算：让它独占这一步（否则 leftovers 会原样插回队列 → 死循环），
+              // 单图守卫 / 兜底逻辑照旧裁决它。
+              const head =
+                plan.head.length > 0 ? plan.head : task.entries.slice(0, 1);
+              outcome.leftovers =
+                plan.head.length > 0 ? plan.leftovers : task.entries.slice(1);
+
+              // head 是 entries 的前缀，blobs[i] 与之一一对应（避免二次下载）。
+              for (let i = 0; i < head.length; i += 1) {
+                const one = await optimizeOne(
+                  head[i],
+                  client,
+                  codecs,
+                  blobs[i],
+                );
                 outcome.optimized.push(...one.optimized);
                 outcome.skipped.push(...one.skipped);
               }
@@ -1484,6 +1547,16 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
             },
           );
           batchResults.push(result);
+          if (result.leftovers.length > 0) {
+            const k = followupCounts[index] ?? 0;
+            followupCounts[index] = k + 1;
+            batchQueue.push({
+              name: `optimize-batch-${index}-r${k}`,
+              index,
+              followup: k,
+              entries: result.leftovers,
+            });
+          }
         } catch (err) {
           // 限速/5xx 让步进重试已经消化过了：不要再用单图模式重复烧一遍。
           // 尽力而为：跨重放时错误只剩 `{name, message}`（平台不保留类身份），
@@ -1492,14 +1565,20 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
           // 整块失败：块内 try/catch 拦不到 OOM（isolate 已死）。按单图独立步骤重跑，
           // 让"一张图打满内存"只损失这一张，其它图照常进 PR（§14.16）。
           console.warn(
-            `[OptimizeRun] ${params.repo}: optimize-batch-${index} failed ` +
-              `(${errorText(err)}); retrying ${batch.length} image(s) one by one`,
+            `[OptimizeRun] ${params.repo}: ${task.name} failed ` +
+              `(${errorText(err)}); retrying ${task.entries.length} image(s) one by one`,
           );
-          for (let j = 0; j < batch.length; j++) {
-            const entry = batch[j];
+          for (let j = 0; j < task.entries.length; j++) {
+            const entry = task.entries[j];
+            // 原批次保持旧命名 `optimize-image-{i}-{j}`；后续步骤带上轮次后缀，
+            // 保证同一 run 内步骤名唯一且确定性。
+            const singleName =
+              task.followup === undefined
+                ? `optimize-image-${index}-${j}`
+                : `optimize-image-${index}-r${task.followup}-${j}`;
             try {
               const single = await step.do<BatchResult>(
-                `optimize-image-${index}-${j}`,
+                singleName,
                 STEP_CONFIG.optimizeSingle,
                 async () => {
                   await this.heartbeat(runId, installationId, params.repo);
