@@ -659,7 +659,20 @@ GET  /api/repos/{o}/{r}/stats           → {totals, recentRuns[], pulls[]}
 
 ### 13.7 已知弱点与待办
 
-1. ~~**前端 e2e 只覆盖 mock API**~~（2026-11-30 已补）：`e2e/` 的 5 个 spec 仍是 mock（快、无依赖），另加 `e2e/real/` + `playwright.real.config.ts` 的真实链路——`wrangler dev` 起真 Worker、真 D1（`db/schema.sql` + 种子 session），只有 GitHub 是假的（`GITHUB_API_BASE` 指向 `e2e/real/mock-github.mjs`）。3 条：会话 → repo 列表（读 D1）、开关写 D1 并跨刷新保持、手动触发拿到 202 + `started:true`。`npm run e2e:real`，CI 已接线。仍不覆盖：真实 OAuth 回调、真实 GitHub、远程 D1（这些留给部署后人工验收）。
+1. ~~**前端 e2e 只覆盖 mock API**~~（2026-11-30 已补）：`e2e/` 的 5 个 spec 仍是 mock（快、无依赖），另加 `e2e/real/` + `playwright.real.config.ts` 的真实链路——`wrangler dev` 起真 Worker、真 D1（`db/schema.sql` + 种子 session），只有 GitHub 是假的（`GITHUB_API_BASE` 指向 `e2e/real/mock-github.mjs`）。3 条：会话 → repo 列表（读 D1）、开关写 D1 并跨刷新保持、手动触发拿到 202 + `started:true`。`npm run e2e:real`，CI 已接线。
+
+   **2026-12-01 生产人工验收通过**（清单见 `docs/post-deploy-checklist.md`）：
+
+   | 项 | 证据 |
+   | --- | --- |
+   | 真实 OAuth 回调 | `sessions` 0 → 1（`2026-11-30T15:51:22Z`）：`/api/auth/callback` 用 code 换 token 并**写远程 D1** |
+   | 真实 GitHub 数据 | 仪表盘列出 3 个已安装仓库，与 `repos` 表逐行一致 |
+   | 远程 D1 写链路 | 仪表盘开关 → `repos.enabled` 1（打开）→ 0（关闭），D1 是唯一真相源 |
+   | 手动触发 run | 202 → `runs` 落行（`trigger=manual`）→ **4.3–5.0s** 到 `skipped_nochange`（该仓已全部优化） |
+
+   **已知（产品口径待定）**：手动按钮没有冷却，只有并发锁。实测 5 次点击（间隔 12–30s）
+   产生 5 个 run，因为每个 run 只活 4–5 秒——锁只拦并发、不拦接连。`QUOTA_DAILY_RUNS` 默认 0
+   （不限），所以连点/脚本会持续消耗 CPU。是否加 60s 冷却（后端 + 前端置灰）待决定。
 2. user token 在 D1 明文（平台静态加密）；如需应用层加密加 AES-GCM 即可，当前判定不必要。
 
 ---
