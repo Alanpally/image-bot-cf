@@ -4,7 +4,7 @@
 
 Install from GitHub — public repositories are free, and no dashboard sign-in is required to start.
 
-An [Imgbot](https://github.com/imgbot/Imgbot)-compatible image optimization bot, rebuilt end-to-end on Cloudflare. Install it as a GitHub App: push images to your default branch and it opens — or updates in place — `imgbot*` pull requests with the lighter versions. Large repositories are split across a few PRs so each one stays inside GitHub's body and payload limits.
+An image optimization bot for GitHub, built end-to-end on Cloudflare. Install it as a GitHub App: push images to your default branch and it opens — or updates in place — `imgbot*` pull requests with the lighter versions. Large repositories are split across a few PRs so each one stays inside GitHub's body and payload limits. Existing `.imgbotconfig` files and `[ImgBot] Optimize images` PR conventions keep working — see [Migrating from Imgbot](#migrating-from-imgbot).
 
 Optimized images mean smaller files without sacrificing quality. Lossless compression is the default.
 
@@ -59,6 +59,16 @@ Place it at the repository root (all fields optional):
 - `maxFilesPerPr`: images per pull request (default **200**, clamped to 50–500). A 450-image run with the default opens three PRs (200 / 200 / 50); they can be merged in any order, one at a time
 - `prTitle` / `prBody`: replace the PR title and body wholesale; `{optimization_ratio}`, `{optimization_details}` and `{skipped_details}` still expand at runtime — free on every plan. `{skipped_details}` is the "not optimized" block: it is already placed in the built-in body, and a custom body shows it only if you include the tag
 - Limits per PR: `maxFilesPerPr` images **and** 20 MB of source bytes (every optimized file is strictly smaller than its original, so this bounds the payload to the same 20 MB that GitHub-signed commits allow). One run opens at most 20 PRs; anything beyond that is **deferred to a later run** rather than squeezed into oversized PRs. Each shard only reports its own files (`*Total` is that shard's total). Every commit is GitHub-signed: PRs stay under 20 MB of optimized bytes (GitHub's own hard limit is a 45 MB request payload). An image that would still exceed 20 MB after optimization is **not delivered** — it is skipped and listed in the PR's "Not optimized" section (it is rare, and unsigned commits are not worth a second delivery path). A file that cannot fit in a single PR even alone is reported through `skipped_payload` with the numbers (narrow it with `ignoredFiles` or raise `minKBReduced`)
+
+## Migrating from Imgbot
+
+If you already run the original [Imgbot](https://github.com/imgbot/Imgbot), most of your setup carries over:
+
+- `.imgbotconfig` at the repository root is read as-is — same field names, same meanings (see above)
+- `prTitle` / `prBody` accept the same `{optimization_ratio}` and `{optimization_details}` placeholders, plus `{skipped_details}`
+- Pull requests land on the same `imgbot` / `imgbot-N` branch names, and the default title is still `[ImgBot] Optimize images`
+
+The one thing that changes is the installation: remove the Imgbot app before installing **image-bot-cf**, so the two aren't pushing to the same branch names.
 
 ## Development
 
