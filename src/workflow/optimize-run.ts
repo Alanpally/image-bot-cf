@@ -78,6 +78,7 @@ import {
   GRAPHQL_PRODUCT_CEILING,
   MAX_PR_IMAGES,
   MAX_PR_SHARDS,
+  assembleStickyShards,
   classifyScanEntry,
   sha256Hex,
   splitCommitMessage,
@@ -88,11 +89,13 @@ import {
   deliveryRoute,
   isDefinitiveSkip,
   isMemoryLimitError,
+  isShardBranch,
   isStaleBase,
   mapLimit,
   planOptimizeUnits,
-  planDeliverableWave,
+  planFreshShards,
   recoverableCommitFailure,
+  shardForPullRequests,
   trimShards,
   planPrShards,
   planShardReconcile,
@@ -268,6 +271,11 @@ interface ScanResult {
   deferred: number;
   /** 被推迟的片数（诊断用）。 */
   deferredShards: number;
+  /**
+   * 扫描时刻已存在的 `imgbot*` 分支名（§14.24 粘性分片的片位快照）。
+   * 提交期用它分配新片，保证步骤重试时计划与首次一致。
+   */
+  branchesInUse: string[];
 }
 
 interface SkippedImage {
@@ -1209,30 +1217,36 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
               afterKb: bytesToKb(hit.result_size),
             });
           }
-          // §14.22：重放和新图放进**同一份**分片计划，只优化"本轮真的能交付"的新图。
-          // 旧实现按字节估算重放占片、提交期再按实际片数裁剪，两个口径不一致时尾部新图
-          // 会"优化完再丢弃"，慢合并窗口里每轮白烧 5–6 张（真仓 run `84c18e47` 实测）。
-          const wave = planDeliverableWave(
-            [
-              ...replayed.map((r) => ({
-                kind: "replay" as const,
-                path: r.path,
-                beforeBytes: r.afterBytes,
-              })),
-              ...pending.map((entry) => ({
-                kind: "opt" as const,
-                path: entry.path,
-                beforeBytes: entry.size,
-                entry,
-              })),
-            ],
+          // §14.24 粘性分片：重放固定留在产物所在的分支，新图只竞争**空闲片位**。
+          // 先数当前 open 的 `imgbot*` 分支（与 cleanup 对账同一条 refs 列表接口），
+          // 空闲片位数 = MAX_PR_SHARDS - N；N 已满时本轮不优化新图。
+          const { client } = await githubContext(env, installationId);
+          const branchesInUse = (
+            await client.listRefsWithPrefix(owner, repo, IMGBOT_REF)
+          ).filter(isShardBranch);
+          const freshItems = pending.map((entry) => ({
+            path: entry.path,
+            beforeBytes: entry.size,
+            entry,
+          }));
+          const freshPlan = planFreshShards(
+            freshItems,
             loaded.config.maxFilesPerPr,
+            Math.max(0, MAX_PR_SHARDS - branchesInUse.length),
           );
-          const batches = planOptimizeUnits(wave.fresh.map((i) => i.entry));
-          if (wave.deferredFresh > 0) {
+          const batches = planOptimizeUnits(
+            freshPlan.shards.flat().map((item) => item.entry),
+          );
+          const deferredShards =
+            freshPlan.deferredFresh === 0
+              ? 0
+              : shardForPullRequests(freshItems, {
+                  maxFilesPerPr: loaded.config.maxFilesPerPr,
+                }).slice(freshPlan.shards.length).length;
+          if (freshPlan.deferredFresh > 0) {
             console.log(
-              `[OptimizeRun] ${params.repo}: wave 1 — ${wave.deferredFresh} new images ` +
-                `(${wave.deferredShards} shards) deferred to a later run`,
+              `[OptimizeRun] ${params.repo}: wave 1 — ${freshPlan.deferredFresh} new images ` +
+                `(${deferredShards} shards) deferred to a later run`,
             );
           }
 
@@ -1248,8 +1262,11 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
             replayed,
             ownArtifactsSkipped,
             negativeCached,
-            deferred: wave.deferredFresh,
-            deferredShards: wave.deferredShards,
+            deferred: freshPlan.deferredFresh,
+            deferredShards,
+            // §14.24：提交期必须用**同一份**片位快照，否则步骤重试（例如 commit 步 OOM）
+            // 会因为自己刚创建的分支而重排计划，把已优化的新图挤成"延后"（真仓实测丢 5 张）。
+            branchesInUse,
           };
         },
       );
@@ -1678,34 +1695,70 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
             return { status: "skipped_nochange" as const, debug };
           }
 
-          // D18/§14.12：按（张数 + 源字节 + 正文）切片；单片仓继续走下面的旧路径（零变化）。
-          // 源字节口径：新图用原图字节（严格变小 ⇒ 产物更小），重放用产物字节（就是要上传的量）。
-          const planned = trimShards(
-            planPrShards(
-              [
-                ...optimized.map((image) => ({
-                  path: image.path,
-                  kind: "opt" as const,
-                  image,
-                  beforeBytes: image.beforeBytes,
-                })),
-                ...plannedReplays.map((r) => ({
-                  path: r.path,
-                  kind: "replay" as const,
-                  replay: r,
-                  beforeBytes: r.afterBytes,
-                })),
-              ],
-              loaded.config.maxFilesPerPr,
-            ),
-            MAX_PR_SHARDS,
-            (item) => item.kind === "opt",
-          );
-          const shardPlan = planned.shards;
-          // 扫描阶段已按轮预算切过，这里再超限只可能是重放占位变化 → 把尾部新图延后
-          if (planned.deferred.length > 0) {
+          // §14.24 粘性分片：重放固定留在产物所在的分支，新图只进空闲分支。
+          // 这样已存在的片内容不变，`shardMatchesTip` 继续命中、0 字节重传。
+          const replayItems = plannedReplays.map((r) => ({
+            path: r.path,
+            branch: r.branch,
+            kind: "replay" as const,
+            replay: r,
+            beforeBytes: r.afterBytes,
+          }));
+          const freshItems = optimized.map((image) => ({
+            path: image.path,
+            kind: "opt" as const,
+            image,
+            beforeBytes: image.beforeBytes,
+          }));
+          // 兜底：树被截断或新图装不下时，回退到旧的"全部重排 + trimShards"装配。
+          const legacyPlan = () =>
+            trimShards(
+              planPrShards(
+                [...freshItems, ...replayItems],
+                loaded.config.maxFilesPerPr,
+              ),
+              MAX_PR_SHARDS,
+              (item) => item.kind === "opt",
+            );
+
+          let shardPlan: ReturnType<typeof legacyPlan>["shards"];
+          let deferredFresh = 0;
+          if (shardTips.truncated) {
+            // 截断树里的分支归属不可靠：保守用旧装配，避免把重放绑错分支。
+            const legacy = legacyPlan();
+            shardPlan = legacy.shards;
+            deferredFresh = legacy.deferred.length;
             console.log(
-              `[OptimizeRun] ${params.repo}: commit deferred ${planned.deferred.length} ` +
+              `[OptimizeRun] ${params.repo}: truncated shard tips; falling back to full repack`,
+            );
+          } else {
+            const sticky = assembleStickyShards({
+              replays: replayItems,
+              fresh: freshItems,
+              maxFilesPerPr: loaded.config.maxFilesPerPr,
+              // 用扫描期快照（而不是本轮 tips）：重试时计划必须与首次一致，
+              // 已提交的片由 `shardMatchesTip` 幂等跳过。
+              branchesInUse: scan.branchesInUse,
+              maxShards: MAX_PR_SHARDS,
+            });
+            // §14.24：`deferredFresh > 0` 是正常情况（重放占满片位），**不是**重排的理由——
+            // 重排会把所有旧片的内容挪一遍，反而把 §14.18 的整片跳过全部打掉（真仓实测：
+            // 8 个旧片里 5 个 head 变了）。装不下的新图延后即可，重放原样保留。
+            shardPlan = sticky.shards.map((shard) => ({
+              branch: shard.branch,
+              items: [...shard.replays, ...shard.fresh],
+            }));
+            deferredFresh = sticky.deferredFresh;
+            console.log(
+              `[OptimizeRun] ${params.repo}: sticky plan — ${shardPlan.length} shards ` +
+                `(${replayItems.length} replays, ${freshItems.length} fresh, ` +
+                `${deferredFresh} fresh deferred)`,
+            );
+          }
+          // 扫描阶段已按轮预算切过，这里再超限只可能是重放占位变化 → 把尾部新图延后
+          if (deferredFresh > 0) {
+            console.log(
+              `[OptimizeRun] ${params.repo}: commit deferred ${deferredFresh} ` +
                 "fresh results past the shard cap (they will be re-optimized next run)",
             );
           }
@@ -1731,7 +1784,9 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
             return { status: "skipped_nochange" as const };
           }
 
-          if (shardPlan.length > 1) {
+          // §14.24：单片但落在非 `imgbot` 分支（只剩 imgbot-N 的重放）也必须走分片循环，
+          // 否则会被旧单片路径重新收敛回 imgbot，破坏"重放固定留在原分支"。
+          if (shardPlan.length > 1 || shardPlan[0]?.branch !== "imgbot") {
             const committedShards: CommittedShard[] = [];
             // B-4（§14.18 波次重传）：按分支索引 tip，逐片判定"内容是否已经原样在 tip 里"。
             const tipByBranch = new Map(
@@ -1971,7 +2026,7 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
               status: "committed" as const,
               commitSha: committedShards[0].commitSha,
               shards: committedShards,
-              deferredFresh: planned.deferred.length,
+              deferredFresh,
               debug,
             };
           }
@@ -2010,7 +2065,7 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
             return {
               status: "committed" as const,
               commitSha: delivered.commitSha,
-              deferredFresh: planned.deferred.length,
+              deferredFresh,
               debug,
             };
           }
@@ -2124,7 +2179,7 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
               return {
                 status: "committed" as const,
                 commitSha: delivered.commitSha,
-                deferredFresh: planned.deferred.length,
+                deferredFresh,
                 debug,
               };
             } else {
@@ -2173,7 +2228,7 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
           return {
             status: "committed" as const,
             commitSha: newCommitSha,
-            deferredFresh: planned.deferred.length,
+            deferredFresh,
             debug,
           };
         },
@@ -2224,9 +2279,10 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
             skips: skipSummary,
           };
 
-          // D18：多片时每片一个 PR（各自只统计本片文件）；单片仓走旧路径，零变化。
+          // D18：每片一个 PR（各自只统计本片文件）；单片仓/单 `imgbot` 片仍走旧路径，零变化。
+          // §14.24：单个非 `imgbot` 的粘性片也在这里开 PR（不能落回 IMGBOT_REF）。
           const shards = committed.shards;
-          if (shards && shards.length > 1) {
+          if (shards && shards.length > 0) {
             let firstPrNumber: number | null = null;
             for (const shard of shards) {
               const body = createPrBody(

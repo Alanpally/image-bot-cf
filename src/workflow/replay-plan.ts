@@ -174,8 +174,8 @@ export function shardMatchesTip(check: UnchangedShardCheck): boolean {
 }
 
 export interface ReplayResolution<T extends ReplayCandidate> {
-  /** 能解析出产物 blob 的重放（带 `blobSha`，提交时直接取它）。 */
-  planned: Array<T & { blobSha: string }>;
+  /** 能解析出产物 blob 的重放（带 `blobSha`/`branch`，提交时固定回原分片）。 */
+  planned: Array<T & { blobSha: string; branch: string }>;
   /** 产物不可达 = 陈旧缓存行（调用方负责删行，让下一轮重新优化）。 */
   stale: T[];
 }
@@ -202,8 +202,14 @@ export function resolveReplays<T extends ReplayCandidate>(
   tips: readonly ShardTip[],
   ownArtifacts: ReadonlyMap<string, ReadonlySet<string>>,
 ): ReplayResolution<T> {
-  const planned: Array<T & { blobSha: string }> = [];
+  const planned: Array<T & { blobSha: string; branch: string }> = [];
   const stale: T[] = [];
+
+  // §14.24：多个 tip 命中同一 blob 时按分支名字典序取最小者，保证确定性
+  //（不依赖调用方传入的 tips 顺序）。
+  const orderedTips = [...tips].sort((a, b) =>
+    a.branch < b.branch ? -1 : a.branch > b.branch ? 1 : 0,
+  );
 
   for (const candidate of candidates) {
     const baseSha = baseTree.get(candidate.path);
@@ -219,25 +225,30 @@ export function resolveReplays<T extends ReplayCandidate>(
     };
 
     let picked: TipBlob | undefined;
-    for (const tip of tips) {
+    let pickedBranch: string | undefined;
+    for (const tip of orderedTips) {
       const blob = tip.tree.get(candidate.path);
       if (blob?.sha === candidate.resultHash && proven(blob)) {
         picked = blob;
+        pickedBranch = tip.branch;
         break;
       }
     }
     if (picked === undefined) {
-      for (const tip of tips) {
+      for (const tip of orderedTips) {
         const blob = tip.tree.get(candidate.path);
         if (proven(blob)) {
           picked = blob;
+          pickedBranch = tip.branch;
           break;
         }
       }
     }
 
-    if (picked === undefined) stale.push(candidate);
-    else planned.push({ ...candidate, blobSha: picked.sha });
+    if (picked === undefined || pickedBranch === undefined)
+      stale.push(candidate);
+    else
+      planned.push({ ...candidate, blobSha: picked.sha, branch: pickedBranch });
   }
 
   return { planned, stale };
