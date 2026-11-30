@@ -415,4 +415,21 @@ describe("§14.22：扫描期与提交期用同一份分片计划", () => {
     const commitShards = planPrShards([...replays, ...wave.fresh], 200);
     expect(commitShards.length).toBeLessThanOrEqual(MAX_PR_SHARDS);
   });
+
+  it("回归（run 0373477b）：排在 cap 之后的重放会挤掉新图，必须按提交期计划选", () => {
+    // 15 张 11MB 重放（路径在后，每片 1 张）+ 40 张 5MB 新图（路径在前，每片 4 张）。
+    // 旧实现只看"扫描期前 20 片"→ 40 张新图全入选；提交期合片 25 片 → 尾部 5 片新图被丢。
+    const items = [
+      ...Array.from({ length: 15 }, (_, i) => item("replay", i, 11)),
+      ...Array.from({ length: 40 }, (_, i) => item("opt", i, 5)),
+    ];
+    const wave = planDeliverableWave(items, 200);
+    const replays = items.filter((i) => i.kind === "replay");
+    const commitShards = planPrShards([...replays, ...wave.fresh], 200);
+    expect(commitShards.length).toBeLessThanOrEqual(MAX_PR_SHARDS);
+    // 关键不变式：选中的新图 + 全部重放，按提交期规则重切必须装得下；
+    // 且确实有一部分新图被延后（不是把 40 张全选进来再丢）。
+    expect(wave.deferredFresh).toBeGreaterThan(0);
+    expect(wave.fresh.length + wave.deferredFresh).toBe(40);
+  });
 });
