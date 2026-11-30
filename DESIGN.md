@@ -1171,9 +1171,10 @@ ALTER TABLE repos ADD COLUMN report_fingerprint TEXT;
 **测试**：`shardMatchesTip` 七例（一致/缺路径/sha 不同/tip 残留图片/额外非图片/base 移动/空 overlay）
 
 - `pr-shards` 的接线断言（跳过判定必须先于 `deliverShardViaRest`）。
-  **真仓验证未做**：判据是纯数据比对，且"跳过后 PR 不被对账关掉"依赖上面的 `plannedBranches` 修正；
-  下一次慢合并窗口（20 片开着再触发一轮）应在 `workflows instances describe` 里看到
-  `shard imgbot-N content already at tip` 且 PR 列表不变。
+  **真仓验证（2026-11-30 完成）**：慢合并窗口里 21 片有 **17 片**打印
+  `shard imgbot-N content already at tip … skipping upload` 并整片跳过；PR 编号集合、分支数都没变
+  （对账没有误关 PR）。残留的"新增图导致片边界漂移"由 §14.22 → §14.24 继续收紧，最终把
+  增量波次的重建数从 16/20 压到 **0**。
 
 **为什么不再往前走（2026-11-29 决定：接受现状）**：还有一类重传是"内容与 tip 一致、但 tip 落后于新 base"
 时的重建（典型：别的 PR 先合并）。理论上可以跳过，但 PR 会一直显示落后 base，仓库一旦要求
@@ -1237,10 +1238,10 @@ ALTER TABLE repos ADD COLUMN report_fingerprint TEXT;
 
 **未做/待验证**：
 
-- 真仓验证：`pictures` 重跑，预期那 5 片全部 graphql + Verified；同时观察 commit 步是否
-  OOM（若 OOM，回落 14MB，只覆盖 3 片）。
-- 20MB 是**单个 PR 的总产物**口径；一张 20MB 图独占一片时 body 26.7MB，仍在安全区。真出现
-  > 20MB 的单图，仍然只有 REST（无徽章）这一条路——那时才需要自签（§4.3 备胎 B / SSH 签名）。
+- ~~真仓验证：`pictures` 重跑~~ **已完成（2026-11-29）**：27 张 / 20 片全部 GraphQL + Verified、
+  0 个 REST，commit 步未 OOM（见本节末尾 16.6MB 档实测）。
+- ~~>20MB 单图只能走 REST~~ **已被 §14.23 取代（2026-11-30）**：产物超过 20MB 的图直接跳过并在
+  PR 里披露，自签方案不再考虑。
 - 探针脚本保留，但**本机只能验证 ≤2MB**（10s 上行超时）；要重定上限必须用 Worker 发送。
 
 **真仓验证（2026-11-29，`AlanVane/org-notes`）**：推一张 11.54MB 的 UHD JPEG（4MP 噪声 +
