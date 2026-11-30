@@ -76,10 +76,11 @@ describe("oxipng 无损候选（optimizeLossless）", () => {
   });
 
   it("纯元数据图：剥离候选仍在（oxipng 不回归旧行为）", async () => {
-    // shot.png 的 chunk 剥离行为与 optimizeLossless 并存；两者取小由 dispatch 保证
-    const shot = fixtureBytes("shot.png");
+    // shot-small.png（0.75MP）的 chunk 剥离行为与 optimizeLossless 并存；两者取小由 dispatch 保证。
+    // 3MP 的 shot.png 会过解码峰值闸门转容器（§14.21），这里测的是内联候选。
+    const shot = fixtureBytes("shot-small.png");
     const stripped = stripPngMetadata(shot);
-    const outcome = await optimizeImage("shot.png", shot, { codecs });
+    const outcome = await optimizeImage("shot-small.png", shot, { codecs });
     if (outcome.skipped === null) {
       expect(outcome.optimizedSize).toBeLessThanOrEqual(stripped.length);
     } else {

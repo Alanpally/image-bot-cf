@@ -62,6 +62,13 @@ export const MAX_INLINE_DECODE_BYTES =
 /** PNG 颜色类型 → 通道数（配合 `bitDepth` 换算每像素源字节）。 */
 const PNG_CHANNELS: Record<number, number> = { 0: 1, 2: 3, 3: 1, 4: 2, 6: 4 };
 
+/**
+ * §14.21：oxipng 的 wasm 工作集实测 ≈ **24 B/px**（6.48MP 夹具 RSS 98MB → 257MB，
+ * Δ159MB）。它比整条 codec 管线还重，所以 PNG 的预算必须在 12 B/px 之外再加这一项；
+ * 不加的话 6.48MP 的 8-bit PNG 会先过闸门、再在 isolate 里 OOM（真仓 run 实测）。
+ */
+const PNG_OXIPNG_BYTES_PER_PIXEL = 24;
+
 /** aggressive 模式的有损质量（§6.1 实测推荐值）。 */
 export const JPEG_AGGRESSIVE_QUALITY = 80;
 
@@ -111,13 +118,20 @@ export interface ImageHeader {
    * 缺省/低于 4 时按 RGBA 计——解码产物永远是 RGBA，不会因为源更窄而更省。
    */
   sourceBytesPerPixel?: number;
+  /**
+   * 额外的工作集系数（B/px）：PNG 给 oxipng 留 24，其余格式为 0。
+   * 与 `sourceBytesPerPixel` 分开，因为它衡量的是"工具链额外拷贝"，不是源数据宽度。
+   */
+  pipelineBytesPerPixel?: number;
 }
 
 /**
- * §6.2 峰值解码字节估算：`3 × RGBA + max(0, 源每像素字节 - RGBA)`。
+ * §6.2 峰值解码字节估算：
+ * `pixels × (3 × RGBA + max(0, 源每像素字节 − RGBA) + 额外工作集)`。
  *
- * 8-bit 图（含 palette / JPEG / GIF）恒定 12B/px，与旧像素墙的 8MP 完全等价；
- * 16-bit PNG（8B/px）算出 16B/px，等价像素上限降到 6MP——这就是它比"只看面积"更准的地方。
+ * 8-bit 图（palette / JPEG / GIF）是 12 B/px，与旧像素墙的 8MP 完全等价；
+ * 16-bit PNG（8B/px）是 16 B/px，等价上限 6MP；
+ * 再加上 oxipng 的 24 B/px，PNG 实际 36 B/px（等价 2.6MP）——这才是 PNG 的真实成本。
  */
 export function estimatePeakDecodeBytes(header: ImageHeader): number {
   const pixels = header.width * header.height;
@@ -126,8 +140,11 @@ export function estimatePeakDecodeBytes(header: ImageHeader): number {
     RGBA_BYTES_PER_PIXEL,
     Math.round(header.sourceBytesPerPixel ?? RGBA_BYTES_PER_PIXEL),
   );
+  const extra = Math.max(0, Math.round(header.pipelineBytesPerPixel ?? 0));
   return (
-    pixels * RGBA_BYTES_PER_PIXEL * 3 + pixels * (source - RGBA_BYTES_PER_PIXEL)
+    pixels * RGBA_BYTES_PER_PIXEL * 3 +
+    pixels * (source - RGBA_BYTES_PER_PIXEL) +
+    pixels * extra
   );
 }
 
@@ -151,6 +168,7 @@ function readDeclaredHeader(
       width: header.width,
       height: header.height,
       sourceBytesPerPixel: channels * depth,
+      pipelineBytesPerPixel: PNG_OXIPNG_BYTES_PER_PIXEL,
     };
   }
   if (format === "jpeg") {

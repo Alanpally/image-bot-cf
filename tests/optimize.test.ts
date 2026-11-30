@@ -107,7 +107,7 @@ describe("守卫（§6.2 内存墙）", () => {
     expect(exceedsByteLimit(MAX_INPUT_BYTES + 1)).toBe(true);
   });
 
-  it("解码峰值守卫：8-bit 等价 8MP（与旧像素墙零回归）", () => {
+  it("估算器基线：无额外工作集时 12 B/px（JPEG/GIF 与旧像素墙等价）", () => {
     expect(MAX_INLINE_DECODE_BYTES).toBe(8_000_000 * 12);
     // 8-bit：12B/px，8MP 恰好 96MB（边界算通过）
     expect(exceedsDecodeBudget({ width: 4000, height: 2000 })).toBe(false);
@@ -145,6 +145,24 @@ describe("守卫（§6.2 内存墙）", () => {
     expect(estimatePeakDecodeBytes({ width: 1000, height: 1000 })).toBe(
       12_000_000,
     );
+  });
+
+  it("解码峰值守卫：oxipng 的 24 B/px 计入后，PNG 等价上限 ≈2.6MP（§14.21 实测）", () => {
+    const png = (width: number, height: number, sourceBytesPerPixel = 4) => ({
+      width,
+      height,
+      sourceBytesPerPixel,
+      pipelineBytesPerPixel: 24,
+    });
+    expect(estimatePeakDecodeBytes(png(1000, 1000))).toBe(36_000_000);
+    // 1920×1080（2.07MP）→ 74.6MB，内联
+    expect(exceedsDecodeBudget(png(1920, 1080))).toBe(false);
+    // 2560×1440（3.7MP）→ 132MB，转容器
+    expect(exceedsDecodeBudget(png(2560, 1440))).toBe(true);
+    // 真仓夹具 3600×1800（6.48MP，8-bit）→ 233MB，转容器
+    expect(exceedsDecodeBudget(png(3600, 1800))).toBe(true);
+    // 16-bit 再加 4 B/px
+    expect(estimatePeakDecodeBytes(png(1000, 1000, 8))).toBe(40_000_000);
   });
 });
 
@@ -220,9 +238,10 @@ describe("JPEG（P1 无损 = 段剥离）", () => {
 });
 
 describe("PNG（P1 无损 = chunk 剥离 + 像素无损重编码）", () => {
-  it("shot.png 满足契约：要么严格变小且可再解码，要么 not_smaller —— 绝不更大/损坏", async () => {
-    const original = fixtureBytes("shot.png");
-    const outcome = await optimizeImage("shot.png", original, { codecs });
+  it("shot-small.png 满足契约：要么严格变小且可再解码，要么 not_smaller —— 绝不更大/损坏", async () => {
+    // 3MP 的 shot.png 会过解码峰值闸门转容器（§14.21），内联契约用小图测。
+    const original = fixtureBytes("shot-small.png");
+    const outcome = await optimizeImage("shot-small.png", original, { codecs });
 
     expect(outcome.originalSize).toBe(original.length);
 
@@ -232,9 +251,9 @@ describe("PNG（P1 无损 = chunk 剥离 + 像素无损重编码）", () => {
       expect(outcome.optimizedSize!).toBeLessThan(original.length);
       // 再解码通过且尺寸一致
       const decoded = await codecs.png!.decode(outcome.optimized!);
-      expect(decoded.width).toBe(2000);
-      expect(decoded.height).toBe(1500);
-      expect(decoded.data.length).toBe(2000 * 1500 * 4);
+      expect(decoded.width).toBe(1000);
+      expect(decoded.height).toBe(750);
+      expect(decoded.data.length).toBe(1000 * 750 * 4);
     } else {
       // 已充分压缩的截图可能无法更小 —— 两种结局都合法
       expect(["not_smaller", "decode_failed"]).toContain(outcome.skipped);
@@ -244,14 +263,16 @@ describe("PNG（P1 无损 = chunk 剥离 + 像素无损重编码）", () => {
   }, 60_000);
 
   it("剥离 tEXt/zTXt/iTXt/eXIf chunk 后严格变小且结构完好", async () => {
-    const original = fixtureBytes("shot.png");
+    const original = fixtureBytes("shot-small.png");
     const withMetadata = insertPngTextChunk(
       original,
       "Comment",
       "imgbot ".repeat(32),
     );
 
-    const outcome = await optimizeImage("shot.png", withMetadata, { codecs });
+    const outcome = await optimizeImage("shot-small.png", withMetadata, {
+      codecs,
+    });
 
     // 无论重编码是否更小，至少 chunk 剥离这一条候选必须成立
     expect(outcome.skipped).toBeNull();
@@ -259,7 +280,7 @@ describe("PNG（P1 无损 = chunk 剥离 + 像素无损重编码）", () => {
     expect(hasPngChunkType(outcome.optimized!, "tEXt")).toBe(false);
 
     const decoded = await codecs.png!.decode(outcome.optimized!);
-    expect(decoded.width).toBe(2000);
+    expect(decoded.width).toBe(1000);
   }, 60_000);
 });
 
@@ -348,7 +369,7 @@ describe("分派与守卫的异常路径", () => {
     expect(decode).not.toHaveBeenCalled();
   });
 
-  it("同样 6.5MP：8-bit PNG 进解码，16-bit 在解码前判 too_large（§14.16 ①）", async () => {
+  it("PNG 的 oxipng 成本计入闸门：6.5MP 转容器、2MP 内联（§14.21 真仓）", async () => {
     const pngHeader = (
       width: number,
       height: number,
@@ -367,28 +388,35 @@ describe("分派与守卫的异常路径", () => {
       return header;
     };
     const decode = vi.fn(async () => {
-      throw new Error("decoder must not run for the 16-bit image");
+      throw new Error("decoder must not run for gated images");
     });
     const spied: CodecSet = {
       png: { decode, encode: vi.fn(async () => new Uint8Array(1)) },
     };
 
-    // 3600×1800 ≈ 6.5MP：8-bit（12B/px ≈ 78MB）放行，16-bit RGBA（16B/px ≈ 104MB）拦截
+    // 3600×1800 8-bit：36B/px × 6.48MP ≈ 233MB —— 真仓里正是这张 OOM 了
     const wide = await optimizeImage(
-      "wide16.png",
-      pngHeader(3600, 1800, 16, 6),
+      "acc/wide8.png",
+      pngHeader(3600, 1800, 8, 6),
       { codecs: spied },
     );
     expect(wide.skipped).toBe("too_large");
     expect(decode).not.toHaveBeenCalled();
 
-    const narrow = await optimizeImage(
-      "wide8.png",
-      pngHeader(3600, 1800, 8, 6),
+    // 16-bit 同尺寸更贵，同样拦截
+    const wide16 = await optimizeImage(
+      "acc/wide16.png",
+      pngHeader(3600, 1800, 16, 6),
       { codecs: spied },
     );
+    expect(wide16.skipped).toBe("too_large");
+
+    // 1920×1080（2.07MP）≈ 75MB：仍在 isolate 里做
+    const hd = await optimizeImage("acc/hd.png", pngHeader(1920, 1080, 8, 6), {
+      codecs: spied,
+    });
     // 过了守卫才会碰解码器；解码器故意抛错 → decode_failed
-    expect(narrow.skipped).toBe("decode_failed");
+    expect(hd.skipped).toBe("decode_failed");
     expect(decode).toHaveBeenCalledTimes(1);
   });
 });

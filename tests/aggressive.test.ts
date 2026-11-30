@@ -168,10 +168,13 @@ describe("JPEG aggressive（mozjpeg q80，端到端）", () => {
 
 describe("PNG aggressive（低色夹具：量化无收益，回退无损）", () => {
   it("aggressive 与无损输出完全一致，且仍然只小才替换", async () => {
-    const original = fixtureBytes("shot.png");
+    // 3MP 的 shot.png 会过解码峰值闸门转容器（§14.21），内联契约用小图测。
+    const original = fixtureBytes("shot-small.png");
 
-    const lossless = await optimizeImage("shot.png", original, { codecs });
-    const aggressive = await optimizeImage("shot.png", original, {
+    const lossless = await optimizeImage("shot-small.png", original, {
+      codecs,
+    });
+    const aggressive = await optimizeImage("shot-small.png", original, {
       aggressive: true,
       codecs,
     });
@@ -188,9 +191,9 @@ describe("PNG aggressive（低色夹具：量化无收益，回退无损）", ()
       expect(aggressive.optimizedSize!).toBeLessThan(original.length);
       // 契约②：再解码通过
       const decoded = await codecs.png!.decode(aggressive.optimized);
-      expect(decoded.width).toBe(2000);
-      expect(decoded.height).toBe(1500);
-      expect(decoded.data.length).toBe(2000 * 1500 * 4);
+      expect(decoded.width).toBe(1000);
+      expect(decoded.height).toBe(750);
+      expect(decoded.data.length).toBe(1000 * 750 * 4);
     } else {
       expect(["not_smaller", "decode_failed"]).toContain(aggressive.skipped);
     }
