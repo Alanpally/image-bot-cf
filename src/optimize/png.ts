@@ -87,11 +87,18 @@ function readU32(bytes: Uint8Array, offset: number): number {
   );
 }
 
-/** 读取 IHDR 的宽高；非 PNG 或头部损坏时返回 null。 */
-export function readPngSize(
-  bytes: Uint8Array,
-): { width: number; height: number } | null {
-  if (bytes.length < 24 || !hasPngSignature(bytes)) return null;
+/** PNG IHDR 里与解码成本有关的部分；非 PNG 或头部损坏时返回 null。 */
+export interface PngHeader {
+  width: number;
+  height: number;
+  /** 位深：1 / 2 / 4 / 8 / 16。 */
+  bitDepth: number;
+  /** 颜色类型：0 灰度、2 RGB、3 调色板、4 灰度+alpha、6 RGBA。 */
+  colorType: number;
+}
+
+export function readPngHeader(bytes: Uint8Array): PngHeader | null {
+  if (bytes.length < 26 || !hasPngSignature(bytes)) return null;
   // IHDR 必须是第一个 chunk
   if (
     bytes[12] !== 0x49 ||
@@ -104,7 +111,20 @@ export function readPngSize(
   const width = readU32(bytes, 16);
   const height = readU32(bytes, 20);
   if (width === 0 || height === 0) return null;
-  return { width, height };
+  return {
+    width,
+    height,
+    bitDepth: bytes[24] ?? 0,
+    colorType: bytes[25] ?? 0,
+  };
+}
+
+/** 读取 IHDR 的宽高；非 PNG 或头部损坏时返回 null。 */
+export function readPngSize(
+  bytes: Uint8Array,
+): { width: number; height: number } | null {
+  const header = readPngHeader(bytes);
+  return header ? { width: header.width, height: header.height } : null;
 }
 
 function concat(parts: Uint8Array[]): Uint8Array {

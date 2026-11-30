@@ -205,7 +205,7 @@ Durable Object      D1                    R2
 Cron: 卡死 PR 巡检 · schedule 重跑 ──► Pages(P3): 仪表盘
    │
    ▼（超限路由，P2+）
-Containers(beta): sharp/image_optim 处理 ≥8MP/15MB 大图 + GIF 1:1 兜底
+Containers(beta): sharp/image_optim 处理解码峰值 >96MB（8-bit ≈8MP）/≥15MB 大图 + GIF 1:1 兜底
 ```
 
 ### 3.2 服务映射表
@@ -308,7 +308,7 @@ queued → scanning → optimizing → committing → pr_open
 | `init-run`               | D1 建 run 行、DO 抢锁（抢不到→防抖合并进现有 run）                                                                                                                                                                  | 3    | 30s                    | 幂等：`run_id` 已存在则直接成功                                                 |
 | `load-config`            | 取 `.imgbotconfig` blob 并解析（§2.3）                                                                                                                                                                              | 3    | 1min                   | 无文件 = 全默认                                                                 |
 | `scan-tree`              | 递归 tree → 过滤扩展名/忽略规则 → 与 `image_cache` 比对 → 待优化清单                                                                                                                                                | 3    | 5min                   | 输出 R2 key 清单（**步返回 ≤1MiB**，大清单分页为多步）                          |
-| `optimize-batch-{chunk}` | 每块 ≤10 图且 ≤8MB 源字节（§14.16）：取 blob→R2→按格式派发编解码→仅保留变小者→**结果入 R2（`.opt`）+ 记统计**（不再逐图建 blob，入库收敛到 commit 步）；整块失败 → `optimize-image-{i}-{j}` 单图兜底                | 2    | 10min，`cpu_ms:300000` | 并发=1；块内逐图 try/catch（只兜 JS 异常，OOM 靠步级隔离）；>8MP/15MB 路由 §6.3 |
+| `optimize-batch-{chunk}` | 每块 ≤10 图且 ≤8MB 源字节（§14.16）：取 blob→R2→按格式派发编解码→仅保留变小者→**结果入 R2（`.opt`）+ 记统计**（不再逐图建 blob，入库收敛到 commit 步）；整块失败 → `optimize-image-{i}-{j}` 单图兜底                | 2    | 10min，`cpu_ms:300000` | 并发=1；块内逐图 try/catch（只兜 JS 异常，OOM 靠步级隔离）；>96MB 峰值/15MB 路由 §6.3 |
 | `commit`                 | 人类守卫（tip 非 bot → `aborted_by_human`）→ 暂存分支重建 commit（D5 终稿）→ **GraphQL `createCommitOnBranch`（GitHub 自动 PGP 签名，§4.3-A）**→ imgbot 一次性 force 落位；步首过 `minKBReduced` 阈值门（全量口径） | 3    | 5min                   | 失败重试需幂等（先查 ref 当前 sha 是否已是产物）                                |
 | `open-pr`                | 阈值判断 → 创建/更新 PR（模板 §2.2）→ D1 记 `pulls`                                                                                                                                                                 | 3    | 5min                   | 与 `commit` 同为幂等关键路径                                                    |
 | `cleanup`                | R2 清暂存（TTL 双保险）、run 终态、释锁                                                                                                                                                                             | 3    | 1min                   | —                                                                               |
@@ -335,7 +335,7 @@ queued → scanning → optimizing → committing → pr_open
 | `.jpg/.jpeg`       | mozjpeg `jpegtran -optimize -copy none` → **自建 wasm**（`tools/jpegtran-wasm`，IJG jpegsrc 10，§11-2 已闭环）         | `@jsquash/jpeg`（mozjpeg 编码器，q80）                              | IJG/BSD、Apache-2.0 | 有损 dec 12ms/MP + enc 117ms/MP ≈ **130ms/MP**（实测 3MP 样张） |
 | `.png`             | **oxipng**（MIT，Rust→wasm，`@jsquash/oxipng`）+ chunk 剥离，双候选取小（2026-11-17 接入）                             | gifenc `quantize` 256/128 色两档 + `@jsquash/png` 编码取小（§9-R7） | MIT×2               | 无损 50–300ms/MP；有损 +量化 50–150ms/MP（渐变 −86.8%）         |
 | `.gif`             | **omggif 解码 + gifenc 重编码**（纯 JS、MIT×2；保色调色板 → 像素无损；2026-11-17 定稿，取代 gifsicle-wasm/GPL-2 路线） | `quantize` 128 色量化 + 与无损候选取小                              | MIT×2               | 实测：注释型 783B→141B；aggressive −25%；400×400 ≈33ms          |
-| 大图 ≥8MP 或 ≥15MB | → §6.3 Containers                                                                                                      | 同                                                                  | —                   | —                                                               |
+| 大图 解码峰值 >96MB（8-bit ≈8MP）或 ≥15MB | → §6.3 Containers                                                                                    | 同                                                                  | —                   | —                                                               |
 
 契约不变式（与原版一致）：**只有严格变小的文件才替换**；优化后所有非 SVG 图**解码验证**一次（原版用 ImageMagick reset 校验防损坏），校验失败即丢弃该文件结果。
 
@@ -345,7 +345,7 @@ PNG 有损（b 路线，2026-11-17 落地）：gifenc `quantize`（MIT）调色�
 ### 6.2 打包与运行约束（硬性）
 
 1. **禁止运行时编译 wasm**：`WebAssembly.compile` / `compileStreaming` / `instantiate(bytes)` / `instantiateStreaming` 在 workerd 全部禁用 → 编解码器必须**构建期 import**（wrangler 打包为 `WebAssembly.Module`），`@jsquash` 用 `init(WebAssembly.Module)` 注入（绕开其默认 fetch 加载器）。全部 codec 合计 ~10MB，64MiB bundle 上限无压力。
-2. **128MB 内存/隔离是真正的墙**（解码 RGBA 4B/px + 编码缓冲 ≈ 3× 峰值）：单图 >8MP（≈96MB）或 >15MB 直接走 §6.3 或跳过；`optimize-batch` 块内**并发=1**。
+2. **128MB 内存/隔离是真正的墙**（解码 RGBA 4B/px + 编码缓冲 ≈ 3× 峰值）：单图解码峰值 >96MB（8-bit ≈8MP）或 >15MB 直接走 §6.3 或跳过；`optimize-batch` 块内**并发=1**。
 3. 单线程：无 Web Worker/threads，SIMD 可用（`@jsquash/webp` 用 simd 版）。
 
 ### 6.3 Containers 兜底（✅ 已落地，2026-11-17）
@@ -354,7 +354,7 @@ PNG 有损（b 路线，2026-11-17 落地）：gifenc `quantize`（MIT）调色�
 > 传输偏差：`POST /optimize` 直传 base64 字节（非 R2 key）——容器无状态、无 R2 绑定，≤50MB 图在 Worker 100MB 上限内。
 > 客户端必须 `startAndWaitForPorts()` 后再 fetch（否则冷启动 connection refused，实测教训）。
 
-- 触发条件：像素 >8MP 或 文件 >15MB，或 GIF 有损（若 wasm 补丁未就绪）
+- 触发条件：估算解码峰值 >96MB（8-bit≈8MP、16-bit≈6MP，见 §14.21）或 文件 >15MB，或 GIF 有损（若 wasm 补丁未就绪）
 - 形态：`@cloudflare/containers` 容器（standard-1 起：0.5 vCPU / 4GiB），内跑 sharp / image_optim / gifsicle 原生二进制；Worker 经 DO `getByName(run_id)` 调用，HTTP 传 R2 key（不传字节流经 DO）
 - 生命周期注意：`sleepAfter` 以请求活动计时，长任务需 keepalive 触碰 storage；`startAndWaitForPorts()` 后再发请求
 - 可运行样板：`ccbikai/cloudflare-worker-image`（Worker+Container 图像服务已上线：`wrangler.jsonc` containers 配置、`getRandom` 路由、`onError` 降级、两段式 Rust Dockerfile 可直接对照；注意其编码器是通用 `image` crate，属"处理"非"优化"，压缩器仍按 §6.1 选型）
@@ -509,7 +509,7 @@ CREATE TABLE settings (                  -- 仪表盘/手动覆盖项（分支�
 | 步返回体积       | 仅 R2 key + 统计     | 1MiB/步                  | 清单分页                                                                               |
 | Workflow 并发    | —                    | 25 free / 10k paid       | —                                                                                      |
 | CPU/步           | 优化块最重           | 5min（`limits.cpu_ms`）  | 墙钟不限                                                                               |
-| 隔离内存         | 单图峰值 ~3×像素字节 | 128MB                    | 8MP/15MB 守卫                                                                          |
+| 隔离内存         | 单图峰值 ~3×像素字节 | 128MB                    | 解码峰值/15MB 守卫（§14.21）                                                           |
 | GitHub API       | ~N+10 调用           | 5,000/hr/installation    | 内容写入 1 次（GraphQL `createCommitOnBranch` 内联全量 base64）；PR 总字节量是唯一约束 |
 | 内容写入二级限速 | ~4                   | 80/min、500/hr           | 内联 tree 已规避                                                                       |
 | Queue 消息       | 1 条/运行            | 128KB                    | 只传描述符                                                                             |
@@ -807,7 +807,8 @@ A 的“够用”没有依据）；② 接受 `imgbot-2` 这类分支与多个 P
 2. 对账最初把“本轮无提交”当“所有分支都该删”，误删待合并 PR → 计划必须包含重放（已修）。
 3. 步骤输出里的 `debug` 字段在 `workflows instances describe` 中读不到（被截断/转义）→ **诊断数据要写 D1，不要挂 step output**。
 
-**下一步（建议新会话）**：把 `commit` 步骤的 GitHub client 抽成可注入，用假 client 在单测里复现「imgbot=50 文件、imgbot-2=10 文件、base=原图」，断言 `plannedReplays === 10`。秒级复现后再改，别再线上盲试。
+> **已关闭（§14.11）**：根因是重放解析到了 base 原图（`if (!oldTipTree.has(path))` 先到先得），修在
+> `replay-plan.ts` 的三级解析 + 七例单测。当初建议的"抽可注入 client 复现"因此不再需要。
 
 **回滚**：`DEFAULT_MAX_FILES_PER_PR` 改回 500 即关闭默认分片（2026-11-28 修复前用过一次；
 现已按 §14.5 恢复默认 200，并做过一次真仓验证，见 §14.11）；分片代码与测试保留。
@@ -961,7 +962,7 @@ base 重新优化），**绝不拿原图凑数**。实测坑：一条损坏的�
 步直接 `Worker exceeded memory limit`（run `failed`）。这类图既没过 8MP 也没过 15MB 的容器闸门，
 却在高熵 PNG 上把 128MB 打满。真实图片几乎不会这样（2.56MP 的 PNG 通常 <2MB），所以优先级低；
 两个方向：
-① 容器闸门改成"估算解码内存"（`width × height × 4 + 候选缓冲`），而不是只看像素/字节（**仍未做**）；
+① 容器闸门改成"估算解码内存"（`width × height × 4 + 候选缓冲`），而不是只看像素/字节（**已做，§14.21**）；
 ② `optimize-batch` 里对单张失败做隔离（~~现在一张 OOM 会带走整个 run~~ → §14.16：源字节切块 +
 单图兜底步，run 不再被一张图判死）。
 
@@ -1317,3 +1318,35 @@ REST 降级）**，commit 步没有踩 128MB 内存墙：
 
 > 观察：上一波关掉（未合并）的 PR 里的图会重新变成"未处理"候选——本次 25 张壁纸就是
 > 这样被重新优化的。这是"没合并 = 没交付"的正确语义，不是回退。
+
+### 14.21 解码内存闸门（2026-11-30，关闭 §14.16 ①）
+
+**问题**：旧守卫只看**面积**（>8MP）和**体积**（>15MB），但隔离内存吃的是解码后的
+**每像素字节**。同一张 6000×2000 的 PNG，8-bit 峰值 ≈ 72MB（能跑），16-bit 峰值 ≈ 96MB+
+（同一道闸门放行，然后撞 128MB 墙）。体积也不是代理指标：扁平 PNG 文件小、解码不小。
+
+**模型**：`峰值 ≈ 3 × (宽 × 高 × 4) + 宽 × 高 × max(0, 源每像素字节 − 4)`
+
+- `3×` 沿用 §6.2 的实测经验值（解码 RGBA ＋ 编码输入 ＋ 编码输出）；
+- 8-bit（PNG 8-bit / palette、JPEG、GIF）＝ 12 B/px ⇒ `MAX_INLINE_DECODE_PIXELS = 8,000,000`
+  对应 96MB，**与旧像素墙逐像素等价（零回归）**；
+- 16-bit RGBA PNG（`colorType 6`）源宽 8 B/px ⇒ 16 B/px，等价面积上限降到 **6MP**。
+
+**实现**（`src/optimize/{dispatch,png}.ts`）：
+
+- `readPngHeader` 从 IHDR 读 `bitDepth`/`colorType`，`PNG_CHANNELS` 换算源每像素字节；
+  JPEG 记 3、GIF 记 1；**读不到头部 → 不拦**（维持原行为，不因嗅探失败误杀）。
+- `exceedsDecodeBudget(header)` 取代 `exceedsPixelLimit`；解码后的复核走同一函数（兜"头部撒谎"）。
+- 超预算仍是 `too_large`——**不是跳过**：编排层 `optimize-run.ts:1311` 把它转容器通道
+  （`optimizeViaContainer`，单张 ≤40MB）；容器压不动才落 `error:not_smaller` 并进负向缓存。
+
+**测试**（`tests/optimize.test.ts`）：8-bit 边界（8.0MP 过 / 8.0MP+1 拦）、16-bit 6MP 边界、
+同一 6.5MP 尺寸"8-bit 放行 / 16-bit 解码前拦截"、81MP 头部、`estimatePeakDecodeBytes` 数值。
+
+**没做/待验证**：
+
+- 没有 16-bit PNG 真仓夹具。预期路径是"容器通道 → sharp"，但 sharp 对 16-bit PNG 是否
+  严格变小未实测；若 `not_smaller`，该图会进负向缓存（确定性结论，不再每轮重试）。
+- 1/2/4-bit PNG 仍按 1 B/px 保守计，没有利用"源更窄"的余量——保守方向，不动。
+- 波次切块（`planOptimizeUnits`）仍按源字节 8MB 收口：切块发生在读取 blob 之前，拿不到头部；
+  真正的逐块解码预算要等一次"头探针扫描"才做得了。
