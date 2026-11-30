@@ -92,9 +92,7 @@
                 Every pull request ends with a folded
                 <strong>Not optimized</strong> section, and one issue per
                 repository —
-                <code
-                  >ImageBot report: images that could not be optimized</code
-                >
+                <code>ImageBot report: images that could not be optimized</code>
                 — keeps the current list. The issue is rewritten only when the
                 list changes (a stable set of uncompressible files is not
                 repeated), and it closes itself once everything can be
@@ -131,11 +129,12 @@
                 palette-preserving re-encoding for GIF.
               </p>
               <p class="docs-note">
-                Each pull request carries at most <code>maxFilesPerPr</code>
-                images (default 200) <em>and</em> 10&nbsp;MB of source bytes, and
-                a run opens at most 20 PRs. Bigger runs are split automatically;
-                whatever does not fit in one run is delivered by the next one, so
-                a huge image repository arrives in waves instead of failing.
+                Each pull request carries at most
+                <code>maxFilesPerPr</code> images (default 200)
+                <em>and</em> 20&nbsp;MB of source bytes, and a run opens at most
+                20 PRs. Bigger runs are split automatically; whatever does not
+                fit in one run is delivered by the next one, so a huge image
+                repository arrives in waves instead of failing.
               </p>
             </section>
 
@@ -248,12 +247,14 @@
                     </p>
                     <p>
                       Limits still apply per PR: at most
-                      <code>maxFilesPerPr</code> images and 10&nbsp;MB of source
-                      bytes (optimized output is always smaller), and at most 20
-                      PRs per run. Anything beyond the 20-PR budget is deferred
-                      to a later run, so a very large repository is delivered in
-                      waves. A single file that cannot fit even in its own PR is
-                      reported as <code>skipped_payload</code> with the numbers.
+                      <code>maxFilesPerPr</code> images and 20&nbsp;MB of source
+                      bytes (optimized output is always smaller, so a PR never
+                      exceeds the 20&nbsp;MB signed-commit limit), and at most
+                      20 PRs per run. Anything beyond the 20-PR budget is
+                      deferred to a later run, so a very large repository is
+                      delivered in waves. A single file that cannot fit even in
+                      its own PR is reported as
+                      <code>skipped_payload</code> with the numbers.
                     </p>
                   </dd>
                 </div>
@@ -283,17 +284,18 @@
                       any string written in GitHub markdown.
                     </p>
                     <p>
-                      This field <strong>replaces the built-in body
-                      wholesale</strong> — the footer and the details table only
-                      appear if your template includes the matching tag. In
-                      practice: <code>{optimization_ratio}</code> is the "saved
-                      by **N%**" sentence, <code>{optimization_details}</code>
+                      This field
+                      <strong>replaces the built-in body wholesale</strong> —
+                      the footer and the details table only appear if your
+                      template includes the matching tag. In practice:
+                      <code>{optimization_ratio}</code> is the "saved by **N%**"
+                      sentence, <code>{optimization_details}</code>
                       is the Before/After table, and
                       <code>{skipped_details}</code> is the "not optimized"
-                      block. Omit a tag and that section simply disappears.
-                      The same title/body is used on every pull request,
-                      including each shard (<code>imgbot-2</code>, …). To keep
-                      the default layout and just add the skip report, put
+                      block. Omit a tag and that section simply disappears. The
+                      same title/body is used on every pull request, including
+                      each shard (<code>imgbot-2</code>, …). To keep the default
+                      layout and just add the skip report, put
                       <code>{skipped_details}</code> at the end of your body.
                     </p>
                   </dd>
@@ -455,12 +457,10 @@
                 <strong>Adding a permission later</strong> — for example
                 <strong>Issues</strong>, which the per-repository report uses:
                 open the GitHub App's <em>Permissions &amp; events</em> page
-                (organization: <em
-                  >Settings → Developer settings → GitHub Apps → your app</em
-                >; personal: <em
-                  >Settings → Developer settings → GitHub Apps</em
-                >), set
-                <strong>Repository permissions → Issues</strong> to
+                (organization:
+                <em>Settings → Developer settings → GitHub Apps → your app</em>;
+                personal: <em>Settings → Developer settings → GitHub Apps</em>),
+                set <strong>Repository permissions → Issues</strong> to
                 <strong>Read and write</strong>, and save. Every existing
                 installation then has to accept the updated permissions — until
                 it does, that installation keeps optimizing images normally and
