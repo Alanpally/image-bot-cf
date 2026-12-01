@@ -4,11 +4,19 @@
  * 唯一职责：把一张超大图送进容器优化，**永不抛错**。
  * 任何失败（容器没起、超时、5xx、协议不符）都收敛成 `optimized: null`，
  * 调用方按 `too_large` / 跳过处理——单图失败绝不能炸掉整个 run（§5.3 块内 try/catch）。
- * 输入 >`MAX_CONTAINER_INPUT_BYTES`（40MB）在本地就拒绝，连 base64 都不构造。
+ * 输入 >`MAX_CONTAINER_INPUT_BYTES` 在本地就拒绝，连请求都不构造。
  *
- * 传输：POST `/optimize`，JSON `{ path, bytes: base64, aggressive }`。
- * （DESIGN §6.3 原文提到"传 R2 key 不传字节"；本实现按 Wave 3 任务书走 base64 直传，
- *   容器无状态、无 R2 绑定；如后续改为 R2 key，只需换本文件的请求体构造。）
+ * 传输（§14.25，2026-12-01 改）：**裸字节**，不走 base64/JSON 包装。
+ *   POST /optimize?path=<urlencoded>&aggressive=<0|1>
+ *   请求体 = 原图字节（`content-type: application/octet-stream`）
+ *   响应体 = 产物字节（同 content-type），工具名走 `x-imgbot-tool` 响应头
+ *
+ * 为什么：旧协议把 15MB 的图变成「原字节 + binary string + base64 + JSON + UTF-8 编码」
+ * 五份同时驻留，真仓单张图就撞穿 128MB 隔离内存（`optimize-batch-21` OOM）。裸字节
+ * 只剩「原字节 + 请求/响应两份」，是 24MB 上限的前提。
+ *
+ * 容器侧保留旧 JSON 协议（`container/server.mjs`），只为部署窗口内新旧版本混跑时
+ * 不误杀——Worker 只发新协议。
  */
 import { getRandom } from "@cloudflare/containers";
 import { MAX_CONTAINER_INPUT_BYTES } from "./limits";
@@ -35,28 +43,10 @@ export const OVERSIZE_TIMEOUT_MS = 60_000;
  */
 export const OVERSIZE_CONTAINER_INSTANCES = 2;
 
+/** 容器侧读取 `x-imgbot-tool` 响应头的键（协议的一部分）。 */
+export const CONTAINER_TOOL_HEADER = "x-imgbot-tool";
+
 const CONTAINER_URL = "http://image-container/optimize";
-
-/** UTF-8 无关的 base64（分块避免 `String.fromCharCode` 参数上限）。 */
-export function encodeBase64(bytes: Uint8Array): string {
-  const chunkSize = 0x8000;
-  let binary = "";
-  for (let offset = 0; offset < bytes.length; offset += chunkSize) {
-    binary += String.fromCharCode(
-      ...bytes.subarray(offset, offset + chunkSize),
-    );
-  }
-  return btoa(binary);
-}
-
-export function decodeBase64(encoded: string): Uint8Array {
-  const binary = atob(encoded);
-  const bytes = new Uint8Array(binary.length);
-  for (let index = 0; index < binary.length; index += 1) {
-    bytes[index] = binary.charCodeAt(index);
-  }
-  return bytes;
-}
 
 function describeError(error: unknown): string {
   if (error instanceof Error) {
@@ -70,11 +60,6 @@ function isTimeout(error: unknown): boolean {
   return name === "TimeoutError" || name === "AbortError";
 }
 
-interface ContainerResponse {
-  bytes?: unknown;
-  tool?: unknown;
-}
-
 /**
  * 送一张图进容器。失败/超时/无收益/超硬上限 → `optimized: null`（绝不抛错）。
  * HTTP 失败（5xx / 网络）重试 1 次；超时不再重试（省掉第二次 60s 空转）。
@@ -85,7 +70,7 @@ export async function optimizeViaContainer(
   bytes: Uint8Array,
   aggressive: boolean,
 ): Promise<OversizeResult> {
-  // 硬上限在**碰绑定之前**判：>40MB 的图不值得 base64 膨胀与容器内存，调用方按 too_large 跳过。
+  // 硬上限在**碰绑定之前**判：超限的图不值得转输与容器内存，调用方按 too_large 跳过。
   if (bytes.length > MAX_CONTAINER_INPUT_BYTES) {
     return { optimized: null, tool: "error:input_too_large" };
   }
@@ -103,18 +88,16 @@ export async function optimizeViaContainer(
     return { optimized: null, tool: `error:${describeError(error)}` };
   }
 
-  const body = JSON.stringify({
-    path,
-    bytes: encodeBase64(bytes),
-    aggressive,
-  });
+  const url =
+    `${CONTAINER_URL}?path=${encodeURIComponent(path)}` +
+    `&aggressive=${aggressive ? 1 : 0}`;
 
   for (let attempt = 0; attempt < 2; attempt += 1) {
     try {
-      const response = await stub.fetch(CONTAINER_URL, {
+      const response = await stub.fetch(url, {
         method: "POST",
-        headers: { "content-type": "application/json" },
-        body,
+        headers: { "content-type": "application/octet-stream" },
+        body: bytes,
         signal: AbortSignal.timeout(OVERSIZE_TIMEOUT_MS),
       });
 
@@ -124,18 +107,19 @@ export async function optimizeViaContainer(
         return { optimized: null, tool: `error:http_${response.status}` };
       }
 
-      const payload = (await response.json()) as ContainerResponse;
-      const tool =
-        typeof payload.tool === "string" && payload.tool.length > 0
-          ? payload.tool
-          : "unknown";
-      const encoded = typeof payload.bytes === "string" ? payload.bytes : "";
-      if (encoded.length === 0) {
+      const tool = response.headers.get(CONTAINER_TOOL_HEADER) || "unknown";
+      // 容器"无收益/失败"时原样回输入：体积一定 ≥ 输入，没必要把整份字节读进内存。
+      const declared = Number(response.headers.get("content-length"));
+      if (
+        Number.isFinite(declared) &&
+        (declared === 0 || declared >= bytes.length)
+      ) {
+        await response.body?.cancel().catch(() => {});
         return { optimized: null, tool };
       }
 
-      const candidate = decodeBase64(encoded);
       // 客户端再守一道：非空且严格更小（容器已保证，双保险不额外花钱）。
+      const candidate = new Uint8Array(await response.arrayBuffer());
       if (candidate.length === 0 || candidate.length >= bytes.length) {
         return { optimized: null, tool };
       }

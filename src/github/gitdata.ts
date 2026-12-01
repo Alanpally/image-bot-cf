@@ -215,14 +215,21 @@ export async function toGithubApiError(
  * Git Data API + Pulls API 客户端。
  * 所有方法都对 4xx 抛 `GithubApiError`；调用方负责幂等与重试策略（见 §5.3）。
  */
-/** base64 编码（Workers 无 Buffer；分块避免超长参数）。 */
+/**
+ * base64 编码（Workers 无 Buffer）。
+ *
+ * 按 **3 字节对齐**分块逐块编码再拼接：每块的 base64 自成一体（中间块没有 padding），
+ * 拼起来与整段编码逐字节相同，但不需要先在内存里铺一份与输入等大的 binary string。
+ * §14.25：17MB 产物片因此少一份 17MB 的临时拷贝（GraphQL 提交的峰值本来就贴着 128MB 墙）。
+ */
 export function toBase64(bytes: Uint8Array): string {
-  let binary = "";
-  const CHUNK = 0x8000;
+  const CHUNK = 3 * 0x2000; // 24KB，3 的倍数，且参数个数离引擎上限有充足余量
+  let out = "";
   for (let i = 0; i < bytes.length; i += CHUNK) {
-    binary += String.fromCharCode(...bytes.subarray(i, i + CHUNK));
+    const slice = bytes.subarray(i, Math.min(i + CHUNK, bytes.length));
+    out += btoa(String.fromCharCode(...slice));
   }
-  return btoa(binary);
+  return out;
 }
 
 export class GitDataClient {

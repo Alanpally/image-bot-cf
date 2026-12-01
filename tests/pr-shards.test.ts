@@ -190,20 +190,27 @@ describe("分片分支名（D18：imgbot + imgbot-2…）", () => {
 describe("workflow 接线（D18 P2）", () => {
   const workflow = readFileSync("src/workflow/optimize-run.ts", "utf8");
 
-  it("commit 步骤里切片，且多片使用 plan.branch 作为分支名", () => {
+  it("commit 步骤里切片，且多片使用片名作为分支名", () => {
     const commitAt = workflow.indexOf('"commit"');
     const planAt = workflow.indexOf("planPrShards(");
     expect(commitAt).toBeGreaterThan(-1);
     expect(planAt).toBeGreaterThan(commitAt);
-    expect(workflow).toContain("heads/${plan.branch}");
+    // §14.25：逐片投递在独立步骤体（deliverShard）里，分支名来自计划里的片名。
+    const shardFn = workflow.slice(
+      workflow.indexOf("async function deliverShard("),
+      workflow.indexOf("export class OptimizeRun"),
+    );
+    expect(shardFn).toContain("heads/${shard.branch}");
   });
 
   it("超预算分片改走 REST 通道（§14.14：大图必须能交付）", () => {
-    const commitAt = workflow.indexOf('"commit"');
-    const openPrAt = workflow.indexOf('step.do("open-pr"');
-    const commit = workflow.slice(commitAt, openPrAt);
-    expect(commit).toContain("deliveryRoute(");
-    expect(commit).toContain("deliverShardViaRest(");
+    // §14.25：投递体在 deliverShard（`commit-shard-{i}` 步骤里调用），不在 `commit` 步内。
+    const shardFn = workflow.slice(
+      workflow.indexOf("async function deliverShard("),
+      workflow.indexOf("export class OptimizeRun"),
+    );
+    expect(shardFn).toContain("deliveryRoute(");
+    expect(shardFn).toContain("deliverShardViaRest(");
     // REST 通道本体在模块级 helper 里（blob 单独上传 → 只带 sha 的树 → commit）
     const helperAt = workflow.indexOf("async function deliverShardViaRest");
     expect(helperAt).toBeGreaterThan(-1);

@@ -9,7 +9,15 @@
  * 不测 Docker 构建与真实 CLI（jpegtran/optipng/gifsicle）——本机不保证安装，
  * 端到端交给编排方的容器 e2e。真实编码路径只断言"不违约"（产物可解码且不变大）。
  */
-import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import {
+  afterAll,
+  afterEach,
+  beforeAll,
+  describe,
+  expect,
+  it,
+  vi,
+} from "vitest";
 import type { Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import sharp from "sharp";
@@ -17,10 +25,16 @@ import sharp from "sharp";
 import { MAX_CONTAINER_INPUT_BYTES } from "../src/container/limits";
 
 // `oversize-client` 依赖 @cloudflare/containers（workerd 侧）；node 测试里用空实现替换，
-// 这样就能断言"超大输入在**碰绑定之前**就被拒绝"。
+// 这样就能断言"超大输入在**碰绑定之前**就被拒绝"。需要真实跑协议时把 `stub` 填上。
+const container = vi.hoisted(() => ({
+  stub: null as null | Record<string, unknown>,
+}));
 vi.mock("@cloudflare/containers", () => ({
   getRandom: vi.fn(async () => {
-    throw new Error("container binding must not be reached");
+    if (!container.stub) {
+      throw new Error("container binding must not be reached");
+    }
+    return container.stub;
   }),
 }));
 
@@ -67,8 +81,10 @@ interface ServerModule {
   createOptimizeServer(options?: {
     deps?: OptimizeDeps;
     maxBodyBytes?: number;
+    maxRawBodyBytes?: number;
   }): Server;
   MAX_BODY_BYTES: number;
+  MAX_RAW_BODY_BYTES: number;
   MAX_INPUT_BYTES: number;
   SHARP_LIMIT_INPUT_PIXELS: number;
 }
@@ -493,18 +509,129 @@ describe("HTTP 协议（POST /optimize · GET /healthz）", () => {
   });
 });
 
-describe("容器输入硬上限（§6.3：40MB 天花板）", () => {
-  it("Worker 侧常量 = 40MB；容器侧解码上限一致，body 上限含 base64 膨胀余量", () => {
-    expect(MAX_CONTAINER_INPUT_BYTES).toBe(40 * 1024 * 1024);
-    expect(server.MAX_INPUT_BYTES).toBe(40 * 1024 * 1024);
-    // body = 40MB 原始 × 4/3 base64 + JSON 头余量（两段上限对齐决策，2026-11-18）
+describe("裸字节协议（§14.25：Worker ↔ 容器不再走 base64/JSON）", () => {
+  /** 把 DO stub 的姿态搬到本地 HTTP server 上：转发 path/query/body，原样回响应。 */
+  function stubFor(baseUrl: string) {
+    return {
+      startAndWaitForPorts: async () => {},
+      fetch: (input: string, init?: RequestInit) => {
+        const url = new URL(input);
+        return fetch(`${baseUrl}${url.pathname}${url.search}`, init);
+      },
+    };
+  }
+
+  let rawServer: Server;
+  let rawBase: string;
+
+  beforeAll(async () => {
+    rawServer = createOptimizeServer({
+      deps: {
+        encode: (kind: string) =>
+          kind === "png" ? Buffer.from([42, 42, 42]) : null,
+        verify: () => true,
+      },
+    });
+    await new Promise<void>((resolve) => {
+      rawServer.listen(0, "127.0.0.1", resolve);
+    });
+    const { port } = rawServer.address() as AddressInfo;
+    rawBase = `http://127.0.0.1:${port}`;
+  });
+
+  afterAll(async () => {
+    await new Promise<void>((resolve, reject) => {
+      rawServer.close((error) => (error ? reject(error) : resolve()));
+    });
+  });
+
+  afterEach(() => {
+    container.stub = null;
+  });
+
+  it("请求体就是原图字节，path/aggressive 走 query；工具名取 x-imgbot-tool", async () => {
+    container.stub = stubFor(rawBase);
+    const input = Buffer.from([1, 2, 3, 4, 5, 6]);
+    const result = await optimizeViaContainer(
+      { IMAGE_CONTAINER: {} } as never,
+      "dir/with space/img.png",
+      new Uint8Array(input),
+      true,
+    );
+    // aggressive=1 走 sharp-png：顺带证明 query 里的两段元数据都到位了
+    expect(result.tool).toBe("sharp-png");
+    expect(result.optimized).not.toBeNull();
+    expect(Buffer.from(result.optimized!)).toEqual(Buffer.from([42, 42, 42]));
+  });
+
+  it("容器原样回输入（无收益）→ null，且客户端不读整份 body", async () => {
+    container.stub = stubFor(rawBase);
+    const input = new Uint8Array([9, 9, 9, 9]);
+    const result = await optimizeViaContainer(
+      { IMAGE_CONTAINER: {} } as never,
+      "weird.tiff",
+      input,
+      false,
+    );
+    expect(result.optimized).toBeNull();
+    expect(result.tool).toBe("passthrough");
+  });
+
+  it("裸字节请求体超限 → 413，4xx 不重试", async () => {
+    const limited = createOptimizeServer({ maxRawBodyBytes: 16 });
+    await new Promise<void>((resolve) => {
+      limited.listen(0, "127.0.0.1", resolve);
+    });
+    const { port } = limited.address() as AddressInfo;
+    container.stub = stubFor(`http://127.0.0.1:${port}`);
+    try {
+      const result = await optimizeViaContainer(
+        { IMAGE_CONTAINER: {} } as never,
+        "img/huge.png",
+        new Uint8Array(4096),
+        false,
+      );
+      expect(result.optimized).toBeNull();
+      expect(result.tool).toBe("error:http_413");
+    } finally {
+      await new Promise<void>((resolve) => limited.close(() => resolve()));
+    }
+  });
+
+  it("缺 path → 400（不是 500，调用方按跳过处理）", async () => {
+    container.stub = {
+      startAndWaitForPorts: async () => {},
+      fetch: (input: string, init?: RequestInit) => {
+        const url = new URL(input);
+        // 模拟"容器收到裸字节但没带 path"
+        url.searchParams.delete("path");
+        return fetch(`${rawBase}${url.pathname}${url.search}`, init);
+      },
+    };
+    const result = await optimizeViaContainer(
+      { IMAGE_CONTAINER: {} } as never,
+      "img/a.png",
+      new Uint8Array([1, 2, 3]),
+      false,
+    );
+    expect(result.optimized).toBeNull();
+    expect(result.tool).toBe("error:http_400");
+  });
+});
+
+describe("容器输入硬上限（§6.3：24MB 天花板，§14.25）", () => {
+  it("Worker 侧常量 = 24MB；容器侧解码上限一致；裸字节上限 = 24MB + 余量", () => {
+    expect(MAX_CONTAINER_INPUT_BYTES).toBe(24 * 1024 * 1024);
+    expect(server.MAX_INPUT_BYTES).toBe(24 * 1024 * 1024);
+    expect(server.MAX_RAW_BODY_BYTES).toBe(24 * 1024 * 1024 + 64 * 1024);
+    // 旧 JSON 协议的上限保留（部署窗口兼容路径），正常流量走裸字节。
     expect(server.MAX_BODY_BYTES).toBe(55 * 1024 * 1024);
     // sharp 文档默认值（≈16383²）作为硬像素上限显式写死。
     expect(server.SHARP_LIMIT_INPUT_PIXELS).toBe(268402689);
   });
 
-  it("客户端 >40MB 本地拒绝，不碰容器绑定（tool=error:input_too_large）", async () => {
-    // 40MB+1 字节：若闸门失效就会走到 getRandom（mock 抛错 → 不同的 tool），断言能区分。
+  it("客户端 >24MB 本地拒绝，不碰容器绑定（tool=error:input_too_large）", async () => {
+    // 24MB+1 字节：若闸门失效就会走到 getRandom（mock 抛错 → 不同的 tool），断言能区分。
     const oversized = new Uint8Array(MAX_CONTAINER_INPUT_BYTES + 1);
     const result = await optimizeViaContainer(
       {} as never,
@@ -516,7 +643,7 @@ describe("容器输入硬上限（§6.3：40MB 天花板）", () => {
     expect(result.tool).toBe("error:input_too_large");
   });
 
-  it("恰好 40MB 仍放行（卡在绑定缺失这一步，而不是体积闸门）", async () => {
+  it("恰好 24MB 仍放行（卡在绑定缺失这一步，而不是体积闸门）", async () => {
     const atCap = new Uint8Array(MAX_CONTAINER_INPUT_BYTES + 1).subarray(
       0,
       MAX_CONTAINER_INPUT_BYTES,
