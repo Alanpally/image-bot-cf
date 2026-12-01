@@ -609,14 +609,26 @@ DoD：仪表盘操作与原版 `Web/` 行为对齐；多租户限额生效。
 
 ```
 浏览器 → GET /api/auth/login → 302 github.com/authorize（state cookie：HttpOnly/Secure/SameSite=Lax，30min，Path=/api/auth）
-      → GET /api/auth/callback?code&state → 对 state → code 换 user token
-      → D1 sessions 插行（user_login/user_id/user_token/expires_at）→ Set-Cookie ib_session（随机 256-bit id，7 天，Path=/）→ 302 /
+      → GET /api/auth/callback?code&state → 对 state → code 换 user token（响应里的 refresh_token / expires_in 一并收下）
+      → D1 sessions 插行（user_login/user_id/user_token/refresh_token/token_expires_at/expires_at）
+        → Set-Cookie ib_session（随机 256-bit id，7 天，Path=/）→ 302 /
+
+每个需登录的请求 → requireUser(cookie) → 读行 → 解密 token → 距到期 ≤5min？→ 刷新并写回 → SessionUser
 ```
 
 - **cookie 只带 session_id，GitHub user token 只存服务端 D1**；HttpOnly + Secure + SameSite=Lax 三件套。
 - **CSRF 双保险**：OAuth `state`（单次、绑定 cookie、30min）；logout 只收 POST（tests/auth.test.ts 锁定）。
 - 会话过期即查即删（惰性清理）；`idx_sessions_expires` 留给将来定时清扫。
 - 弃用 JWT 自包含会话：无法服务端吊销，且 token 依旧要存，不划算。
+- **token 生命周期（D15）**：GitHub user token 8 小时过期，`requireUser` 是唯一收口点——剩余寿命
+  ≤5min 且有 refresh token 就换新；GitHub 会轮换 refresh token，**响应给什么就写回什么**（没给则沿用）。
+  换不到（4xx/5xx 不重试，网络异常最多试 2 次 = `REFRESH_MAX_ATTEMPTS`）→ 删行，前端翻回登录页；无 `refresh_token` 的旧行
+  照旧可用，靠上游 401 收口。
+- **静态加密（D15）**：配 `SESSION_ENCRYPTION_KEY` 后两个 token 均以 AES-256-GCM 落库
+  （`v1:<iv-b64>:<ct-b64>`，每次随机 12 字节 IV）；未配 = 明文开发模式；解不开（换过 key / 格式坏）
+  → 删行，**绝不把密文当 Bearer 发出去**。线上真行断言 `npm run verify:sessions`（只读，退出码即结论）。
+- **已知限制**：同一 session 的并发请求可能同时越过刷新窗口，后一个拿着已轮换的 refresh token 被拒 →
+  删行重登。仪表盘是单请求串行 + 用户手动操作，实测无影响；真要消除得在 DO 里排队刷新。
 
 ### 13.3 API 契约与授权（`src/dashboard/api.ts`，5 端点）
 
