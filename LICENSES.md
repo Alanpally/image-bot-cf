@@ -18,7 +18,7 @@
 | `@jsquash/oxipng` codec（oxipng wasm）   | 2.3.0   | `squoosh_oxipng_bg.wasm`（ST 164KB）             | MIT（oxipng，© Joshua Holmer et al.；包内 `codec/LICENSE.codec.md`）                                             | 低：MIT                                               |
 | vendored jpegtran wasm（IJG libjpeg 10） | v10     | `src/optimize/vendor/jpegtran_opt.wasm`（147KB） | IJG License（`tools/jpegtran-wasm/` 自建；README LEGAL 全文已收 THIRD_PARTY_NOTICES.md）                         | 低：IJG 条款已履行（文档致谢 + 许可文本随分发）       |
 | `svgo`                                   | 4.1.0   | JS（ESM）                                        | MIT（© Kir Belevich）                                                                                            | 低                                                    |
-| `svgo` 传递依赖（bundle 内实际引入部分） | —       | JS                                               | MIT / BSD-2-Clause / BSD-3-Clause / ISC / CC0-1.0 / BlueOak-1.0.0                                                | 低：全部宽松许可；见 §4 第 1 条的自动清单             |
+| `svgo` / `isomorphic-git` / `@cloudflare/containers` 传递依赖 | —       | JS                                               | MIT / BSD-2-Clause / BSD-3-Clause / ISC / CC0-1.0 / Apache-2.0 / BlueOak-1.0.0                                    | 低：全部宽松许可；清单（62 个包的版本 + 版权行）见 `THIRD_PARTY_NOTICES.md` 的传递依赖表，由 `npm run notices:check` 与 lockfile 对齐 |
 | Cloudflare `workerd` / Workers 运行时    | —       | 宿主平台（不随仓库分发）                         | Cloudflare 服务条款                                                                                              | 不适用（非分发代码）                                  |
 | `gifenc`                                 | 1.0.3   | JS（ESM）                                        | MIT（© 2017 Matt DesLauriers）                                                                                   | 低                                                    |
 | `omggif`                                 | 1.0.10  | JS（CJS）                                        | MIT（无 LICENSE 文件，依 package 元数据；标准文本已收进 THIRD_PARTY_NOTICES.md）                                 | 低                                                    |
@@ -89,9 +89,11 @@
 - [x] **冻结依赖清单**（2026-11-17）：§1 已手动核对至 P2 全量；CI 许可证扫描已落地
       （`.github/workflows/ci.yml` + `scripts/license-scan.mjs`，生产依赖树范围，
       allowlist 同上，命中 copyleft 即失败）。
-- [x] **随分发附带许可证文本**（2026-11-17）：`THIRD_PARTY_NOTICES.md` 逐条收录 §1
-      组件完整许可证文本与版权行（含 `@jsquash/*` codec 专项许可）；Apache-2.0 的
-      NOTICE/版权与 BSD-3 免责均已保留。
+- [x] **随分发附带许可证文本**（2026-11-17，2026-12-01 补齐传递依赖）：`THIRD_PARTY_NOTICES.md`
+      逐条收录 §1 组件完整许可证文本与版权行（含 `@jsquash/*` codec 专项许可）；Apache-2.0 的
+      NOTICE/版权与 BSD-3 免责均已保留。生产依赖闭包里其余 62 个包按「版本 + 许可证 + 版权行」
+      列成表（`scripts/license-notices.mjs` 生成，`--check` 进 CI），与上表不同的两个许可证族
+      （BlueOak-1.0.0 `sax`、CC0-1.0 `mdn-data`）全文在该附录里补录。
 - [x] **IJG 致谢**（2026-11-17）：README License 节含 Independent JPEG Group 致谢。
 - [x] **公开可访问的许可证页**（2026-11-17）：README 链接 LICENSE / LICENSES.md /
       THIRD_PARTY_NOTICES.md；**仓库已公开**（2026-11-17）→ 正式达标。全历史密钥

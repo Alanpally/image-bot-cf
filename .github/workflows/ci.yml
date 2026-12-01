@@ -29,6 +29,9 @@ jobs:
       - name: License allowlist scan
         run: node scripts/license-scan.mjs
 
+      - name: License notices in sync with the lockfile
+        run: npm run notices:check
+
   e2e:
     runs-on: ubuntu-latest
     steps:
