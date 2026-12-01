@@ -646,7 +646,8 @@ DoD：仪表盘操作与原版 `Web/` 行为对齐；多租户限额生效。
 ```
 GET  /api/me                            → {login, userId, installUrl}
 GET  /api/repos                         → ReposApiEntry[]（GitHub 可见仓 × D1 聚合）
-POST /api/repos/{o}/{r}/optimize        → 202 {runId, started, coalesced}   ← 手动触发入口
+POST /api/repos/{o}/{r}/optimize        → 202 {runId, started, coalesced, cooldownSeconds}   ← 手动触发入口
+                                        → 429 {error:"cooldown", retryAfterSeconds} + Retry-After（距上次 manual 结束 <60s）
 POST /api/repos/{o}/{r}/settings        → {enabled?, defaultBranchOverride?}
 GET  /api/repos/{o}/{r}/stats           → {totals, recentRuns[], pulls[]}
 ```
@@ -654,7 +655,7 @@ GET  /api/repos/{o}/{r}/stats           → {totals, recentRuns[], pulls[]}
 - 授权主体：**用户 token 判可见性**；写操作只投递 RunDescriptor，流水线用 installation token 执行——最小权限分离（§4.1）。
 - 触发 = `REPO_LOCK.submit()`，复用 DO 合并语义：并发返回 `coalesced:true`，前端如实呈现"已在进行中"。
 - 错误体统一 `{"error":"..."}`（401/403/400/502/500）。
-- 列表聚合：每 installation 4 条 D1 查询（runs/pulls/repos.enabled/settings），与仓库数无关；GitHub 侧 `Link` 翻页（10 页 × 100）。
+- 列表聚合：每 installation **5** 条 D1 查询（最近 run / 节省量 / pulls / repos.enabled / 分支覆盖 settings），与仓库数无关；GitHub 侧 `Link` 翻页（10 页 × 100）。
 
 ### 13.4 前端架构（`public/`）
 
