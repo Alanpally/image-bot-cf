@@ -1357,7 +1357,7 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
           ) {
             const reason = optimizedImage.skipped ?? "not_smaller";
             // §6.3 超大图兜底：too_large 交给容器原生工具链（失败返回 null）。
-            // 硬上限 40MB：超过就不发请求（base64 膨胀 + 容器内存都不划算），按 too_large 跳过。
+            // 上限见 MAX_CONTAINER_INPUT_BYTES（§14.25：24MB，裸字节传输）；超限就不发请求。
             let rescued: Uint8Array | null = null;
             let containerTool: string | undefined;
             if (reason === "too_large") {
@@ -1370,6 +1370,12 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
                 );
                 rescued = over.optimized;
                 containerTool = over.tool;
+                // §14.25：容器是稀有路径（每仓几张），每张一行，OOM 复盘时能对上号。
+                console.log(
+                  `[OptimizeRun] ${entry.path}: container ${over.tool} ` +
+                    `${Math.round(original.length / 1048576)}MB → ` +
+                    `${rescued ? Math.round(rescued.length / 1048576) : 0}MB`,
+                );
               } else {
                 console.warn(
                   `[OptimizeRun] ${entry.path}: ${original.length} bytes exceeds ` +
