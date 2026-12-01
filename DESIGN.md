@@ -29,29 +29,29 @@
 
 ### 1.2 故意偏差登记（与原版不同，均为主动决策）
 
-| #   | 偏差                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       | 理由                                                                                                                                                                     |
-| --- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| D1  | webhook 增加 HMAC 签名校验（原版不验签）                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   | 安全基线，行为只增不减                                                                                                                                                   |
-| D2  | `prTitle`/`prBody` 不设付费墙，全员可用                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    | 无 Marketplace 计费层（P3 前）                                                                                                                                           |
-| D3  | 计费/Marketplace/私有仓配额整体延后到 P3                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   | 复刻体验 ≠ 复刻商业层                                                                                                                                                    |
-| D4  | 不整库 clone，走 Git Data API 读写                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         | 等价输出，去掉 LibGit2Sharp/容器依赖                                                                                                                                     |
-| D5  | `imgbot` 分支每轮重建为 base + 单 commit（**暂存分支中转**：commit 先落 `imgbot-staging-<runId>`（按 run 唯一，2026-11-17 P1 修复并发互踩）再一次性 force 落到 `imgbot`；2026-11-17 三易其稿）                                                                                                                                                                                                                                                                                                                                                             | 可合并性同原版 rebase 效果；force 目标非空故 PR 只更新不被关闭（实测教训：直落 base 的瞬时空 PR 会被 GitHub **自动关闭**）；PR 文件集由 §7.3 内容重放保证不缩水          |
-| D6  | commit 作者身份换为本 App 的 bot 身份（`{app-slug}[bot]`）                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 | 复用 ImgBotApp 身份既不可能也不合规                                                                                                                                      |
-| D7  | PR body 页脚链接指向本项目                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 | 品牌归属                                                                                                                                                                 |
-| D8  | 调度门限用 D1 运行史判断（原版扫 git 历史找 bot commit）                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   | API 路线下查历史昂贵，D1 更快且等价                                                                                                                                      |
-| D9  | P3 仪表盘视觉为全新设计；**操作语义与原版 `Web/` 对齐**，按钮/弹窗/状态文案沿用原版逐字（"Request new optimization"、"Settings for …" 等），登录页营销文案与统计面板为新写（原版无统计页）；"Documentation" 链接引用原版 imgbot.net/docs（`.imgbotconfig` 语义兼容）                                                                                                                                                                                                                                                                                       | 原版 Bootstrap+Vue 观感过时；UX 对等 = 操作对等，逐字契约（§2.2）只覆盖 PR/commit 模板                                                                                   |
-| D10 | 多租户配额 = **每 installation 每 UTC 日 run 上限**（`QUOTA_DAILY_RUNS`，默认 0=不限）；在 `RepoLock.submit` 唯一入口漏斗收口；私有仓档位/Metered 计费随 Marketplace 层引入（维持 D3）                                                                                                                                                                                                                                                                                                                                                                     | 无计费层时的成本护栏（oracle P2-7）；原版的 planId 私有仓配额属商业层，复刻体验 ≠ 复刻商业                                                                               |
-| D11 | P0 加固三件套（2026-11-18）：① 安全响应头（CSP/scripts 严格 + frame-ancestors、nosniff、Referrer/Permissions-Policy，`src/security.ts` + `public/_headers` 双覆盖）+ 状态变更 POST 的 Origin 校验 + `PUBLIC_BASE_URL` 钉死 OAuth redirect_uri；② user token 过期 = 401 删会话强制重登（refresh 轮换留作后续）；③ retention：sessions 过期即删 / deliveries 30d / runs 365d / image_cache 180d / dead_letters 90d，DLQ 落 D1 告警                                                                                                                           | oracle P3-13/P3-15/P2-11；Safe Browsing 误判后加固有洗白价值；401 重登是最低成本方案，refresh 轮换待 App 侧确认后再做                                                    |
-| D12 | P1 护栏四件套（2026-11-18）：① 容器输入硬上限 40MB 原始字节（body 55MB 含 base64 余量，两段对齐）+ sharp 并发/像素上限显式化；② 扫树截断写 `runs.error`（不失败）+ 截断树丢重放**显式失败**（`truncated_tree_lost_replays`，修掉静默回滚）；③ PR 载荷预算 500 图/10MB（2026-11-30 起 20MB，§14.20；含重放，预检在读 blob 前）超限 → `skipped_payload`（`runs.error = pr_payload_too_large: …`，**不计 failed**；2026-11-28 起）；④ 30 分钟巡检改扫 D1 有史仓（runs∪repos∪pulls，90d 窗），调用量 O(全仓)→O(有史仓)（实测口径 ~254→~5 次/轮）+ 分页截断告警 | oracle P2-8/P2-9/P2-12/P1-5；D5 单提交不变式排除分块提交，巨仓分批 PR 记为后续增强（方案见 §14）；每日 schedule 全仓巡检未动（低频，留观）                               |
-| D13 | P2 三件套（2026-11-18）：① 自托管 `/docs/` 文档页（替换 imgbot.net/docs 外链——上游有"仅付费"等失实措辞；`.imgbotconfig` 全字段 + ignoredFiles 五例，prTitle/prBody 明示本构建免费）；② `listRepos` 聚合下沉 SQL（`ROW_NUMBER()` 最近 run + `GROUP BY` 节省量，语义与旧 JS 逐条对齐含负值不 clamp）；③ Playwright 前端 e2e（18 例/5 spec，静态伺服 + mock API，CI 增 e2e 任务）                                                                                                                                                                             | 原 D9 的外链尾巴就此闭环；e2e 用 mock 隔离后端（后端已有 447 单测）                                                                                                      |
-| D14 | 自称层品牌改名 **ImageBot**（2026-11-18 用户决策）：登录页/仪表盘/文档页的自称与营销文案弃用原版名；契约层不动（`[ImgBot] Optimize images` 模板、`.imgbotconfig`、`imgbot` 分支、DCO 签名仍逐字对等）                                                                                                                                                                                                                                                                                                                                                      | 本项目是独立重建（GitHub App: Image-Bot-CF），顶原版名自称有误导/商标风险，也添品牌混淆信号（Safe Browsing 误判同源）                                                    |
-| D15 | user-token 生命周期补完（2026-11-18）：refresh token 轮换（`requireUser` 单点收口，剩余 ≤5min 即换，失败删会话）+ AES-256-GCM 静态加密（`SESSION_ENCRYPTION_KEY` secret，`v1:` 前缀格式；明文/密文/无 key 兼容矩阵见 SECURITY.md）                                                                                                                                                                                                                                                                                                                         | 补完 P0 只做的 401 强制重登（oracle P3-13 全量）+ P3-14；已知限并：并发刷新竞态窗口（单请求串行无影响）、legacy 明文行下次刷新时顺带升级                                 |
-| D16 | 配额层（2026-11-18）：① `repos.enabled` 开关语义修复——run 启动即读 D1，显式禁用 → `skipped_disabled`/`repo_disabled`（不重试、不影响 wiki）；② 私有仓启用软配额 `QUOTA_PRIVATE_REPOS`（0=不限），开关启用私有仓时按 GitHub 列表私有性 × D1 启动态计数（目标仓排除保证幂等），超限 429 `private_quota_exceeded`（原版限额措辞）                                                                                                                                                                                                                             | 补上开关「善意谎言」的完整性缺口；**计费层为下一阶段**（套餐映射优先、env 作默认，D2 自托管免费不变）；run 级配额执行需 D1 存私有性（`is_private` 列）——留给计费层一并做 |
-| D17 | 计费层（2026-11-18）：Marketplace 套餐驱动私有仓配额——五档对齐原版现价（OSS \$0/0、Agency \$79/3、Enterprise \$199/10、Gold \$399/25、Platinum \$799/100，价格为展示元数据；D2 不变：prTitle/prBody 免费）；`marketplace_purchase` webhook（**挂在 listing 页而非 App 设置**，官方文档定案）→ `marketplace_purchases` 表；`effectivePrivateCap` 解析链 = 套餐映射 > FREE_PRIVATE_CAP(0) > env（自托管）；run 级执行补齐 D16（`is_private` 列 + RunDescriptor.private 三处喂入）                                                                            | 事件不重投（官方）→ 配额判错向免费档保守收敛，对账 API 留作后续；BILLING_MODE 缺省 off = 线上零变化，listing 上线后开启                                                  |
-| D18 | 巨仓分批 PR（2026-11-28 决定）：单 PR 超过阈值（≤500 图且正文 ≤60k 字符）时拆成多个 PR（`imgbot`、`imgbot-2`…），每片仍 base + 单 commit；各片不要求同时合并，各自统计本片                                                                                                                                                                                                                                                                                                                                                                                 | 单 PR 受 65,536 字符正文上限约束（实测 800 行 @60 字符路径 = 78,969），提高上限覆盖不了长路径；上游只有单 PR，属可见偏差                                                 |
-| D19 | `.imgbotconfig` 新增 `maxFilesPerPr`（2026-11-28）：单 PR 最多多少张图，默认 200，夹到 [50,500]；超出部分由 D18 的分片消化                                                                                                                                                                                                                                                                                                                                                                                                                                 | 上游没有该字段（上游固定单 PR）；不给用户这个旋钮，就只能拿一个全局常量赌所有仓库的 PR 长度                                                                              |
-| D20 | PR body 追加「未优化」披露折叠段（2026-11-29 用户决策）：本轮跳过里**异常项**（`too_large`/`out_of_memory`/`decode_failed`/`unsupported`）逐条列出（上限 50 条且渲染 ≤4k 字符 + “+N more”），`not_smaller`/波次延后/扫描截断只给一行计数；无跳过时正文字节不变。实现为 magic tag `{skipped_details}`（默认模板已含，自定义 `prBody` 想展示需自己放）。commit message 不放：`parseStats` 遇未知行整段返回 null                                                                                                                                              | 原版只列成功项 → 维护者看不到「为什么这张没动」，大图/内存墙会被误读成产品质量问题（§14.16）                                                                             |
-| D21 | 每仓一条 **digest issue**（2026-11-29 用户决策）：把「哪些图片没能优化」写到仓库 Issues 列表（异常项逐条、`not_smaller`/延后/截断只计数；结论没变不重写、清零自动关、复发重开）。App 新增 `Issues: read & write`                                                                                                                                                                                                                                                                                                                                           | Check Run 挂在 commit 上，休眠仓（最近没有新 commit）等于不可见（§14.17）；issue 常驻且只在我们自己发起的 run 里写，是唯一覆盖「无 PR、无新 commit」的仓库内渠道         |
+| #   | 偏差                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 | 理由                                                                                                                                                                     |
+| --- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| D1  | webhook 增加 HMAC 签名校验（原版不验签）                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             | 安全基线，行为只增不减                                                                                                                                                   |
+| D2  | `prTitle`/`prBody` 不设付费墙，全员可用                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              | 无 Marketplace 计费层（P3 前）                                                                                                                                           |
+| D3  | 计费/Marketplace/私有仓配额整体延后到 P3                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             | 复刻体验 ≠ 复刻商业层                                                                                                                                                    |
+| D4  | 不整库 clone，走 Git Data API 读写                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   | 等价输出，去掉 LibGit2Sharp/容器依赖                                                                                                                                     |
+| D5  | `imgbot` 分支每轮重建为 base + 单 commit（**暂存分支中转**：commit 先落 `imgbot-staging-<runId>`（按 run 唯一，2026-11-17 P1 修复并发互踩）再一次性 force 落到 `imgbot`；2026-11-17 三易其稿）                                                                                                                                                                                                                                                                                                                                                                       | 可合并性同原版 rebase 效果；force 目标非空故 PR 只更新不被关闭（实测教训：直落 base 的瞬时空 PR 会被 GitHub **自动关闭**）；PR 文件集由 §7.3 内容重放保证不缩水          |
+| D6  | commit 作者身份换为本 App 的 bot 身份（`{app-slug}[bot]`）                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           | 复用 ImgBotApp 身份既不可能也不合规                                                                                                                                      |
+| D7  | PR body 页脚链接指向本项目                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           | 品牌归属                                                                                                                                                                 |
+| D8  | 调度门限用 D1 运行史判断（原版扫 git 历史找 bot commit）                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             | API 路线下查历史昂贵，D1 更快且等价                                                                                                                                      |
+| D9  | P3 仪表盘视觉为全新设计；**操作语义与原版 `Web/` 对齐**，按钮/弹窗/状态文案沿用原版逐字（"Request new optimization"、"Settings for …" 等），登录页营销文案与统计面板为新写（原版无统计页）；"Documentation" 链接引用原版 imgbot.net/docs（`.imgbotconfig` 语义兼容）                                                                                                                                                                                                                                                                                                 | 原版 Bootstrap+Vue 观感过时；UX 对等 = 操作对等，逐字契约（§2.2）只覆盖 PR/commit 模板                                                                                   |
+| D10 | 多租户配额 = **每 installation 每 UTC 日 run 上限**（`QUOTA_DAILY_RUNS`，默认 0=不限）；在 `RepoLock.submit` 唯一入口漏斗收口；私有仓档位/Metered 计费随 Marketplace 层引入（维持 D3）                                                                                                                                                                                                                                                                                                                                                                               | 无计费层时的成本护栏（oracle P2-7）；原版的 planId 私有仓配额属商业层，复刻体验 ≠ 复刻商业                                                                               |
+| D11 | P0 加固三件套（2026-11-18）：① 安全响应头（CSP/scripts 严格 + frame-ancestors、nosniff、Referrer/Permissions-Policy，`src/security.ts` + `public/_headers` 双覆盖）+ 状态变更 POST 的 Origin 校验 + `PUBLIC_BASE_URL` 钉死 OAuth redirect_uri；② user token 过期 = 401 删会话强制重登（refresh 轮换留作后续）；③ retention：sessions 过期即删 / deliveries 30d / runs 365d / image_cache 180d / dead_letters 90d，DLQ 落 D1 告警                                                                                                                                     | oracle P3-13/P3-15/P2-11；Safe Browsing 误判后加固有洗白价值；401 重登是最低成本方案，refresh 轮换待 App 侧确认后再做                                                    |
+| D12 | P1 护栏四件套（2026-11-18）：① 容器输入硬上限 ~~40MB~~ **24MB** 原始字节（2026-12-01 起裸字节传输，§14.25）+ sharp 并发/像素上限显式化；② 扫树截断写 `runs.error`（不失败）+ 截断树丢重放**显式失败**（`truncated_tree_lost_replays`，修掉静默回滚）；③ PR 载荷预算 500 图/10MB（2026-11-30 起 20MB，§14.20；含重放，预检在读 blob 前）超限 → `skipped_payload`（`runs.error = pr_payload_too_large: …`，**不计 failed**；2026-11-28 起）；④ 30 分钟巡检改扫 D1 有史仓（runs∪repos∪pulls，90d 窗），调用量 O(全仓)→O(有史仓)（实测口径 ~254→~5 次/轮）+ 分页截断告警 | oracle P2-8/P2-9/P2-12/P1-5；D5 单提交不变式排除分块提交，巨仓分批 PR 记为后续增强（方案见 §14）；每日 schedule 全仓巡检未动（低频，留观）                               |
+| D13 | P2 三件套（2026-11-18）：① 自托管 `/docs/` 文档页（替换 imgbot.net/docs 外链——上游有"仅付费"等失实措辞；`.imgbotconfig` 全字段 + ignoredFiles 五例，prTitle/prBody 明示本构建免费）；② `listRepos` 聚合下沉 SQL（`ROW_NUMBER()` 最近 run + `GROUP BY` 节省量，语义与旧 JS 逐条对齐含负值不 clamp）；③ Playwright 前端 e2e（18 例/5 spec，静态伺服 + mock API，CI 增 e2e 任务）                                                                                                                                                                                       | 原 D9 的外链尾巴就此闭环；e2e 用 mock 隔离后端（后端已有 447 单测）                                                                                                      |
+| D14 | 自称层品牌改名 **ImageBot**（2026-11-18 用户决策）：登录页/仪表盘/文档页的自称与营销文案弃用原版名；契约层不动（`[ImgBot] Optimize images` 模板、`.imgbotconfig`、`imgbot` 分支、DCO 签名仍逐字对等）                                                                                                                                                                                                                                                                                                                                                                | 本项目是独立重建（GitHub App: Image-Bot-CF），顶原版名自称有误导/商标风险，也添品牌混淆信号（Safe Browsing 误判同源）                                                    |
+| D15 | user-token 生命周期补完（2026-11-18）：refresh token 轮换（`requireUser` 单点收口，剩余 ≤5min 即换，失败删会话）+ AES-256-GCM 静态加密（`SESSION_ENCRYPTION_KEY` secret，`v1:` 前缀格式；明文/密文/无 key 兼容矩阵见 SECURITY.md）                                                                                                                                                                                                                                                                                                                                   | 补完 P0 只做的 401 强制重登（oracle P3-13 全量）+ P3-14；已知限并：并发刷新竞态窗口（单请求串行无影响）、legacy 明文行下次刷新时顺带升级                                 |
+| D16 | 配额层（2026-11-18）：① `repos.enabled` 开关语义修复——run 启动即读 D1，显式禁用 → `skipped_disabled`/`repo_disabled`（不重试、不影响 wiki）；② 私有仓启用软配额 `QUOTA_PRIVATE_REPOS`（0=不限），开关启用私有仓时按 GitHub 列表私有性 × D1 启动态计数（目标仓排除保证幂等），超限 429 `private_quota_exceeded`（原版限额措辞）                                                                                                                                                                                                                                       | 补上开关「善意谎言」的完整性缺口；**计费层为下一阶段**（套餐映射优先、env 作默认，D2 自托管免费不变）；run 级配额执行需 D1 存私有性（`is_private` 列）——留给计费层一并做 |
+| D17 | 计费层（2026-11-18）：Marketplace 套餐驱动私有仓配额——五档对齐原版现价（OSS \$0/0、Agency \$79/3、Enterprise \$199/10、Gold \$399/25、Platinum \$799/100，价格为展示元数据；D2 不变：prTitle/prBody 免费）；`marketplace_purchase` webhook（**挂在 listing 页而非 App 设置**，官方文档定案）→ `marketplace_purchases` 表；`effectivePrivateCap` 解析链 = 套餐映射 > FREE_PRIVATE_CAP(0) > env（自托管）；run 级执行补齐 D16（`is_private` 列 + RunDescriptor.private 三处喂入）                                                                                      | 事件不重投（官方）→ 配额判错向免费档保守收敛，对账 API 留作后续；BILLING_MODE 缺省 off = 线上零变化，listing 上线后开启                                                  |
+| D18 | 巨仓分批 PR（2026-11-28 决定）：单 PR 超过阈值（≤500 图且正文 ≤60k 字符）时拆成多个 PR（`imgbot`、`imgbot-2`…），每片仍 base + 单 commit；各片不要求同时合并，各自统计本片                                                                                                                                                                                                                                                                                                                                                                                           | 单 PR 受 65,536 字符正文上限约束（实测 800 行 @60 字符路径 = 78,969），提高上限覆盖不了长路径；上游只有单 PR，属可见偏差                                                 |
+| D19 | `.imgbotconfig` 新增 `maxFilesPerPr`（2026-11-28）：单 PR 最多多少张图，默认 200，夹到 [50,500]；超出部分由 D18 的分片消化                                                                                                                                                                                                                                                                                                                                                                                                                                           | 上游没有该字段（上游固定单 PR）；不给用户这个旋钮，就只能拿一个全局常量赌所有仓库的 PR 长度                                                                              |
+| D20 | PR body 追加「未优化」披露折叠段（2026-11-29 用户决策）：本轮跳过里**异常项**（`too_large`/`out_of_memory`/`decode_failed`/`unsupported`）逐条列出（上限 50 条且渲染 ≤4k 字符 + “+N more”），`not_smaller`/波次延后/扫描截断只给一行计数；无跳过时正文字节不变。实现为 magic tag `{skipped_details}`（默认模板已含，自定义 `prBody` 想展示需自己放）。commit message 不放：`parseStats` 遇未知行整段返回 null                                                                                                                                                        | 原版只列成功项 → 维护者看不到「为什么这张没动」，大图/内存墙会被误读成产品质量问题（§14.16）                                                                             |
+| D21 | 每仓一条 **digest issue**（2026-11-29 用户决策）：把「哪些图片没能优化」写到仓库 Issues 列表（异常项逐条、`not_smaller`/延后/截断只计数；结论没变不重写、清零自动关、复发重开）。App 新增 `Issues: read & write`                                                                                                                                                                                                                                                                                                                                                     | Check Run 挂在 commit 上，休眠仓（最近没有新 commit）等于不可见（§14.17）；issue 常驻且只在我们自己发起的 run 里写，是唯一覆盖「无 PR、无新 commit」的仓库内渠道         |
 
 > **D17 附注（2026-11-28）**：付费档已撤下（仅剩 `Open source` 免费档）；依据与加回前置条件见 §P3「已撤下全部付费档」。
 
@@ -303,15 +303,15 @@ queued → scanning → optimizing → committing → pr_open
 
 ### 5.3 Workflow `OptimizeRun` 步骤（步名确定性，勿用时间戳）
 
-| 步                       | 内容                                                                                                                                                                                                                | 重试 | 超时                   | 注意                                                                            |
-| ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---- | ---------------------- | ------------------------------------------------------------------------------- |
-| `init-run`               | D1 建 run 行、DO 抢锁（抢不到→防抖合并进现有 run）                                                                                                                                                                  | 3    | 30s                    | 幂等：`run_id` 已存在则直接成功                                                 |
-| `load-config`            | 取 `.imgbotconfig` blob 并解析（§2.3）                                                                                                                                                                              | 3    | 1min                   | 无文件 = 全默认                                                                 |
-| `scan-tree`              | 递归 tree → 过滤扩展名/忽略规则 → 与 `image_cache` 比对 → 待优化清单                                                                                                                                                | 3    | 5min                   | 输出 R2 key 清单（**步返回 ≤1MiB**，大清单分页为多步）                          |
+| 步                       | 内容                                                                                                                                                                                                                | 重试 | 超时                   | 注意                                                                                  |
+| ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---- | ---------------------- | ------------------------------------------------------------------------------------- |
+| `init-run`               | D1 建 run 行、DO 抢锁（抢不到→防抖合并进现有 run）                                                                                                                                                                  | 3    | 30s                    | 幂等：`run_id` 已存在则直接成功                                                       |
+| `load-config`            | 取 `.imgbotconfig` blob 并解析（§2.3）                                                                                                                                                                              | 3    | 1min                   | 无文件 = 全默认                                                                       |
+| `scan-tree`              | 递归 tree → 过滤扩展名/忽略规则 → 与 `image_cache` 比对 → 待优化清单                                                                                                                                                | 3    | 5min                   | 输出 R2 key 清单（**步返回 ≤1MiB**，大清单分页为多步）                                |
 | `optimize-batch-{chunk}` | 每块 ≤10 图且 ≤8MB 源字节（§14.16）：取 blob→R2→按格式派发编解码→仅保留变小者→**结果入 R2（`.opt`）+ 记统计**（不再逐图建 blob，入库收敛到 commit 步）；整块失败 → `optimize-image-{i}-{j}` 单图兜底                | 2    | 10min，`cpu_ms:300000` | 并发=1；块内逐图 try/catch（只兜 JS 异常，OOM 靠步级隔离）；>96MB 峰值/15MB 路由 §6.3 |
-| `commit`                 | 人类守卫（tip 非 bot → `aborted_by_human`）→ 暂存分支重建 commit（D5 终稿）→ **GraphQL `createCommitOnBranch`（GitHub 自动 PGP 签名，§4.3-A）**→ imgbot 一次性 force 落位；步首过 `minKBReduced` 阈值门（全量口径） | 3    | 5min                   | 失败重试需幂等（先查 ref 当前 sha 是否已是产物）                                |
-| `open-pr`                | 阈值判断 → 创建/更新 PR（模板 §2.2）→ D1 记 `pulls`                                                                                                                                                                 | 3    | 5min                   | 与 `commit` 同为幂等关键路径                                                    |
-| `cleanup`                | R2 清暂存（TTL 双保险）、run 终态、释锁                                                                                                                                                                             | 3    | 1min                   | —                                                                               |
+| `commit`                 | 人类守卫（tip 非 bot → `aborted_by_human`）→ 暂存分支重建 commit（D5 终稿）→ **GraphQL `createCommitOnBranch`（GitHub 自动 PGP 签名，§4.3-A）**→ imgbot 一次性 force 落位；步首过 `minKBReduced` 阈值门（全量口径） | 3    | 5min                   | 失败重试需幂等（先查 ref 当前 sha 是否已是产物）                                      |
+| `open-pr`                | 阈值判断 → 创建/更新 PR（模板 §2.2）→ D1 记 `pulls`                                                                                                                                                                 | 3    | 5min                   | 与 `commit` 同为幂等关键路径                                                          |
+| `cleanup`                | R2 清暂存（TTL 双保险）、run 终态、释锁                                                                                                                                                                             | 3    | 1min                   | —                                                                                     |
 
 > 块大小 10 图、每步 5min CPU：按实测 ~130ms/MP（有损 JPEG）/ ~50-300ms/MP（PNG），一块 ≈ 数秒 CPU，余量充足；巨仓 = 多块，墙钟不限。
 
@@ -329,13 +329,13 @@ queued → scanning → optimizing → committing → pr_open
 
 ### 6.1 格式 × 模式 × codec
 
-| 格式               | 无损（默认）                                                                                                           | 有损（aggressive）                                                  | 许可                | 实测/估算成本                                                   |
-| ------------------ | ---------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------- | ------------------- | --------------------------------------------------------------- |
-| `.svg`             | **svgo**（纯 JS，无 wasm）                                                                                             | 同（svgo multipass）                                                | MIT                 | 毫秒级，中位 ~42% 削减                                          |
-| `.jpg/.jpeg`       | mozjpeg `jpegtran -optimize -copy none` → **自建 wasm**（`tools/jpegtran-wasm`，IJG jpegsrc 10，§11-2 已闭环）         | `@jsquash/jpeg`（mozjpeg 编码器，q80）                              | IJG/BSD、Apache-2.0 | 有损 dec 12ms/MP + enc 117ms/MP ≈ **130ms/MP**（实测 3MP 样张） |
-| `.png`             | **oxipng**（MIT，Rust→wasm，`@jsquash/oxipng`）+ chunk 剥离，双候选取小（2026-11-17 接入）                             | gifenc `quantize` 256/128 色两档 + `@jsquash/png` 编码取小（§9-R7） | MIT×2               | 无损 50–300ms/MP；有损 +量化 50–150ms/MP（渐变 −86.8%）         |
-| `.gif`             | **omggif 解码 + gifenc 重编码**（纯 JS、MIT×2；保色调色板 → 像素无损；2026-11-17 定稿，取代 gifsicle-wasm/GPL-2 路线） | `quantize` 128 色量化 + 与无损候选取小                              | MIT×2               | 实测：注释型 783B→141B；aggressive −25%；400×400 ≈33ms          |
-| 大图 解码峰值 >96MB（8-bit ≈8MP）或 ≥15MB | → §6.3 Containers                                                                                    | 同                                                                  | —                   | —                                                               |
+| 格式                                      | 无损（默认）                                                                                                           | 有损（aggressive）                                                  | 许可                | 实测/估算成本                                                   |
+| ----------------------------------------- | ---------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------- | ------------------- | --------------------------------------------------------------- |
+| `.svg`                                    | **svgo**（纯 JS，无 wasm）                                                                                             | 同（svgo multipass）                                                | MIT                 | 毫秒级，中位 ~42% 削减                                          |
+| `.jpg/.jpeg`                              | mozjpeg `jpegtran -optimize -copy none` → **自建 wasm**（`tools/jpegtran-wasm`，IJG jpegsrc 10，§11-2 已闭环）         | `@jsquash/jpeg`（mozjpeg 编码器，q80）                              | IJG/BSD、Apache-2.0 | 有损 dec 12ms/MP + enc 117ms/MP ≈ **130ms/MP**（实测 3MP 样张） |
+| `.png`                                    | **oxipng**（MIT，Rust→wasm，`@jsquash/oxipng`）+ chunk 剥离，双候选取小（2026-11-17 接入）                             | gifenc `quantize` 256/128 色两档 + `@jsquash/png` 编码取小（§9-R7） | MIT×2               | 无损 50–300ms/MP；有损 +量化 50–150ms/MP（渐变 −86.8%）         |
+| `.gif`                                    | **omggif 解码 + gifenc 重编码**（纯 JS、MIT×2；保色调色板 → 像素无损；2026-11-17 定稿，取代 gifsicle-wasm/GPL-2 路线） | `quantize` 128 色量化 + 与无损候选取小                              | MIT×2               | 实测：注释型 783B→141B；aggressive −25%；400×400 ≈33ms          |
+| 大图 解码峰值 >96MB（8-bit ≈8MP）或 ≥15MB | → §6.3 Containers                                                                                                      | 同                                                                  | —                   | —                                                               |
 
 契约不变式（与原版一致）：**只有严格变小的文件才替换**；优化后所有非 SVG 图**解码验证**一次（原版用 ImageMagick reset 校验防损坏），校验失败即丢弃该文件结果。
 
@@ -351,7 +351,8 @@ PNG 有损（b 路线，2026-11-17 落地）：gifenc `quantize`（MIT）调色�
 ### 6.3 Containers 兜底（✅ 已落地，2026-11-17）
 
 > 实测：3 张 >8MP 截图经容器 optipng 救回（−29.6% / −35.2% / −34.8%，PR#5）；
-> 传输偏差：`POST /optimize` 直传 base64 字节（非 R2 key）——容器无状态、无 R2 绑定，≤50MB 图在 Worker 100MB 上限内。
+> 传输：`POST /optimize?path=…&aggressive=…` 直传**裸字节**（`application/octet-stream`），
+> 产物同格式回传、工具名走 `x-imgbot-tool`（2026-12-01 由 base64/JSON 改为裸字节，见 §14.25）。
 > 客户端必须 `startAndWaitForPorts()` 后再 fetch（否则冷启动 connection refused，实测教训）。
 
 - 触发条件：估算解码峰值 >96MB（8-bit≈8MP、16-bit≈6MP，见 §14.21）或 文件 >15MB，或 GIF 有损（若 wasm 补丁未就绪）
@@ -663,12 +664,12 @@ GET  /api/repos/{o}/{r}/stats           → {totals, recentRuns[], pulls[]}
 
    **2026-12-01 生产人工验收通过**（清单见 `docs/post-deploy-checklist.md`）：
 
-   | 项 | 证据 |
-   | --- | --- |
-   | 真实 OAuth 回调 | `sessions` 0 → 1（`2026-11-30T15:51:22Z`）：`/api/auth/callback` 用 code 换 token 并**写远程 D1** |
-   | 真实 GitHub 数据 | 仪表盘列出 3 个已安装仓库，与 `repos` 表逐行一致 |
-   | 远程 D1 写链路 | 仪表盘开关 → `repos.enabled` 1（打开）→ 0（关闭），D1 是唯一真相源 |
-   | 手动触发 run | 202 → `runs` 落行（`trigger=manual`）→ **4.3–5.0s** 到 `skipped_nochange`（该仓已全部优化） |
+   | 项               | 证据                                                                                              |
+   | ---------------- | ------------------------------------------------------------------------------------------------- |
+   | 真实 OAuth 回调  | `sessions` 0 → 1（`2026-11-30T15:51:22Z`）：`/api/auth/callback` 用 code 换 token 并**写远程 D1** |
+   | 真实 GitHub 数据 | 仪表盘列出 3 个已安装仓库，与 `repos` 表逐行一致                                                  |
+   | 远程 D1 写链路   | 仪表盘开关 → `repos.enabled` 1（打开）→ 0（关闭），D1 是唯一真相源                                |
+   | 手动触发 run     | 202 → `runs` 落行（`trigger=manual`）→ **4.3–5.0s** 到 `skipped_nochange`（该仓已全部优化）       |
 
    **冷却（2026-12-01 决定并落地）**：验收时发现并发锁只拦"正在跑"，拦不住接连点击
    （实测 5 次点击产生 5 个 run，因为每个 run 只活 4–5 秒）。现在加第二道闸：
@@ -683,6 +684,7 @@ GET  /api/repos/{o}/{r}/stats           → {totals, recentRuns[], pulls[]}
    - **生产实测（2026-11-30，版本 `8985759d`）**：冷却上线前（16:06–16:07）连点 3 分钟产生
      **5 个 run**；上线后单点 1 次 → 1 行（`5cc5beef`，4.2s）；间隔冷却窗口后连点 2 次 →
      **只有 1 行**（`e60658f4`，16:46:33，4.4s），第二次被置灰挡下。
+
 2. user token 在 D1 明文（平台静态加密）；如需应用层加密加 AES-GCM 即可，当前判定不必要。
 
 ---
@@ -1351,30 +1353,30 @@ REST 降级）**，commit 步没有踩 128MB 内存墙：
 
 **模型**：`峰值 ≈ 宽 × 高 × (3×4 + max(0, 源每像素字节 − 4) + 额外工作集)`
 
-| 路径 | 每像素峰值 | 等价内联上限 |
-| --- | --- | --- |
-| JPEG / GIF / 无额外工作集 | 12 B | 8.0MP（与旧像素墙**逐像素等价**） |
-| PNG 8-bit | 12 + **24（oxipng）** = 36 B | **2.66MP** |
-| PNG 16-bit（`colorType 6`） | 16 + 24 = 40 B | 2.4MP |
+| 路径                        | 每像素峰值                   | 等价内联上限                      |
+| --------------------------- | ---------------------------- | --------------------------------- |
+| JPEG / GIF / 无额外工作集   | 12 B                         | 8.0MP（与旧像素墙**逐像素等价**） |
+| PNG 8-bit                   | 12 + **24（oxipng）** = 36 B | **2.66MP**                        |
+| PNG 16-bit（`colorType 6`） | 16 + 24 = 40 B               | 2.4MP                             |
 
 **oxipng 的 24 B/px 是实测**（`tests/tmp` 相位剖析，本地 Node）：
 
-| 阶段 | 耗时 | RSS |
-| --- | --- | --- |
-| chunk 剥离 | 0ms | 不变 |
+| 阶段       | 耗时         | RSS                        |
+| ---------- | ------------ | -------------------------- |
+| chunk 剥离 | 0ms          | 不变                       |
 | **oxipng** | **13,269ms** | 98MB → 257MB（**Δ159MB**） |
-| decode | 90ms | +52MB |
-| encode | 68ms | +5MB |
+| decode     | 90ms         | +52MB                      |
+| encode     | 68ms         | +5MB                       |
 
 它比整条 codec 管线还重——这就是旧 8MP 墙对 PNG 一直不安全的原因。
 
 **真仓验收（2026-11-30，`AlanVane/pictures`，run `6d2e6c9f`，版本 `bf14e49c`）**：
 两张 3600×1800 夹具（16-bit RGBA 678KB / 8-bit RGBA 939KB，各含 300KB tEXt）：
 
-| 夹具 | 判定 | 结果 |
-| --- | --- | --- |
-| `wide16.png`（40 B/px ≈ 249MB） | `too_large` → 容器 | 694,181 → **349,784（−49.6%）**，正向缓存行，PR 里可见 |
-| `wide8.png`（36 B/px ≈ 233MB） | 修前放行 → **OOM** | 批量步与单图兜底步各挂一次，`runs.error` 记 `out_of_memory` |
+| 夹具                            | 判定               | 结果                                                        |
+| ------------------------------- | ------------------ | ----------------------------------------------------------- |
+| `wide16.png`（40 B/px ≈ 249MB） | `too_large` → 容器 | 694,181 → **349,784（−49.6%）**，正向缓存行，PR 里可见      |
+| `wide8.png`（36 B/px ≈ 233MB）  | 修前放行 → **OOM** | 批量步与单图兜底步各挂一次，`runs.error` 记 `out_of_memory` |
 
 `wide8` 的 OOM 是**既有缺陷**（旧 8MP 墙同样放行），本次验收把它测出来了；36 B/px 落地后
 同一张图改走容器。
@@ -1385,7 +1387,7 @@ REST 降级）**，commit 步没有踩 128MB 内存墙：
   JPEG 记 3、GIF 记 1；**读不到头部 → 不拦**（维持原行为，不因嗅探失败误杀）。
 - `pipelineBytesPerPixel` 单独表达工具链工作集（PNG 记 24），不与"源数据宽度"混在一起。
 - 超预算仍是 `too_large`——**不是跳过**：编排层 `optimize-run.ts:1311` 转容器通道
-  （`optimizeViaContainer`，单张 ≤40MB）；容器压不动才落 `error:not_smaller` 并进负向缓存。
+  （`optimizeViaContainer`，单张 ≤24MB，§14.25）；容器压不动才落 `error:not_smaller` 并进负向缓存。
 
 **代价（已接受的取舍）**：PNG 内联上限从 8MP 降到 2.66MP。1920×1080 截图仍内联（75MB）；
 **2560×1440 及以上转容器**——包括本仓 2000×1500 的标准夹具。文档站/设计稿站的大截图会走
@@ -1398,10 +1400,10 @@ REST 降级）**，commit 步没有踩 128MB 内存墙：
 
 **容器 optipng vs 内联 oxipng（2026-11-30，run `6a575d6e`，同一批夹具两边跑）**：
 
-| 夹具 | 源 | 只剥 chunk | 内联 oxipng | 容器 optipng | 容器相对内联 |
-| --- | --- | --- | --- | --- | --- |
-| `wide8.png`（8-bit，6.48MP 渐变） | 962,011 | 654,791（−31.9%） | 454,179（−52.8%） | **390,589（−59.4%）** | **小 14.0%** |
-| `photo3mp.png`（3MP 照片转 PNG） | 7,785,774 | 7,478,554（−3.9%） | 4,397,431（−43.5%） | **4,773,840（−38.7%）** | **大 8.6%** |
+| 夹具                              | 源        | 只剥 chunk         | 内联 oxipng         | 容器 optipng            | 容器相对内联 |
+| --------------------------------- | --------- | ------------------ | ------------------- | ----------------------- | ------------ |
+| `wide8.png`（8-bit，6.48MP 渐变） | 962,011   | 654,791（−31.9%）  | 454,179（−52.8%）   | **390,589（−59.4%）**   | **小 14.0%** |
+| `photo3mp.png`（3MP 照片转 PNG）  | 7,785,774 | 7,478,554（−3.9%） | 4,397,431（−43.5%） | **4,773,840（−38.7%）** | **大 8.6%**  |
 
 - **同档，但不相等**：渐变图上容器更狠（C zlib + `optipng -o2` 的过滤搜索），照片上内联 wasm oxipng 更狠。
   差异来自 deflate 实现与过滤策略，不是闸门模型错误。
@@ -1449,10 +1451,10 @@ commit deferred 6 fresh results past the shard cap (they will be re-optimized ne
 
 **根因一：两套口径。**
 
-| 阶段 | 口径 |
-| --- | --- |
-| 扫描（`planWave`） | `shardBudget = 20 − ceil(replayBytes / 20MB)`，把剩下的片位给新图 |
-| 提交（`trimShards`） | 按**实际合片数**裁，重放与新图按路径混排 |
+| 阶段                 | 口径                                                              |
+| -------------------- | ----------------------------------------------------------------- |
+| 扫描（`planWave`）   | `shardBudget = 20 − ceil(replayBytes / 20MB)`，把剩下的片位给新图 |
+| 提交（`trimShards`） | 按**实际合片数**裁，重放与新图按路径混排                          |
 
 重放 48 张的产物字节只算出 8 片预算，实际混排后却是 17 个重放片 + 4 个新图片 = 21 片，
 于是尾部新图整片被延后——**优化已经发生，结果被扔掉**。
@@ -1486,10 +1488,10 @@ commit deferred 6 fresh results past the shard cap (they will be re-optimized ne
 
 **真仓复跑（2026-11-30，部署版本 `42b4b594`）**：
 
-| 窗口 | 构图 | run | 结果 |
-| --- | --- | --- | --- |
-| A | 26 张重放接近占满片位 + 1098 张待处理 | `e43f17ae` | `images_optimized: 0`；`image_cache` 55 → 55；PR 数 20 → 20 |
-| B | 关掉 10 个 PR 并删掉它们的缓存行（重放降到 26 张） | `b1635114` | `images_optimized: 26`；`image_cache` **26 → 52（+26）** |
+| 窗口 | 构图                                               | run        | 结果                                                        |
+| ---- | -------------------------------------------------- | ---------- | ----------------------------------------------------------- |
+| A    | 26 张重放接近占满片位 + 1098 张待处理              | `e43f17ae` | `images_optimized: 0`；`image_cache` 55 → 55；PR 数 20 → 20 |
+| B    | 关掉 10 个 PR 并删掉它们的缓存行（重放降到 26 张） | `b1635114` | `images_optimized: 26`；`image_cache` **26 → 52（+26）**    |
 
 不变式 **`rows_after − rows_before == images_optimized`** 在两个窗口都成立。修复前同一构图是
 "14 张优化、+6 张落库"，8 张白烧。
@@ -1509,11 +1511,11 @@ R1"一律 Verified"从此没有例外。
 
 **行为变化**：
 
-| | 旧（§14.14/§14.19） | 新 |
-| --- | --- | --- |
-| 单张产物 >20MB | 走 REST 交付（无 Verified 徽章） | 跳过 + PR 披露 + 负向缓存 |
-| `deliveryRoute` 按大小转 REST | 可达 | **不可达**（20MB 源预算 ⇒ 产物和 <20MB；单张超大图已被跳过） |
-| REST 通道 | 大图 + fail-open 兜底 | 只剩 GraphQL 故障时的 fail-open（§14.19） |
+|                               | 旧（§14.14/§14.19）              | 新                                                           |
+| ----------------------------- | -------------------------------- | ------------------------------------------------------------ |
+| 单张产物 >20MB                | 走 REST 交付（无 Verified 徽章） | 跳过 + PR 披露 + 负向缓存                                    |
+| `deliveryRoute` 按大小转 REST | 可达                             | **不可达**（20MB 源预算 ⇒ 产物和 <20MB；单张超大图已被跳过） |
+| REST 通道                     | 大图 + fail-open 兜底            | 只剩 GraphQL 故障时的 fail-open（§14.19）                    |
 
 **实现**：`DeliverySkipReason = "out_of_memory" | "product_too_large"`；`skipOverSignedCeiling()`
 在内联产物与容器救回产物**两条路径之后**判定；`isDefinitiveSkip("product_too_large") === true`
@@ -1577,11 +1579,11 @@ scan 期把 `imgbot*` 分支快照写进 step 结果，**提交期用同一份�
 
 **真仓验证（2026-11-30，部署 `c66a6d16` / `72b411a0`）**：
 
-| 场景 | 结果 |
-| --- | --- |
-| 20 个开放片 + 6 张新图（每片已满） | 新图延后、**旧片 0 变动**（旧实现 16/20 重建） |
-| 8 个开放片 + 30 张新图 | **8/8 旧片 head 完全不变**，新图进 `imgbot-9…`；`sticky plan — 10 shards (22 replays, 30 fresh, 27 fresh deferred)` |
-| 10 个开放片 + 21 张新图 | **10/10 旧片 head 不变**，PR 10 → 20 |
+| 场景                               | 结果                                                                                                                |
+| ---------------------------------- | ------------------------------------------------------------------------------------------------------------------- |
+| 20 个开放片 + 6 张新图（每片已满） | 新图延后、**旧片 0 变动**（旧实现 16/20 重建）                                                                      |
+| 8 个开放片 + 30 张新图             | **8/8 旧片 head 完全不变**，新图进 `imgbot-9…`；`sticky plan — 10 shards (22 replays, 30 fresh, 27 fresh deferred)` |
+| 10 个开放片 + 21 张新图            | **10/10 旧片 head 不变**，PR 10 → 20                                                                                |
 
 **踩到的坑（已修，值得记）**：第一版把"`deferredFresh > 0`"当成回退信号 → 实际上重放占满
 片位是常态，回退会把所有旧片重排一遍（实测 8 个旧片有 5 个 head 变了）。第二版修掉回退，
@@ -1592,3 +1594,46 @@ scan 期把 `imgbot*` 分支快照写进 step 结果，**提交期用同一份�
 **已知边界**：`image_cache` 的陈旧行会被重放解析删掉（`staleReplays`），所以
 `rows_after − rows_before == images_optimized` 只在没有陈旧行时成立；有陈旧行时是
 `− stale + optimized`。
+
+### 14.25 容器通道改裸字节传输（2026-12-01）
+
+**症状**：步骤级解码预算落地后，真仓仍在**单张图**上 OOM。run `11071b1a`（`AlanVane/pictures`，
+版本带临时日志）的 `optimize-batch-21`：`entries=1 estMB=[186] head=0`——独占一步、仍被
+`Error: Worker exceeded memory limit.` 杀掉（首试 3s），重试 9s 成功：
+
+| 步骤 | 首试 | 重试 |
+| --- | --- | --- |
+| `optimize-batch-21` | ❌ OOM（3s） | ✅ 9s，`CharlestonAzaleas…UHD.jpg` 14,984,181 → **12,175,129** |
+| `commit-1` | ❌ OOM（5s） | ✅ 4 分钟，49 张 / 全片 GraphQL |
+
+**根因（optimize-batch）**：这张图 14.98MB（<15MB 体积墙）、解码估算 186MB（>96MB 闸门）→
+`too_large` → 容器通道。**闸门是对的，输运协议是错的**：旧协议
+`{path, bytes: base64}` 在 Worker 里让同一张图同时驻留五份——
+
+```text
+原字节 15MB + binary string 15MB + base64 20MB + JSON string 20MB + UTF-8 编码 20MB ≈ 90MB
+（+ 基线 ≈ 20–30MB ⇒ 128MB 墙）
+```
+
+这也解释了为什么调步骤解码预算无效：预算管"几张一起跑"，而这里是单张转输的固定开销。
+
+**改法**：`POST /optimize?path=…&aggressive=0|1`，请求体/响应体都是**裸字节**
+（`application/octet-stream`），工具名走 `x-imgbot-tool` 响应头。峰值从 ≈5× 输入降到 ≈2×。
+
+- 客户端（`src/container/oversize-client.ts`）不再 base64/JSON；先用 `content-length` 判
+  "无收益/原样回传"，命中就不把整份 body 读进内存。
+- 容器（`container/server.mjs`）**保留旧 JSON 分支**：只为部署窗口内镜像与 Worker 版本不一致时
+  不误杀；新 Worker 只发裸字节。工具名进响应头前做 ASCII 清洗（`error:<stderr>` 可能带怪字符）。
+- 上限 40MB → **24MB**（`src/container/limits.ts`）：2× 输入 + 基线要落在 128MB 内；24MB 以上的
+  照片产物几乎必然 >20MB（§14.23 反正丢弃），真仓实测最大源文件也只有 21.3MB。
+
+**代价**：源文件 24–40MB 的图不再进容器（照片类会被 §14.23 丢掉，损失可忽略；aggressive 模式
+下本可压到 5MB 的 30MB 照片是唯一受损形态）。
+
+**未验证 / 下一步**：
+
+- 真仓复跑：`optMB=[186]` 那张图（`pictures` 的 UHD 壁纸）应在 `optimize-batch-*` 里**首试即过**。
+- `commit-1` 的 OOM 是**另一处**（提交拼载荷：additions base64 + JSON string + UTF-8 编码，
+  20MB 产物片 ≈ 3×27MB）。首试 OOM、重试成功，暂未定位到具体片；`[commit-payload]` 日志
+  （版本 `7f510b6c`）那条 run 没走到 commit。下一步：把日志改成**实际读出字节**（而不是缓存行
+  的 `result_size`）+ 记录最大单文件，再决定是"降片预算到 15MB"还是"提交时逐片释放"。

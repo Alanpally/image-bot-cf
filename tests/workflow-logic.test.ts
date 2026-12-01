@@ -378,9 +378,9 @@ describe("PR 载荷超限文案（D12③：skipped_payload 的 error 字段）",
   });
 });
 
-describe("容器输入硬上限（§6.3：>40MB 不送容器）", () => {
-  it("40MB 是边界：等于通过，超一字节不通过", () => {
-    const cap = 40 * 1024 * 1024;
+describe("容器输入硬上限（§6.3 / §14.25：>24MB 不送容器）", () => {
+  it("24MB 是边界：等于通过，超一字节不通过", () => {
+    const cap = 24 * 1024 * 1024;
     expect(withinContainerInputCap(0)).toBe(true);
     expect(withinContainerInputCap(cap)).toBe(true);
     expect(withinContainerInputCap(cap + 1)).toBe(false);

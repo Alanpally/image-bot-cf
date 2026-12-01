@@ -6,9 +6,13 @@
  *
  * 协议（端口 8000）：
  *   GET  /healthz  → 200 `ok`
- *   POST /optimize → JSON `{ path, bytes: base64, aggressive: boolean }`
- *                 ← JSON `{ bytes: base64, tool: string }`
- *                 请求体 >40MB 或解码后输入 >40MB → **413**（硬上限，不进解码器）
+ *   POST /optimize?path=<urlencoded>&aggressive=<0|1>
+ *                 请求体 = 原图字节（`content-type: application/octet-stream`）
+ *                 ← 响应体 = 产物字节，工具名在 `x-imgbot-tool` 响应头
+ *                 请求体 >24MB → **413**（硬上限，不进解码器）
+ *   POST /optimize（`content-type: application/json`）——**旧协议，只为部署窗口兼容**：
+ *                 JSON `{ path, bytes: base64, aggressive: boolean }` → JSON `{ bytes, tool }`
+ *                 新 Worker 不发这种请求；保留是为了镜像与 Worker 不同步时继续工作。
  *
  * 契约（与 §6 / §6.4 一致）：
  *   产物必须 **严格更小** 且 **可再解码**，否则原样返回输入字节；
@@ -54,18 +58,22 @@ function createSharp(input, options = {}) {
 export const DEFAULT_PORT = 8000;
 
 /**
- * §6.3 硬上限：单张输入图 40MB（与 Worker 侧 `src/container/limits.ts` 同步）。
+ * §6.3 硬上限：单张输入图 24MB（与 Worker 侧 `src/container/limits.ts` 同步）。
  * 超过 → HTTP 413，绝不进解码器。
+ *
+ * 40MB → 24MB（2026-12-01，§14.25）：裸字节协议下 Worker 侧峰值 ≈ 2× 输入，
+ * 24MB 才留得住 128MB 隔离内存。
  */
-export const MAX_INPUT_BYTES = 40 * 1024 * 1024;
+export const MAX_INPUT_BYTES = 24 * 1024 * 1024;
 
 /**
- * 请求体上限 = 55MB：JSON + base64 包装（~4/3 膨胀）不算小。取 55MB 是为了
- * **对齐** Worker 侧 `MAX_CONTAINER_INPUT_BYTES`(40MB 原始字节) —— 40×4/3≈53.3MB
- * 加 JSON 头余量，保证 40MB 以内的图都能进容器，不因包装膨胀被误杀（2026-11-18
- * 对齐决策：两段上限同宽，唯一有效闸门是 40MB 原始字节）。仍在**解析前**拦截（413）。
+ * 旧 JSON 协议的请求体上限（55MB）：base64 包装（~4/3）＋ JSON 头余量。
+ * 只服务于部署窗口的兼容路径，正常流量走裸字节（上限 = {@link MAX_INPUT_BYTES} + 头余量）。
  */
 export const MAX_BODY_BYTES = 55 * 1024 * 1024;
+
+/** 裸字节请求体上限：24MB 原图 + 少量 query/头部开销的余量。 */
+export const MAX_RAW_BODY_BYTES = MAX_INPUT_BYTES + 64 * 1024;
 /** 单个 CLI 的墙钟上限（gifsicle 对巨帧 GIF 可能跑数十秒）。 */
 const CLI_TIMEOUT_MS = 120_000;
 /** `error:<原因>` 里原因的最大长度（避免把整段 stderr 塞回 Worker）。 */
@@ -374,6 +382,22 @@ function sendJson(res, status, body) {
   res.end(text);
 }
 
+/** 响应头里的工具名只留可打印 ASCII（`error:<原因>` 可能带任意 stderr 片段）。 */
+export function sanitizeToolHeader(tool) {
+  const raw = typeof tool === "string" && tool.length > 0 ? tool : "unknown";
+  return raw.replace(/[^\x20-\x7e]/g, "?").slice(0, 120);
+}
+
+/** 裸字节响应：产物字节 + `x-imgbot-tool`（Worker 靠它拿工具名）。 */
+function sendBytes(res, status, bytes, tool) {
+  res.writeHead(status, {
+    "content-type": "application/octet-stream",
+    "content-length": bytes.length,
+    "x-imgbot-tool": sanitizeToolHeader(tool),
+  });
+  res.end(bytes);
+}
+
 /** Node request handler（导出以便测试起随机端口）。 */
 export function createOptimizeHandler(options = {}) {
   const deps = options.deps ?? defaultDeps;
@@ -381,6 +405,10 @@ export function createOptimizeHandler(options = {}) {
     Number.isFinite(options.maxBodyBytes) && options.maxBodyBytes > 0
       ? options.maxBodyBytes
       : MAX_BODY_BYTES;
+  const maxRawBodyBytes =
+    Number.isFinite(options.maxRawBodyBytes) && options.maxRawBodyBytes > 0
+      ? options.maxRawBodyBytes
+      : MAX_RAW_BODY_BYTES;
 
   return async function handler(req, res) {
     try {
@@ -397,26 +425,64 @@ export function createOptimizeHandler(options = {}) {
         return;
       }
 
-      // 硬上限在 JSON 解析前拦（413），超大 body 不占解析/解码内存。
-      const raw = await readBody(req, maxBodyBytes);
-      let payload;
-      try {
-        payload = JSON.parse(raw.toString("utf8"));
-      } catch {
-        sendJson(res, 400, { error: "invalid_json" });
+      const contentType = String(req.headers?.["content-type"] ?? "");
+      // —— 旧 JSON 协议（部署窗口兼容，新 Worker 不发）——
+      if (contentType.includes("application/json")) {
+        const raw = await readBody(req, maxBodyBytes);
+        let payload;
+        try {
+          payload = JSON.parse(raw.toString("utf8"));
+        } catch {
+          sendJson(res, 400, { error: "invalid_json" });
+          return;
+        }
+
+        if (
+          !payload ||
+          typeof payload.path !== "string" ||
+          typeof payload.bytes !== "string"
+        ) {
+          sendJson(res, 400, { error: "invalid_payload" });
+          return;
+        }
+
+        const input = Buffer.from(payload.bytes, "base64");
+        if (input.length === 0) {
+          sendJson(res, 400, { error: "empty_bytes" });
+          return;
+        }
+        if (input.length > MAX_INPUT_BYTES) {
+          sendJson(res, 413, { error: "input_too_large" });
+          return;
+        }
+
+        const result = await optimizeBytes(
+          {
+            path: payload.path,
+            bytes: input,
+            aggressive: payload.aggressive === true,
+          },
+          deps,
+        );
+
+        sendJson(res, 200, {
+          bytes: result.bytes.toString("base64"),
+          tool: result.tool,
+        });
         return;
       }
 
-      if (
-        !payload ||
-        typeof payload.path !== "string" ||
-        typeof payload.bytes !== "string"
-      ) {
-        sendJson(res, 400, { error: "invalid_payload" });
+      // —— 裸字节协议（§14.25）：请求体就是原图，元数据走 query ——
+      // 上限在**读体之前**用 Content-Length 拦（readBody 内部首行即判）。
+      const input = await readBody(req, maxRawBodyBytes);
+      const path = url.searchParams.get("path") ?? "";
+      const aggressive =
+        url.searchParams.get("aggressive") === "1" ||
+        url.searchParams.get("aggressive") === "true";
+      if (path.length === 0) {
+        sendJson(res, 400, { error: "missing_path" });
         return;
       }
-
-      const input = Buffer.from(payload.bytes, "base64");
       if (input.length === 0) {
         sendJson(res, 400, { error: "empty_bytes" });
         return;
@@ -427,18 +493,10 @@ export function createOptimizeHandler(options = {}) {
       }
 
       const result = await optimizeBytes(
-        {
-          path: payload.path,
-          bytes: input,
-          aggressive: payload.aggressive === true,
-        },
+        { path, bytes: input, aggressive },
         deps,
       );
-
-      sendJson(res, 200, {
-        bytes: result.bytes.toString("base64"),
-        tool: result.tool,
-      });
+      sendBytes(res, 200, result.bytes, result.tool);
     } catch (error) {
       // 协议层失败：体积超限给 413（Worker 侧映射成跳过），其余仍是错误码，由 Worker 回退跳过。
       if (error instanceof BodyTooLargeError) {

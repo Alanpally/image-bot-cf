@@ -1939,6 +1939,7 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
                   contentsBase64: string;
                 }> = [];
                 let bytes = 0;
+                let maxFileBytes = 0;
                 for (const image of images) {
                   const staged = await env.STAGING.get(
                     stagingKey(runId, image.path, "opt"),
@@ -1948,6 +1949,7 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
                   }
                   const buffer = new Uint8Array(await staged.arrayBuffer());
                   bytes += buffer.length;
+                  maxFileBytes = Math.max(maxFileBytes, buffer.length);
                   additions.push({
                     path: image.path,
                     contentsBase64: toBase64(buffer),
@@ -1974,12 +1976,21 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
                 for (let i = 0; i < replays.length; i += 1) {
                   const payload = replayPayloads[i];
                   bytes += payload.size;
+                  maxFileBytes = Math.max(maxFileBytes, payload.size);
                   additions.push({
                     path: payload.path,
                     contentsBase64: payload.contentsBase64,
                   });
                   included.push(replays[i]);
                 }
+                // §14.25：GraphQL 提交的峰值 ≈ 3× base64 串（additions + JSON string +
+                // UTF-8 编码）。一行/片记**实际读出**的字节（不是缓存行的 result_size），
+                // 真仓 OOM（commit-1 首试被杀）时才能分清是"片太大"还是"单文件太大"。
+                console.log(
+                  `[OptimizeRun] ${params.repo}: shard ${plan.branch} payload ` +
+                    `${Math.round(bytes / 1048576)}MB over ${additions.length} files ` +
+                    `(max ${Math.round(maxFileBytes / 1048576)}MB)`,
+                );
                 // 记录的 result_size 与实际 blob 可能略有出入（陈旧行）：真超了就改走 REST，
                 // 不把整轮判死（§14.14：大图必须能被交付）。
                 if (
