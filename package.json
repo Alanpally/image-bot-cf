@@ -20,6 +20,7 @@
     "notices": "node scripts/license-notices.mjs",
     "notices:check": "node scripts/license-notices.mjs --check",
     "verify:sessions": "node scripts/verify-sessions.mjs",
+    "verify:listing": "node scripts/verify-listing.mjs",
     "trigger": "node scripts/trigger-real.mjs",
     "db:local": "wrangler d1 execute image-bot-db --file db/schema.sql --local"
   },
