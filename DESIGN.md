@@ -1682,3 +1682,21 @@ isolate 里偶发首试 OOM（两次真仓都落在同一片 `imgbot-4`，重试
 isolate 里 V8 没在 128MB 墙前触发 GC；已把 `commitShard` 重试提到 4 次，并把 `toBase64`
 改成 3 字节对齐分块（17MB 单文件片少一份 17MB 拷贝）。要根治只剩"把 GraphQL body 做成
 流式请求体"或"降 `GRAPHQL_PRODUCT_CEILING`"，都还没做。
+
+**第三轮：最终部署版本 + 小图多文件仓（2026-12-01，workflow 版本 `339165d0` = worker `226096d0`）**
+
+| run | 构图 | 路径 | 结果 |
+| --- | --- | --- | --- |
+| `d55b1d8f`（`org-notes`，40 张 27KB 夹具） | `sticky plan — 1 shard (40 fresh)` | **legacy 单提交路径**（1 片且是 `imgbot`） | 0 OOM，26s；PR #33 含 40 文件、commit `verified: true`；1.09MB → 92KB（−91%） |
+| `7dbc0417` 触发的清理轮 | 无新图 | `skipped_nochange` | 0 OOM |
+| `425fca87`（`wallpapers`，12 张 / 3 片） | 分片路径 | `commit-shard-0/1/2` | `commit-shard-2` 首试 8s OOM → 重试 49s 过（同 §14.25 的残留） |
+| `dc77160c`（`wallpapers`，纯重放 2 片） | 分片路径 | `commit-shard-0/1` | 0 OOM |
+| `09fd5058`（`wallpapers`，无事可做） | — | 计划步直接 `skipped_nochange` | 0 OOM |
+
+结论：最终部署版本在**两条提交路径**（legacy 单提交 / 分片）上都跑通；"40 个小文件一片"的
+载荷形状没有 OOM（40 × 27KB 的 base64 远小于照片片）。
+
+**测试仓现状（2026-12-01 起）**：`AlanVane/pictures` 已转私有并从 App installation 移除
+（installation 182631252 现在只覆盖 `AlanVane/org-notes`），所以"20 片 / 重放占满片位"的
+稳态场景**暂时没有可复现的仓**；`Alanpally/wallpapers` 是用户的真实仓（已在跑，最多 3 片），
+不适合做破坏性实验。夹具与缓存行已清理（`org-notes` 回到 464 行）。
