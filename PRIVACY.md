@@ -69,7 +69,7 @@ or to train machine learning models.
 | Webhook delivery records                    | 30 days                                                            |
 | Debug/error captures                        | 90 days                                                            |
 | Image optimization cache (hashes and sizes) | 180 days                                                           |
-| Run history and pull request metadata       | 365 days                                                           |
+| Run history and pull request metadata       | 365 days (open pull requests are kept while they are open)         |
 
 Installation and repository configuration is kept until you uninstall the
 App or delete the data on request (see below).
