@@ -209,6 +209,13 @@
                       slash, so <code>docs/*.png</code> matches nothing useful —
                       write <code>docs/**</code> instead.
                     </p>
+                    <p class="docs-note">
+                      Add anything that is an <em>input</em> to something else —
+                      test fixtures, benchmark corpora, snapshot images — here.
+                      A run rewrites matching files in place; once a fixture has
+                      been optimized it no longer reproduces what it was
+                      measuring.
+                    </p>
                   </dd>
                 </div>
 
@@ -272,8 +279,8 @@
                       20&nbsp;MB is <em>not</em> delivered: there is no signed
                       way to commit it, and unsigned commits are not used. Such
                       files (rare) show up in the PR's "Not optimized" section
-                      with <code>stays above 20 MB after optimization</code>, and
-                      we stop retrying them on later runs.
+                      with <code>stays above 20 MB after optimization</code>,
+                      and we stop retrying them on later runs.
                     </p>
                   </dd>
                 </div>
