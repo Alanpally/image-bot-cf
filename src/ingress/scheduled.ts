@@ -27,6 +27,7 @@ import {
   buildRecoveredPr,
   parseInstallationIds,
   parseInstallationRepos,
+  stalePullNumbers,
   prOverridesFromConfig,
   scheduleGate,
   selectSweepTargets,
@@ -400,6 +401,9 @@ export async function runPrPoisonSweep(
           },
           prBodyOptions,
         );
+        // D23：`pulls.state` 只在我们主动关 PR 时回写；用户在 GitHub 上 merge/close
+        // 不会触发任何写入，行会永远停在 open。以 GitHub 的 open 列表为准做一次对账。
+        await reconcilePullStates(env, token, installationId, target.repo);
       } catch (error) {
         console.error(`pr poison sweep: repo ${target.repo} failed`, error);
       }
@@ -518,6 +522,58 @@ async function fetchTipCommit(
           ? body.commit.committer.date
           : null,
   };
+}
+
+/**
+ * D23：把 `pulls` 里"数据库说开着、GitHub 上已不在 open 列表"的行标成 `closed`。
+ *
+ * 每轮每仓最多一次 `GET /pulls?state=open`（只在有 open 行时才发）。分片上限是 20 PR/run，
+ * 一页 100 足够；真超过一页说明状态早就脏了，截断处理、下一轮再收。
+ */
+async function reconcilePullStates(
+  env: Env,
+  token: string,
+  installationId: number,
+  repoFullName: string,
+): Promise<void> {
+  const split = splitRepo(repoFullName);
+  if (!split) return;
+  const { owner, repo } = split;
+
+  const rows = await env.DB.prepare(
+    "SELECT pr_number FROM pulls " +
+      "WHERE installation_id = ? AND repo = ? AND state = 'open'",
+  )
+    .bind(installationId, repoFullName)
+    .all<{ pr_number: number | null }>();
+  const databaseOpen = (rows.results ?? [])
+    .map((row) => row.pr_number)
+    .filter((value): value is number => typeof value === "number");
+  if (databaseOpen.length === 0) return;
+
+  const openPulls = await listPulls(token, owner, repo, {
+    state: "open",
+    per_page: String(PER_PAGE),
+  });
+  const stale = stalePullNumbers(
+    databaseOpen,
+    openPulls.map((pull) => pull.number),
+  );
+  if (stale.length === 0) return;
+
+  const now = new Date().toISOString();
+  for (const prNumber of stale) {
+    await env.DB.prepare(
+      "UPDATE pulls SET state = 'closed', closed_at = ? " +
+        "WHERE installation_id = ? AND repo = ? AND pr_number = ?",
+    )
+      .bind(now, installationId, repoFullName, prNumber)
+      .run();
+  }
+  console.log(
+    `pr poison sweep: ${repoFullName}: marked ${stale.length} pull row(s) closed ` +
+      "(no longer open on GitHub)",
+  );
 }
 
 async function recoverRepoPr(
