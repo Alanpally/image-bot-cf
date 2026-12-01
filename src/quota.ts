@@ -191,8 +191,14 @@ export async function quotaAllowsNewRun(
   const limit = dailyRunLimit(env);
   if (limit === 0) return { allowed: true, used: 0, limit: 0 };
 
+  // D22 / D16：**没进入扫描的终态不占配额**。这些 run 在 `load-config` 一步就返回
+  //（仓库停用、私有仓超限、`schedule` 窗口未到），没有产生任何上游成本；
+  // 若照样计数，设了 `schedule` 的仓库会在 push 密集时把当日预算耗在空跑上，
+  // 真正的周期重扫反而被配额挡下。
   const row = await env.DB.prepare(
-    "SELECT COUNT(*) AS used FROM runs WHERE installation_id = ? AND created_at >= ?",
+    "SELECT COUNT(*) AS used FROM runs " +
+      "WHERE installation_id = ? AND created_at >= ? " +
+      "AND state NOT IN ('skipped_disabled', 'skipped_schedule')",
   )
     .bind(installationId, utcDayStart())
     .first<{ used: number }>();

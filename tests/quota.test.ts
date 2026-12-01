@@ -103,6 +103,16 @@ describe("quotaAllowsNewRun", () => {
     expect(queries[0]).toContain("99");
     expect(queries[0]).toMatch(/T00:00:00\.000Z/);
   });
+
+  // D22/D16：在 load-config 就收尾的 run 没产生上游成本，不该吃掉当日预算，
+  // 否则设了 schedule 的仓库会把自己饿死（空跑占满 → 周期重扫被拦）。
+  it("统计排除没进入扫描的终态（skipped_disabled / skipped_schedule）", async () => {
+    const { env, queries } = fakeEnv("5", 0);
+    await quotaAllowsNewRun(env, 42);
+    expect(queries[0]).toMatch(/state NOT IN/);
+    expect(queries[0]).toContain("skipped_disabled");
+    expect(queries[0]).toContain("skipped_schedule");
+  });
 });
 
 /* -------------------------------------------------------------------------- */
