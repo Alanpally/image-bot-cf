@@ -66,7 +66,9 @@
       "new_sqlite_classes": ["ImageContainer"]
     }
   ],
-  // §6.3 超大图兜底：容器内 jpegtran/optipng/gifsicle + sharp（standard-1 = 0.5 vCPU/1GB 起）
+  // §6.3 超大图兜底：容器内 jpegtran/optipng/gifsicle + sharp
+  // standard-1 = 1/2 vCPU / 4 GiB / 8 GB disk（官方 Limits and Instance Types，2026-11-30 核对；
+  // 1 GiB 是 basic 档，旧注释写成 1GB 是错的）
   "containers": [
     {
       "name": "image-container",

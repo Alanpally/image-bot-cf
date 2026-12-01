@@ -380,11 +380,12 @@ PNG 有损（b 路线，2026-11-17 落地）：gifenc `quantize`（MIT）调色�
 ### 6.5 WebP：明确不支持（决策，2026-11-28）
 
 **结论**：`.webp` 不在支持格式内，而且不是"待办"，是**主动不做**。三层入口都拒绝它：
-事件白名单（`src/ingress/events.ts:14-20`）、Worker 分派（`src/optimize/dispatch.ts` 的
+事件白名单（`src/ingress/events.ts` 的 `IMAGE_EXTENSIONS`）、Worker 分派（`src/optimize/dispatch.ts` 的
 `detectFormat()` → `unsupported`）、容器兜底（`container/server.mjs` 的
-`detectKind()`/`pickTool()` → `null`）。两条反向断言把语义钉住：
-`tests/ingress.test.ts:434`（`isImagePath("a.webp") === false`）、
-`tests/oversize.test.ts:110`（`detectKind("a.webp") === null`）。
+`detectKind()`/`pickTool()` → `null`）。两条反向断言把语义钉住（用符号名而非行号——
+行号会随代码移动而失效，2026-12-01 核对时三处旧行号已全部漂走）：
+`tests/ingress.test.ts` 里 `isImagePath("a.webp") === false` 的用例、
+`tests/oversize.test.ts` 里 `detectKind("a.webp") === null` 的用例。
 
 **为什么**：项目对每种格式只有两类动作——剥元数据、重编码（无损/有损）。WebP 是"已经被优化过的
 终点格式"，这两类动作在它身上都不成立——
@@ -1439,8 +1440,9 @@ REST 降级）**，commit 步没有踩 128MB 内存墙：
 - `readPngHeader` 从 IHDR 读 `bitDepth`/`colorType`，`PNG_CHANNELS` 换算源每像素字节；
   JPEG 记 3、GIF 记 1；**读不到头部 → 不拦**（维持原行为，不因嗅探失败误杀）。
 - `pipelineBytesPerPixel` 单独表达工具链工作集（PNG 记 24），不与"源数据宽度"混在一起。
-- 超预算仍是 `too_large`——**不是跳过**：编排层 `optimize-run.ts:1311` 转容器通道
-  （`optimizeViaContainer`，单张 ≤24MB，§14.25）；容器压不动才落 `error:not_smaller` 并进负向缓存。
+- 超预算仍是 `too_large`——**不是跳过**：编排层把 `too_large` 转给容器通道
+  （`src/container/oversize-client.ts` 的 `optimizeViaContainer`，单张 ≤24MB，§14.25）；
+  容器压不动才落 `error:not_smaller` 并进负向缓存。
 
 **代价（已接受的取舍）**：PNG 内联上限从 8MP 降到 2.66MP。1920×1080 截图仍内联（75MB）；
 **2560×1440 及以上转容器**——包括本仓 2000×1500 的标准夹具。文档站/设计稿站的大截图会走
