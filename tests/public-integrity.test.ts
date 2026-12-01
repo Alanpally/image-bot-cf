@@ -34,7 +34,7 @@ describe("public/ 静态资源完整性", () => {
 
     for (const [page, expected, date] of [
       [privacy, "Privacy policy", "2026-11-18"],
-      [terms, "Terms of service", "2026-11-27"],
+      [terms, "Terms of service", "2026-12-01"],
     ] as const) {
       expect(title(page)).toContain(expected);
       expect(page).toContain('href="/styles.css"');
