@@ -721,6 +721,21 @@ GET  /api/repos/{o}/{r}/stats           → {totals, recentRuns[], pulls[]}
    `tests/auth.test.ts` 另有一条按线上真行形状（96/148 字符密文、毫秒 Z 时间戳）构造的用例，
    断言换 key 后失败要闭：删行、且密文绝不作为 Bearer 发往 GitHub。
 
+3. **部署验收记录（2026-12-01，版本 `b9632494` = main `2e2aacb`，含 #53–#58）**：
+
+   | 项                         | 证据                                                                                                                              |
+   | -------------------------- | --------------------------------------------------------------------------------------------------------------------------------- |
+   | `schedule` 门限拦 push      | 推带 `"schedule": "daily"` 的 `.imgbotconfig` → `skipped_schedule` + `error=outside_schedule: daily`（16:34:37Z）                  |
+   | 移除 schedule 后放行        | 同仓去掉该键再推 → `skipped_nochange`（16:35:57Z）                                                                                |
+   | 手动触发绕开门限            | 门限生效期间 `POST /api/repos/AlanVane/org-notes/optimize` → `trigger=manual` 的 run 正常进入扫描（14:32:56Z，`skipped_nochange`） |
+   | `installations` 记账        | 签名 `installation` webhook（`repositories: []`）→ 202 + 落行 `182631252 / AlanVane / User`                                       |
+   | `pulls.state` 对账          | 部署前 31 行 `state='open'` 而 GitHub 三仓 open PR 全为 0；16:30 巡检后 open 归零、322 行全 `closed`                              |
+   | 重复门限已清                | `load-config` 内 D22 判定只剩一处（grep 计数 1），每轮少一次 `SELECT MAX(created_at)`                                            |
+
+   证据取法：`wrangler d1 execute image-bot-db --remote --command "…"`（`runs` / `pulls` / `installations`），
+   webhook 用 `.dev.vars` 里的 `GITHUB_WEBHOOK_SECRET` 现签（`repositories: []` 不产生 run）。
+   真仓用 `AlanVane/org-notes`（配置只有 `x-trigger` 标记，验收后已还原）。
+
 ---
 
 ## 14. 巨仓分批 PR：方案决策（2026-11-28）
