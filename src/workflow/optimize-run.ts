@@ -177,6 +177,12 @@ const STEP_CONFIG = {
     // 多片时这一步要为每片取重放 blob + 提交 + 回填缓存；5 分钟在 20 片规模下不够。
     timeout: "10 minutes",
   },
+  // §14.25：单片投递独立成步（每片一个全新 isolate）。单片载荷 ≈ 3× base64 串，
+  // 20 片挤在一个步骤里连建成会把 128MB 墙撞穿（真仓首试 39s 被杀）。
+  commitShard: {
+    retries: { limit: 3, delay: "30 seconds", backoff: "exponential" },
+    timeout: "10 minutes",
+  },
   openPr: {
     retries: { limit: 3, delay: "1 minute", backoff: "exponential" },
     timeout: "5 minutes",
@@ -334,6 +340,51 @@ interface CommittedShard {
   branch: string;
   commitSha: string;
   images: OptimizedImage[];
+  replays: ReplayStat[];
+}
+
+/** 重放条目 + 解析结果（`resolveReplays` 挑中的 blob 与所在分支）。 */
+type PlannedReplay = ReplayStat & { blobSha: string; branch: string };
+
+/**
+ * `commit` 步算出的「待投递分片」计划（§14.25）。
+ *
+ * 只包含逐片投递需要的字段：`commit-shard-{i}` 步骤在**独立 isolate**里跑，不再
+ * 与本轮其他片共享堆——这是 20 片 × 单片 ~3× base64 串不再撞 128MB 墙的前提。
+ */
+interface PlannedShard {
+  branch: string;
+  images: OptimizedImage[];
+  replays: PlannedReplay[];
+  /**
+   * 非空 = 该片内容（纯重放）与 tip 完全一致：不投递、不更新 ref、不回填缓存，
+   * 只把 tip 的 commit 记进 `committedShards`（§14.18 B-4）。
+   */
+  unchangedCommitSha?: string | null;
+}
+
+/**
+ * `commit` 步的产出：要么是终态（跳过/中止/单片旧路径已提交），
+ * 要么是一份分片计划，交给外层逐片 `commit-shard-{i}` 投递。
+ */
+type CommitPlanOutcome =
+  | CommitResult
+  | {
+      status: "sharded";
+      shards: PlannedShard[];
+      /** 对账依据：本轮计划里应该存在哪些分支（跳过的片也算）。 */
+      branches: string[];
+      /** 分片 commit 的基准（暂存分支从它 force 重建）。 */
+      baseSha: string;
+      /** 本轮因片数硬顶被延后的新优化张数。 */
+      deferredFresh: number;
+      debug: Record<string, number | string[]>;
+    };
+
+/** `commit-shard-{i}` 步骤的产出（只回元数据，不回字节）。 */
+interface ShardDelivery {
+  branch: string;
+  commitSha: string;
   replays: ReplayStat[];
 }
 
@@ -708,6 +759,227 @@ async function fetchHeadCommitSha(
 /* -------------------------------------------------------------------------- */
 /* Workflow                                                                    */
 /* -------------------------------------------------------------------------- */
+
+/**
+ * 投递一个分片（`commit-shard-{i}` 步骤体，§14.25）。
+ *
+ * 从 `commit` 步里拆出来不是为了复用，而是为了**步级内存隔离**：单片载荷 ≈ 3× base64 串
+ * （additions + JSON string + UTF-8 编码），20 片挤在同一个 isolate 里连建会把 128MB 墙撞穿。
+ * 输入/输出都只走可序列化元数据（`PlannedShard` → `ShardDelivery`），字节不跨步骤边界。
+ *
+ * 幂等：暂存分支按 run+片号唯一，每次尝试先 force 回 base；`expectedHeadOid` 钉住 base
+ * 防并发。GraphQL 通道故障（§14.19 fail-open）在这一片内降级到 REST，不影响其余片。
+ */
+async function deliverShard(input: {
+  env: Env;
+  runId: string;
+  installationId: number;
+  repoFullName: string;
+  owner: string;
+  repo: string;
+  baseSha: string;
+  index: number;
+  shard: PlannedShard;
+}): Promise<ShardDelivery> {
+  const {
+    env,
+    runId,
+    installationId,
+    repoFullName,
+    owner,
+    repo,
+    baseSha,
+    index,
+    shard,
+  } = input;
+  const { client } = await githubContext(env, installationId);
+  const images = shard.images;
+  const replays = shard.replays;
+
+  const plannedBytes =
+    images.reduce((sum, image) => sum + image.afterBytes, 0) +
+    replays.reduce((sum, r) => sum + r.afterBytes, 0);
+  let route = deliveryRoute(
+    images.length + replays.length,
+    plannedBytes,
+  );
+
+  const shardStats: CompressionResult[] = [
+    ...replays.map((r) => ({
+      title: `*${r.path}`,
+      sizeBeforeKb: r.beforeKb,
+      sizeAfterKb: r.afterKb,
+    })),
+    ...images.map((image) => ({
+      title: `*${image.path}`,
+      sizeBeforeKb: image.beforeKb,
+      sizeAfterKb: image.afterKb,
+    })),
+  ];
+
+  let newSha: string;
+  let included: ReplayStat[] = [];
+  if (route === "graphql") {
+    const additions: Array<{
+      path: string;
+      contentsBase64: string;
+    }> = [];
+    let bytes = 0;
+    let maxFileBytes = 0;
+    for (const image of images) {
+      const staged = await env.STAGING.get(
+        stagingKey(runId, image.path, "opt"),
+      );
+      if (!staged) {
+        throw new Error(`missing staged result for ${image.path}`);
+      }
+      const buffer = new Uint8Array(await staged.arrayBuffer());
+      bytes += buffer.length;
+      maxFileBytes = Math.max(maxFileBytes, buffer.length);
+      additions.push({
+        path: image.path,
+        contentsBase64: toBase64(buffer),
+      });
+    }
+    // 重放取 blob 是每张一次 GitHub 请求：串行时 200 张/片 ≈ 1 分钟，
+    // 640 条重放会把步骤超时撑爆（真实仓库实测）。并发 8 的内存上界 = 单片预算。
+    const replayPayloads = await mapLimit(
+      replays,
+      REPLAY_FETCH_CONCURRENCY,
+      async (r) => {
+        const blob = await client.getBlobRaw(
+          owner,
+          repo,
+          r.blobSha,
+        );
+        return {
+          path: r.path,
+          contentsBase64: toBase64(blob),
+          size: blob.length,
+        };
+      },
+    );
+    for (let i = 0; i < replays.length; i += 1) {
+      const payload = replayPayloads[i];
+      bytes += payload.size;
+      maxFileBytes = Math.max(maxFileBytes, payload.size);
+      additions.push({
+        path: payload.path,
+        contentsBase64: payload.contentsBase64,
+      });
+      included.push(replays[i]);
+    }
+    // §14.25：GraphQL 提交的峰值 ≈ 3× base64 串（additions + JSON string +
+    // UTF-8 编码）。一行/片记**实际读出**的字节（不是缓存行的 result_size），
+    // 真仓 OOM（commit-1 首试被杀）时才能分清是"片太大"还是"单文件太大"。
+    console.log(
+      `[OptimizeRun] ${repoFullName}: shard ${shard.branch} payload ` +
+        `${Math.round(bytes / 1048576)}MB over ${additions.length} files ` +
+        `(max ${Math.round(maxFileBytes / 1048576)}MB)`,
+    );
+    // 记录的 result_size 与实际 blob 可能略有出入（陈旧行）：真超了就改走 REST，
+    // 不把整轮判死（§14.14：大图必须能被交付）。
+    if (
+      !withinPrBudget(
+        additions.length,
+        bytes,
+        MAX_PR_IMAGES,
+        GRAPHQL_PRODUCT_CEILING,
+      )
+    ) {
+      console.warn(
+        `[OptimizeRun] ${repoFullName}: shard ${shard.branch} payload ` +
+          `${bytes} bytes > budget, falling back to the REST path`,
+      );
+      route = "rest";
+    } else {
+      const { headline, body } = splitCommitMessage(
+        createCommitMessage(shardStats),
+      );
+      const staging = stagingRefForRun(`${runId}-s${index}`);
+      await client.ensureRef(owner, repo, staging, baseSha);
+      await client.updateRef(owner, repo, staging, baseSha, {
+        force: true,
+      });
+      try {
+        newSha = await commitOnBranchWithRetry(
+          client,
+          owner,
+          repo,
+          {
+            branchName: staging,
+            headline,
+            body,
+            additions,
+            expectedHeadOid: baseSha,
+          },
+        );
+      } catch (err) {
+        // §14.19 fail-open：通道问题（payload/边缘/5xx）重试后仍失败就换 REST，
+        // 不能让一次边缘抖动把整轮判成 failed。
+        if (
+          !(err instanceof GithubApiError) ||
+          !recoverableCommitFailure(err.status, err.message)
+        ) {
+          throw err;
+        }
+        console.warn(
+          `[OptimizeRun] ${repoFullName}: shard ${shard.branch} graphql ` +
+            `commit failed (${err.status}), falling back to REST: ` +
+            err.message.slice(0, 120),
+        );
+        route = "rest";
+      }
+      await client.deleteRef(owner, repo, staging).catch(() => {});
+    }
+  }
+
+  if (route === "rest") {
+    const delivered = await deliverShardViaRest({
+      client,
+      env,
+      runId,
+      owner,
+      repo,
+      baseSha,
+      branch: shard.branch,
+      images,
+      replays,
+      stats: shardStats,
+    });
+    newSha = delivered.commitSha;
+    included = delivered.included;
+  }
+
+  // 新分支要 CREATE，已存在的才 PATCH —— PATCH 不存在的 ref 会 422
+  // （实测：`Reference does not exist`）。
+  const branchRef = `heads/${shard.branch}`;
+  const createdRef = await client.ensureRef(
+    owner,
+    repo,
+    branchRef,
+    newSha!,
+  );
+  if (!createdRef.created) {
+    await client.updateRef(owner, repo, branchRef, newSha!, {
+      force: true,
+    });
+  }
+
+  await backfillImageCache({
+    env,
+    client,
+    owner,
+    repo,
+    installationId,
+    repoFullName: repoFullName,
+    commitSha: newSha!,
+    images,
+    replays: included,
+  });
+
+  return { branch: shard.branch, commitSha: newSha!, replays: included };
+}
 
 export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
   /**
@@ -1613,7 +1885,7 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
       /* ---------------------------------------------------------------- */
       /* ⑤ commit：阈值门 → 树（sha 引用）→ commit → 重建 imgbot 分支      */
       /* ---------------------------------------------------------------- */
-      const committed = await step.do<CommitResult>(
+      const planned = await step.do<CommitPlanOutcome>(
         "commit",
         STEP_CONFIG.commit,
         async () => {
@@ -1866,19 +2138,27 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
                   item.replay.blobSha,
             )
           ) {
-            return { status: "skipped_nochange" as const };
+            return {
+              status: "skipped_nochange" as const,
+              branches: shardPlan.map((plan) => plan.branch),
+              debug,
+            };
           }
 
           // §14.24：单片但落在非 `imgbot` 分支（只剩 imgbot-N 的重放）也必须走分片循环，
           // 否则会被旧单片路径重新收敛回 imgbot，破坏"重放固定留在原分支"。
+          //
+          // §14.25：这里**只算计划**（分片 + 哪些片内容已在 tip）。真正的载荷构造与投递
+          // 交给外层逐片 `commit-shard-{i}` 步骤——单片载荷 ≈ 3× base64 串，20 片挤在同一
+          // isolate 里连建成会把 128MB 墙撞穿（真仓 run dd12a660：首试 39s 被杀）。
           if (shardPlan.length > 1 || shardPlan[0]?.branch !== "imgbot") {
-            const committedShards: CommittedShard[] = [];
             // B-4（§14.18 波次重传）：按分支索引 tip，逐片判定"内容是否已经原样在 tip 里"。
             const tipByBranch = new Map(
               shardTips.tips.map((tip) => [tip.branch, tip]),
             );
             let unchangedShards = 0;
-            for (const [index, plan] of shardPlan.entries()) {
+            const plannedShards: PlannedShard[] = [];
+            for (const plan of shardPlan) {
               const images = plan.items
                 .filter((item) => item.kind === "opt")
                 .map((item) => item.image);
@@ -1907,221 +2187,28 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
                   `[OptimizeRun] ${params.repo}: shard ${plan.branch} content ` +
                     `already at tip (${replays.length} replays), skipping upload`,
                 );
-                committedShards.push({
-                  branch: plan.branch,
-                  commitSha: tip.commitSha,
-                  images: [],
-                  replays,
-                });
-                continue;
               }
-
-              const plannedBytes =
-                images.reduce((sum, image) => sum + image.afterBytes, 0) +
-                replays.reduce((sum, r) => sum + r.afterBytes, 0);
-              let route = deliveryRoute(
-                images.length + replays.length,
-                plannedBytes,
-              );
-
-              const shardStats: CompressionResult[] = [
-                ...replays.map((r) => ({
-                  title: `*${r.path}`,
-                  sizeBeforeKb: r.beforeKb,
-                  sizeAfterKb: r.afterKb,
-                })),
-                ...images.map((image) => ({
-                  title: `*${image.path}`,
-                  sizeBeforeKb: image.beforeKb,
-                  sizeAfterKb: image.afterKb,
-                })),
-              ];
-
-              let newSha: string;
-              let included: ReplayStat[] = [];
-              if (route === "graphql") {
-                const additions: Array<{
-                  path: string;
-                  contentsBase64: string;
-                }> = [];
-                let bytes = 0;
-                let maxFileBytes = 0;
-                for (const image of images) {
-                  const staged = await env.STAGING.get(
-                    stagingKey(runId, image.path, "opt"),
-                  );
-                  if (!staged) {
-                    throw new Error(`missing staged result for ${image.path}`);
-                  }
-                  const buffer = new Uint8Array(await staged.arrayBuffer());
-                  bytes += buffer.length;
-                  maxFileBytes = Math.max(maxFileBytes, buffer.length);
-                  additions.push({
-                    path: image.path,
-                    contentsBase64: toBase64(buffer),
-                  });
-                }
-                // 重放取 blob 是每张一次 GitHub 请求：串行时 200 张/片 ≈ 1 分钟，
-                // 640 条重放会把步骤超时撑爆（真实仓库实测）。并发 8 的内存上界 = 单片预算。
-                const replayPayloads = await mapLimit(
-                  replays,
-                  REPLAY_FETCH_CONCURRENCY,
-                  async (r) => {
-                    const blob = await client.getBlobRaw(
-                      owner,
-                      repo,
-                      r.blobSha,
-                    );
-                    return {
-                      path: r.path,
-                      contentsBase64: toBase64(blob),
-                      size: blob.length,
-                    };
-                  },
-                );
-                for (let i = 0; i < replays.length; i += 1) {
-                  const payload = replayPayloads[i];
-                  bytes += payload.size;
-                  maxFileBytes = Math.max(maxFileBytes, payload.size);
-                  additions.push({
-                    path: payload.path,
-                    contentsBase64: payload.contentsBase64,
-                  });
-                  included.push(replays[i]);
-                }
-                // §14.25：GraphQL 提交的峰值 ≈ 3× base64 串（additions + JSON string +
-                // UTF-8 编码）。一行/片记**实际读出**的字节（不是缓存行的 result_size），
-                // 真仓 OOM（commit-1 首试被杀）时才能分清是"片太大"还是"单文件太大"。
-                console.log(
-                  `[OptimizeRun] ${params.repo}: shard ${plan.branch} payload ` +
-                    `${Math.round(bytes / 1048576)}MB over ${additions.length} files ` +
-                    `(max ${Math.round(maxFileBytes / 1048576)}MB)`,
-                );
-                // 记录的 result_size 与实际 blob 可能略有出入（陈旧行）：真超了就改走 REST，
-                // 不把整轮判死（§14.14：大图必须能被交付）。
-                if (
-                  !withinPrBudget(
-                    additions.length,
-                    bytes,
-                    MAX_PR_IMAGES,
-                    GRAPHQL_PRODUCT_CEILING,
-                  )
-                ) {
-                  console.warn(
-                    `[OptimizeRun] ${params.repo}: shard ${plan.branch} payload ` +
-                      `${bytes} bytes > budget, falling back to the REST path`,
-                  );
-                  route = "rest";
-                } else {
-                  const { headline, body } = splitCommitMessage(
-                    createCommitMessage(shardStats),
-                  );
-                  const staging = stagingRefForRun(`${runId}-s${index}`);
-                  await client.ensureRef(owner, repo, staging, loaded.baseSha);
-                  await client.updateRef(owner, repo, staging, loaded.baseSha, {
-                    force: true,
-                  });
-                  try {
-                    newSha = await commitOnBranchWithRetry(
-                      client,
-                      owner,
-                      repo,
-                      {
-                        branchName: staging,
-                        headline,
-                        body,
-                        additions,
-                        expectedHeadOid: loaded.baseSha,
-                      },
-                    );
-                  } catch (err) {
-                    // §14.19 fail-open：通道问题（payload/边缘/5xx）重试后仍失败就换 REST，
-                    // 不能让一次边缘抖动把整轮判成 failed。
-                    if (
-                      !(err instanceof GithubApiError) ||
-                      !recoverableCommitFailure(err.status, err.message)
-                    ) {
-                      throw err;
-                    }
-                    console.warn(
-                      `[OptimizeRun] ${params.repo}: shard ${plan.branch} graphql ` +
-                        `commit failed (${err.status}), falling back to REST: ` +
-                        err.message.slice(0, 120),
-                    );
-                    route = "rest";
-                  }
-                  await client.deleteRef(owner, repo, staging).catch(() => {});
-                }
-              }
-
-              if (route === "rest") {
-                const delivered = await deliverShardViaRest({
-                  client,
-                  env,
-                  runId,
-                  owner,
-                  repo,
-                  baseSha: loaded.baseSha,
-                  branch: plan.branch,
-                  images,
-                  replays,
-                  stats: shardStats,
-                });
-                newSha = delivered.commitSha;
-                included = delivered.included;
-              }
-
-              // 新分支要 CREATE，已存在的才 PATCH —— PATCH 不存在的 ref 会 422
-              // （实测：`Reference does not exist`）。
-              const branchRef = `heads/${plan.branch}`;
-              const createdRef = await client.ensureRef(
-                owner,
-                repo,
-                branchRef,
-                newSha!,
-              );
-              if (!createdRef.created) {
-                await client.updateRef(owner, repo, branchRef, newSha!, {
-                  force: true,
-                });
-              }
-
-              await backfillImageCache({
-                env,
-                client,
-                owner,
-                repo,
-                installationId,
-                repoFullName: params.repo,
-                commitSha: newSha!,
-                images,
-                replays: included,
-              });
-
-              committedShards.push({
+              plannedShards.push({
                 branch: plan.branch,
-                commitSha: newSha!,
                 images,
-                replays: included,
+                replays,
+                unchangedCommitSha: unchanged && tip ? tip.commitSha : null,
               });
             }
 
             debug.unchanged = unchangedShards;
-
-            if (committedShards.length === 0) {
-              return { status: "skipped_nochange" as const };
+            if (plannedShards.length === 0) {
+              return {
+                status: "skipped_nochange" as const,
+                branches: shardPlan.map((plan) => plan.branch),
+                debug,
+              };
             }
-            // B-4（§14.18）：全片都"内容已在 tip"时也**保持 committed**，不折叠成
-            // `skipped_nochange`——后者会把 `plannedBranches` 清空，对账随即把这些待合并
-            // 分支连同 PR 一起关掉。这里只省掉 blob 重传（真正的 200MB/轮成本），
-            // PR body 照旧按本轮重放刷新（KB 级 PATCH），分支与 PR 原样保留。
-            await patchRun(env, runId, {
-              commit_sha: committedShards[0].commitSha,
-            });
             return {
-              status: "committed" as const,
-              commitSha: committedShards[0].commitSha,
-              shards: committedShards,
+              status: "sharded" as const,
+              shards: plannedShards,
+              branches: shardPlan.map((plan) => plan.branch),
+              baseSha: loaded.baseSha,
               deferredFresh,
               debug,
             };
@@ -2329,11 +2416,69 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
           };
         },
       );
+
+      // §14.25：`commit` 步只算计划；分片投递逐片独立成步，每片拿一个全新 isolate。
+      let committed: CommitResult;
+      if (planned.status !== "sharded") {
+        committed = planned;
+      } else {
+        // 对账（cleanup 的 `planShardReconcile`）按这份计划关 PR + 删分支：先按**计划**
+        // 记分支（含跳过的片），下面的 `shards` 只覆盖"实际投递了哪些"。
+        plannedBranches = planned.branches;
+        const delivered: CommittedShard[] = [];
+        for (const [index, shard] of planned.shards.entries()) {
+          if (shard.unchangedCommitSha) {
+            delivered.push({
+              branch: shard.branch,
+              commitSha: shard.unchangedCommitSha,
+              images: [],
+              replays: shard.replays,
+            });
+            continue;
+          }
+          const result = await step.do<ShardDelivery>(
+            `commit-shard-${index}`,
+            STEP_CONFIG.commitShard,
+            async () =>
+              deliverShard({
+                env,
+                runId,
+                installationId,
+                repoFullName: params.repo,
+                owner,
+                repo,
+                baseSha: planned.baseSha,
+                index,
+                shard,
+              }),
+          );
+          delivered.push({
+            branch: result.branch,
+            commitSha: result.commitSha,
+            images: shard.images,
+            replays: result.replays,
+          });
+        }
+
+        if (delivered.length === 0) {
+          committed = { status: "skipped_nochange", debug: planned.debug };
+        } else {
+          // B-4（§14.18）：全片都"内容已在 tip"时也**保持 committed**，不折叠成
+          // `skipped_nochange`——后者会把 `plannedBranches` 清空，对账随即把这些待合并
+          // 分支连同 PR 一起关掉。这里只省掉 blob 重传（真正的 200MB/轮成本），
+          // PR body 照旧按本轮重放刷新（KB 级 PATCH），分支与 PR 原样保留。
+          committed = {
+            status: "committed",
+            commitSha: delivered[0].commitSha,
+            shards: delivered,
+            deferredFresh: planned.deferredFresh,
+            debug: planned.debug,
+          };
+          await patchRun(env, runId, { commit_sha: delivered[0].commitSha });
+        }
+      }
+
       commitSha = committed.commitSha ?? null;
-      // 对账（cleanup 的 `planShardReconcile`）按这份计划关 PR + 删分支，所以这里只能
-      // 给"本轮确实计划了哪些分支"的权威答案。**skipped_\* 必须沿用 commit 步已算出的
-      // 计划**：写成 `[]` 会把待合并的分片分支连同开着的 PR 一起当成"计划外"清掉
-      // （§14.18 波次重传的稳态正好全是跳过片）。
       if (committed.shards) {
         plannedBranches = committed.shards.map((shard) => shard.branch);
       } else if (committed.status === "committed") {

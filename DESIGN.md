@@ -1637,3 +1637,36 @@ scan 期把 `imgbot*` 分支快照写进 step 结果，**提交期用同一份�
   20MB 产物片 ≈ 3×27MB）。首试 OOM、重试成功，暂未定位到具体片；`[commit-payload]` 日志
   （版本 `7f510b6c`）那条 run 没走到 commit。下一步：把日志改成**实际读出字节**（而不是缓存行
   的 `result_size`）+ 记录最大单文件，再决定是"降片预算到 15MB"还是"提交时逐片释放"。
+
+**真仓验收（2026-12-01，部署 `0bcfd4f1`，run `dd12a660`，`AlanVane/pictures` 全量重跑）**：
+
+| 观察点 | 结果 |
+| --- | --- |
+| `optimize-batch-*` OOM | **0 次**（对照：修前 `optimize-batch-21` 首试必挂） |
+| 容器实际处理量 | 31 张，全部 `jpegtran`，含 `CharlestonAzaleas…UHD.jpg` **14MB → 12MB** |
+| 结果 | `pr_open`，49 张，PR #424，bytes 320.7MB → 272.5MB |
+| `commit-1` OOM | **仍在**（首试 39s 被杀，重试 4 分钟成功） |
+
+结论：容器通道的 OOM 确实由 base64/JSON 五份拷贝造成，裸字节传输 + 24MB 上限把它关掉了。
+
+**commit 步：分片投递改成每片一个步骤（2026-12-01）**
+
+`commit-1` 的 OOM 不是单张图，而是**一个步骤里连建 20 片载荷**：每片 = additions(base64)
++ `JSON.stringify` 的 body + fetch 的 UTF-8 编码 ≈ 3×27MB；片与片之间的堆垃圾回收跟不上，
+真仓在**第 4 片左右**（39s）撞墙。重试能过只是因为那次 GC 时机不同——不可依赖的余量，而且
+`commit` 只给 3 次重试（20 片、每试约 3–6 片时不够用）。
+
+改法沿用本项目既有的"步级隔离"套路（§14.16：OOM 杀掉的是 isolate，只有步级隔离能兜住）：
+
+- `commit` 步现在**只算计划**：分片、哪些纯重放片"内容已在 tip"（`shardMatchesTip`）、
+  终态判定（守卫/阈值/单片旧路径）。产出 `{status:"sharded", shards[], branches, baseSha}`，
+  只含可序列化元数据（文件字节从不进 step 结果，§5.3）。
+- 外层逐片 `step.do("commit-shard-{i}")`，每片一个全新 isolate；步骤体是模块级
+  `deliverShard()`（GraphQL 载荷 → 暂存分支 → force 落地 → 回填缓存，含 §14.19 fail-open）。
+- 幂等不变：暂存分支仍按 run + 片号唯一，每次尝试先 force 回 base；`expectedHeadOid` 钉 base。
+  重跑时已完成的片走步骤缓存，不会重复提交。
+- 结构契约（`tests/stale-base-guard.test.ts`）改成断言"守卫在 `commit` 步内、且先于把分片计划
+  交出去"，另加一条断言守住投递体里的 `commitOnBranchWithRetry` / `updateRef` / fail-open。
+
+**这一节仍然是未验证**：新结构尚未真仓复跑。验收点：`commit-1` 一次过、20 个
+`commit-shard-*` 各一次成功、`images_optimized` 与 `image_cache` 回填口径不变。

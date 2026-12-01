@@ -37,8 +37,14 @@ describe("isStaleBase（R9 判据）", () => {
 
 describe("commit 步骤的守卫接线", () => {
   const workflow = read("src/workflow/optimize-run.ts");
-  const start = workflow.indexOf('step.do<CommitResult>(\n        "commit"');
+  const start = workflow.indexOf('step.do<CommitPlanOutcome>(\n        "commit"');
   const end = workflow.indexOf('step.do("open-pr"');
+
+  /** §14.25：逐片投递被拆到模块级 `deliverShard`（`commit-shard-{i}` 步骤体）。 */
+  const shardFn = workflow.slice(
+    workflow.indexOf("async function deliverShard("),
+    workflow.indexOf("export class OptimizeRun"),
+  );
 
   it("能在 commit 步骤里找到守卫调用", () => {
     expect(start).toBeGreaterThan(-1);
@@ -48,16 +54,24 @@ describe("commit 步骤的守卫接线", () => {
     const guardAt = block.indexOf("isStaleBase(loaded.baseSha");
     expect(guardAt).toBeGreaterThan(-1);
 
-    // 顺序即契约：守卫必须在任何分支/提交写操作**之前**。
-    // §14.19 起 GraphQL 提交统一走 `commitOnBranchWithRetry`，两个名字都认。
-    for (const write of [
-      "ensureRef(",
-      "updateRef(",
-      "commitOnBranchWithRetry(",
-    ]) {
+    // 顺序即契约：守卫必须在任何分支写操作、以及把分片计划交出去**之前**。
+    for (const write of ["ensureRef(", 'return {\n              status: "sharded"']) {
       const at = block.indexOf(write);
       expect(at).toBeGreaterThan(-1);
       expect(guardAt).toBeLessThan(at);
+    }
+  });
+
+  it("分片投递仍是同一条提交通道（且只在守卫之后的步骤里跑）", () => {
+    // 守卫在 `commit` 步内、投递在随后的 `commit-shard-{i}` 步里 → 时间顺序天然成立。
+    expect(workflow.indexOf("step.do<ShardDelivery>(")).toBeGreaterThan(start);
+    expect(workflow).toContain('`commit-shard-${index}`');
+    for (const write of [
+      "commitOnBranchWithRetry(",
+      "updateRef(",
+      "recoverableCommitFailure(",
+    ]) {
+      expect(shardFn).toContain(write);
     }
   });
 
