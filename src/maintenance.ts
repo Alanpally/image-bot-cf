@@ -29,6 +29,8 @@ export const RETENTION_DAYS = {
   runs: 365,
   deadLetters: 90,
   imageCache: 180,
+  /** `pulls` 与 `runs` 同窗：PRIVACY.md 把"run 历史 + PR 元数据"写作同一条保留期。 */
+  pulls: 365,
 } as const;
 
 /** DLQ 队列名（wrangler.jsonc `queues.consumers[].dead_letter_queue`）。 */
@@ -48,6 +50,7 @@ export interface PruneCounts {
   runs: number;
   deadLetters: number;
   imageCache: number;
+  pulls: number;
 }
 
 interface PruneSpec {
@@ -74,6 +77,7 @@ export async function pruneExpired(
     runs: 0,
     deadLetters: 0,
     imageCache: 0,
+    pulls: 0,
   };
 
   const specs: PruneSpec[] = [
@@ -102,6 +106,15 @@ export async function pruneExpired(
       key: "imageCache",
       sql: "DELETE FROM image_cache WHERE optimized_at IS NOT NULL AND optimized_at < ?",
       args: [cutoff(nowMs, RETENTION_DAYS.imageCache)],
+    },
+    {
+      // PR 元数据与 runs 同窗（PRIVACY.md）。**open 行不删**：分片对账/巡检要按它
+      // 判断"这个 PR 还开着"，删了会被当成已关闭。年龄用 closed_at，缺省回退 opened_at。
+      key: "pulls",
+      sql:
+        "DELETE FROM pulls WHERE state IN ('closed', 'merged') " +
+        "AND COALESCE(closed_at, opened_at) < ?",
+      args: [cutoff(nowMs, RETENTION_DAYS.pulls)],
     },
   ];
 
