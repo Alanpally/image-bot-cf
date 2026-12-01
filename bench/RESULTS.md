@@ -103,7 +103,14 @@
 
 ## 语料构造注记
 
-- 语料由 sharp/gifenc 生成，各编码器初始冗余不同：PNG 无损收益来自 oxipng 重压缩（接入后实测）；GIF 由 gifenc 生成故 12/13 无损无收益属预期（14 验证注释块剥离收益）；JPEG 无损 0% 是**管线差距**（无 Huffman 重优化，见上）。
+- 语料由 sharp/gifenc 生成，各编码器初始冗余不同：PNG 无损收益来自 oxipng 重压缩；
+  GIF 三例都能被 LZW 重编码再赢一点（12 4.52% / 13 9.40% / 14 37.31%，14 的差距来自注释块剥离）；
+  JPEG 无损只有**带 COM/EXIF 的 03** 有 4.39% 收益——mozjpeg 生成的基线本身已紧凑，自建
+  jpegtran `-optimize` 只在冗余元数据上赢，其余四例 `not_smaller` 是预期。
 - CMYK JPEG 在注入解码器的校验路径下恒为 `decode_failed`（jsquash 不解 CMYK）→ 生产上 CMYK 图不会被优化，契约选择"宁可少优化"。如需覆盖，走 Containers 通道（§6.3）。
-- GIF 注释型（14）验证注释块剥离收益；GIF 由 gifenc 生成，故 12/13 无损无收益属预期。
+- **2026-12-01 复原**：本仓库装着自家 App，2026-11-29 的 `6681ab1`（`[ImgBot] Optimize images`）
+  把 `bench/corpus/` 与 `tests/fixtures/` **就地压了一遍**，导致本文 Before 列与仓库语料不符、
+  重跑基准全是 `skipped:not_smaller`。已用 `bench/generate-corpus.mjs` + `scripts/gen-fixtures.mjs`
+  重新生成（与本文 Before 列逐字节一致），并加根目录 `.imgbotconfig` 把两棵树排除；
+  `tests/bench-fixtures.test.ts` 钉住"未被压过"的形态。
 
