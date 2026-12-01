@@ -27,7 +27,7 @@ We aim to acknowledge reports within **72 hours** and to publish a fix or mitiga
 For reviewers and reporters, the current posture:
 
 - **Webhook**: HMAC-SHA256 signature verification is mandatory; deliveries are deduplicated and enqueued before the dedupe record is written (a failed enqueue can be retried by GitHub).
-- **Sessions**: OAuth user tokens live server-side in D1 only (cookies carry an opaque session id, `HttpOnly; Secure; SameSite=Lax`). Tokens are AES-GCM encrypted at rest when `SESSION_ENCRYPTION_KEY` is configured; near-expiry tokens are rotated via refresh tokens; dead tokens end the session.
+- **Sessions**: OAuth user tokens live server-side in D1 only (cookies carry an opaque session id, `HttpOnly; Secure; SameSite=Lax`). Tokens are AES-256-GCM encrypted at rest (`v1:<iv-b64>:<ct-b64>`) when `SESSION_ENCRYPTION_KEY` is configured — the deployed worker has it set; near-expiry tokens are rotated via refresh tokens; dead tokens end the session. Without the key the code runs in plaintext dev mode; with the key, legacy plaintext rows stay usable and are upgraded to ciphertext on their next refresh, while a row that cannot be decrypted (key rotated / mismatched) is deleted and the user re-authenticates.
 - **CSRF/state**: OAuth `state` double-submit; logout and other state-changing API calls require `POST` with a same-origin `Origin` check when the header is present.
 - **Responses**: uniform security headers (CSP with strict `script-src`, `frame-ancestors 'none'`, `nosniff`, `Referrer-Policy`, `Permissions-Policy`) on both worker and static-asset responses.
 - **Commits**: created through GitHub's signed-commit path (`createCommitOnBranch`) — the green **Verified** badge is GitHub's own signature, not a key held by this service.

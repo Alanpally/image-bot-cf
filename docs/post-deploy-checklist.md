@@ -29,6 +29,16 @@ wrangler d1 execute image-bot-db --remote --json --command \
 
 **核对**：`sessions` 计数 +1，且 `created_at` 是刚才。
 
+**加密核对**（真行断言，不需要浏览器）：
+
+```bash
+npm run verify:sessions        # 线上：断言 secret 在 + 每行 token/refresh 都是 v1: 密文 + 时间戳自洽
+npm run verify:sessions -- --verbose   # 逐行打印形状（只打长度，不打 token）
+```
+
+退出码 0 = 全通过；1 = 有明文行／密文格式坏／secret 缺失。换过 `SESSION_ENCRYPTION_KEY`
+之后**必须**跑一次——key 不一致的表现是"登录成功但下一次请求就回登录页"。
+
 **失败信号**：`redirect_uri` 不匹配（改 GitHub App 设置）／回到登录页（多半是 `SESSION_ENCRYPTION_KEY` 不一致）。
 
 ## 2. 真实 GitHub 数据
