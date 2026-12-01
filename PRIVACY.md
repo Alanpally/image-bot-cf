@@ -71,8 +71,10 @@ or to train machine learning models.
 | Image optimization cache (hashes and sizes) | 180 days                                                           |
 | Run history and pull request metadata       | 365 days (open pull requests are kept while they are open)         |
 
-Installation and repository configuration is kept until you uninstall the
-App or delete the data on request (see below).
+Installation and repository configuration is kept after you uninstall the App:
+uninstalling stops all further access to your repositories but does not delete
+the records already stored. Ask us to delete them under "Your choices and
+rights" below and we will.
 
 ## Sharing
 
@@ -105,7 +107,8 @@ regularly.
 ## Your choices and rights
 
 - **Uninstall the App** at any time from your GitHub settings. This stops all
-  further access to your repositories.
+  further access to your repositories; records we already hold stay until you
+  ask us to delete them.
 - **Sign out of the dashboard** deletes your session and tokens immediately.
 - **Request access to, correction of, or deletion of** the data we hold about
   you or your account (installation records, run history, sessions), and we

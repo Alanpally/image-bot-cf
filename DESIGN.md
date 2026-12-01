@@ -419,8 +419,8 @@ aggressive 档压 WebP；③ 上游 Imgbot 支持 WebP（对等清单随之变�
 ```sql
 CREATE TABLE installations (
   installation_id INTEGER PRIMARY KEY,
-  account_login   TEXT NOT NULL,
-  account_type    TEXT,                  -- User | Organization
+  account_login   TEXT NOT NULL,         -- webhook 安装事件 UPSERT（2026-12-01 起；
+  account_type    TEXT,                  --   此前无写入点，线上恒空 → private-quota 的 login 兜底失效）
   plan_id         INTEGER,               -- P3 前恒 NULL
   created_at      TEXT NOT NULL
 );
