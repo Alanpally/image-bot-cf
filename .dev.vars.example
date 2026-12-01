@@ -5,9 +5,21 @@ GITHUB_APP_ID=
 GITHUB_PRIVATE_KEY=
 # Webhook secret（App 页面 Webhook secret 字段同一值）
 GITHUB_WEBHOOK_SECRET=
+# 仪表盘 OAuth（App 页面 "OAuth credentials" 生成；缺了仪表盘登录会 500 并提示
+# "GitHub OAuth credentials are missing or invalid"）
+GITHUB_CLIENT_ID=
+GITHUB_CLIENT_SECRET=
 # （可选）GitHub App slug——仪表盘 "Install now" 直达安装页；缺省兜底到 GitHub 安装管理页
 GITHUB_APP_SLUG=
 # （可选）会话 token 的 AES-256-GCM 静态加密密钥：base64(32 随机字节)
 # 生成：node -e "console.log(require('crypto').randomBytes(32).toString('base64'))"
 # 留空 = 明文开发模式（token 原样落本地 D1）；生产必须配置，且与线上 secret 保持一致
 SESSION_ENCRYPTION_KEY=
+# （可选）对外基址：配了就把 OAuth redirect_uri 钉死到 `${PUBLIC_BASE_URL}/api/auth/callback`，
+# PR 页脚的 docs 链接也会指向 `${PUBLIC_BASE_URL}/docs/`（未配则回落 README）
+PUBLIC_BASE_URL=
+# （可选）Marketplace listing URL：只影响 PR 页脚的 🏪 marketplace 链接
+MARKETPLACE_LISTING_URL=
+# （可选）多租户配额：每 installation 每 UTC 日 run 上限 / 可同时启用的私有仓数（0 或留空 = 不限）
+QUOTA_DAILY_RUNS=
+QUOTA_PRIVATE_REPOS=
