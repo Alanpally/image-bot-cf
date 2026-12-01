@@ -74,6 +74,11 @@ export type RunState =
    * 或 D16 私有仓库数超过当前 Marketplace 计划上限。
    */
   | "skipped_disabled"
+  /**
+   * D22：`.imgbotconfig` 的 `schedule` 门限未到（自动触发被挡）。
+   * `runs.error = outside_schedule: <daily|weekly|monthly>`。手动触发不受此限。
+   */
+  | "skipped_schedule"
   | "aborted_by_human"
   | "failed";
 

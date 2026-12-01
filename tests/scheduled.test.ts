@@ -19,6 +19,7 @@ import {
   parseInstallationRepos,
   prOverridesFromConfig,
   scheduleGate,
+  shouldSkipForSchedule,
   selectSweepTargets,
   shouldRebuildPr,
 } from "../src/ingress/scheduled-logic";
@@ -84,6 +85,40 @@ describe("scheduleGate", () => {
 
   it("lastRunAt 无法解析 → 视为从未跑过", () => {
     expect(scheduleGate("daily", "not-a-date", NOW)).toBe(true);
+  });
+
+  // D22：门限必须也拦 push（原版 Schedule.ShouldOptimizeImages 在主流程里判定）。
+  describe("shouldSkipForSchedule", () => {
+    it("未配 schedule → 自动触发也放行（默认「图一到就开 PR」）", () => {
+      expect(shouldSkipForSchedule(null, "push", ago(1000), NOW)).toBe(false);
+    });
+
+    it("push 落在窗口内 → 挡下；窗口外 → 放行", () => {
+      expect(shouldSkipForSchedule("daily", "push", ago(3600_000), NOW)).toBe(
+        true,
+      );
+      expect(
+        shouldSkipForSchedule("daily", "push", ago(25 * 3600_000), NOW),
+      ).toBe(false);
+    });
+
+    it("installation 触发的首轮（无历史）→ 放行", () => {
+      expect(shouldSkipForSchedule("weekly", "installation", null, NOW)).toBe(
+        false,
+      );
+    });
+
+    it("手动触发永远绕开门限（用户明确要求）", () => {
+      expect(shouldSkipForSchedule("monthly", "manual", ago(1000), NOW)).toBe(
+        false,
+      );
+    });
+
+    it("定时触发同样复核（cron 侧已过一次，重复判定无害）", () => {
+      expect(shouldSkipForSchedule("weekly", "schedule", ago(1000), NOW)).toBe(
+        true,
+      );
+    });
   });
 
   it("周期与 D8 常量一致", () => {

@@ -52,7 +52,7 @@ Place it at the repository root (all fields optional):
 }
 ```
 
-- `schedule`: `daily` | `weekly` | `monthly` — periodic re-optimization
+- `schedule`: `daily` | `weekly` | `monthly` — limit PRs to at most one per period, counted from the previous run, the way the original does it. Every automatic trigger is subject to it (push, installation, periodic re-scan); a manual "Request new optimization" from the dashboard is not. Without it, PRs open as images arrive
 - `ignoredFiles`: matched with the original Imgbot's semantics, **not** a full glob engine. Case-insensitive, unanchored substring match; `**` crosses `/`; a **leading** `*` is a prefix wildcard; every other regex character keeps its regex meaning (`.` matches any character, `+` is a quantifier). A `*` that follows a `/` only repeats the slash, so `docs/*.png` matches neither `docs/a.png` nor `docs/x/a.png` (upstream quirk, kept for compatibility) — write `docs/**` or `**/*.png` instead
 - `minKBReduced`: minimum total KB saved to open/update a PR (default 10; `0` or `null` = no threshold)
 - `aggressiveCompression`: switch JPEG/PNG/GIF to lossy variants
