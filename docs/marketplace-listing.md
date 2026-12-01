@@ -2,12 +2,15 @@
 
 **状态（2026-11-30 人工修改完成）**：线上 listing 的三段文案已按本文更新并提交审核——
 `isDraft: false`、`isPublic: false`（非草稿、未公开 = 审核中；公开页
-`https://github.com/marketplace/image-bot-cf` 暂 404）。核对方式（只读）：
+`https://github.com/marketplace/image-bot-cf` 暂 404）。核对方式（只读，一条命令给结论）：
 
 ```bash
-gh api graphql -f query='query { marketplaceListing(slug:"image-bot-cf") {
-  isDraft isPublic shortDescription fullDescription extendedDescription } }'
+npm run verify:listing          # 三段逐字比对 + 打印 isDraft/isPublic；退出码 0 = 一致
+npm run verify:listing -- --dump   # 只打印线上原文（排查用）
 ```
+
+底层还是同一条 GraphQL 查询（`scripts/verify-listing.mjs`），只是把"肉眼比对三段长文本"换成
+逐行 diff —— 这一步以前是手工的，2026-11-30 的旧文案残留正是这样漏掉的。
 
 核对结果（2026-11-30，人工编辑后）：**Short / Full / Extended 三段与本文逐字一致**，
 `fullDescription` 已无旧版 “compresses every PNG, JPEG, GIF and SVG it finds”。
