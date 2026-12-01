@@ -64,7 +64,7 @@ or to train machine learning models.
 
 | Data                                        | Retention                                                          |
 | ------------------------------------------- | ------------------------------------------------------------------ |
-| Staged image files (R2)                     | Deleted when the run completes                                     |
+| Staged image files (R2)                     | Deleted when the run completes; anything left behind expires after 1 day |
 | Dashboard sessions and tokens               | 7 days (deleted automatically on expiry; also removed on sign-out) |
 | Webhook delivery records                    | 30 days                                                            |
 | Debug/error captures                        | 90 days                                                            |
