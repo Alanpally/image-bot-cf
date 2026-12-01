@@ -685,7 +685,18 @@ GET  /api/repos/{o}/{r}/stats           → {totals, recentRuns[], pulls[]}
      **5 个 run**；上线后单点 1 次 → 1 行（`5cc5beef`，4.2s）；间隔冷却窗口后连点 2 次 →
      **只有 1 行**（`e60658f4`，16:46:33，4.4s），第二次被置灰挡下。
 
-2. user token 在 D1 明文（平台静态加密）；如需应用层加密加 AES-GCM 即可，当前判定不必要。
+2. ~~**user token 在 D1 明文（平台静态加密）**~~（2026-11-18 已补，见 D15；2026-12-01 复核本条并更正）：
+   `SESSION_ENCRYPTION_KEY` 配置后 `user_token` / `refresh_token` 以 AES-256-GCM 密文落库
+   （`v1:<iv-b64>:<ct-b64>`，每次随机 12 字节 IV），读写收口在 `src/dashboard/auth.ts`
+   （`sealSecret` / `openSecret`）。生产 secret 已在列（`wrangler secret list` 含
+   `SESSION_ENCRYPTION_KEY`）。**兼容矩阵**：未配 key = 明文开发模式（本地 `.dev.vars` 即此）；
+   配 key 读明文行 = 照旧可用并在下次 refresh 时升级为密文；配 key 读不到 key 时写的密文 /
+   格式损坏 = 解不开 → 删行强制重登（绝不"以为加密了其实明文"）。
+   **远程真行断言**：`npm run verify:sessions`（`scripts/verify-sessions.mjs`）——只读查线上
+   D1，断言 secret 在列 + 每行 `user_token`/`refresh_token` 都是 `v1:` 密文（3 段、IV 12 字节、
+   密文 ≥16 字节）+ 时间戳可解析且 `expires_at > created_at`，退出码即结论；
+   `tests/auth.test.ts` 另有一条按线上真行形状（96/148 字符密文、毫秒 Z 时间戳）构造的用例，
+   断言换 key 后失败要闭：删行、且密文绝不作为 Bearer 发往 GitHub。
 
 ---
 

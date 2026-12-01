@@ -1186,6 +1186,43 @@ describe("会话 token 静态加密（AES-GCM）", () => {
     expect(h.rows.has("enc-wrongkey")).toBe(false);
   });
 
+  it("线上真行形状（96/148 字符 v1 密文 + 毫秒 Z 时间戳）+ 换过 key → 删行且不把密文当 token 发出去", async () => {
+    // 形状照抄 2026-12-01 远程 D1 的真实行：8 列齐全、时间戳是
+    // `2026-12-01T06:36:19.130Z` 这种毫秒级 Z 格式、user_token 96 字符 /
+    // refresh_token 148 字符（= "v1:" + 16 字符 IV + ":" + 密文）。
+    // 时间戳值改成相对当前时刻，否则本用例过一周就会因为"过期"而误绿；
+    // 格式与密文形状保持原样，密文本机用任何 key 都解不开。
+    const PROD_TOKEN = `v1:${"A".repeat(16)}:${"B".repeat(76)}`;
+    const PROD_REFRESH = `v1:${"C".repeat(16)}:${"D".repeat(128)}`;
+    expect(PROD_TOKEN).toHaveLength(96);
+    expect(PROD_REFRESH).toHaveLength(148);
+
+    const h = createDb();
+    const env = createEnv(h.db, { SESSION_ENCRYPTION_KEY: OTHER_KEY });
+    seedSession(h, {
+      session_id: "prod-shape-1",
+      user_login: "octocat",
+      user_id: 583231,
+      user_token: PROD_TOKEN,
+      refresh_token: PROD_REFRESH,
+      token_expires_at: new Date(Date.now() + 8 * 60 * 60 * 1000).toISOString(),
+      created_at: new Date().toISOString(),
+      expires_at: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString(),
+    });
+    const fetchHarness = createFetch(() => {
+      throw new Error("解不开的会话不该发起任何上游请求");
+    });
+
+    const user = await createAuthHandlers({
+      fetchImpl: fetchHarness.fetchImpl,
+    }).requireUser(env, sessionRequest("prod-shape-1"));
+
+    expect(user).toBeNull();
+    expect(h.rows.has("prod-shape-1")).toBe(false);
+    // 关键：`v1:…` 密文绝不能出现在出站请求里（那等于把垃圾当 Bearer 打给 GitHub）。
+    expect(fetchHarness.calls).toHaveLength(0);
+  });
+
   it("明文行 + 配了 key → 照旧可用（兼容旧数据）", async () => {
     const h = createDb();
     const env = createEnv(h.db, { SESSION_ENCRYPTION_KEY: TEST_KEY });
