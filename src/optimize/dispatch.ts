@@ -258,6 +258,25 @@ function withDefaults(codecs: CodecSet | undefined): CodecSet {
 }
 
 /**
+ * 容器通道产物的**结构**校验（§6.4 的容器侧口径，2026-12-01 补）。
+ *
+ * 内联候选会真的解码一遍；容器救回的图不行——它们正是"解码会撞 128MB 墙"才被送出去的，
+ * 在 Worker 里再解一次等于把问题搬回来。这里只做不展开像素的检查：
+ * PNG = chunk 链 + 每段 CRC（截断/损坏必被抓），JPEG = marker 链 + SOF/SOS/EOI。
+ * GIF 不做（结构校验要逐帧 LZW 解码，大 GIF 的帧缓冲正是要避开的开销）——容器里是
+ * `gifsicle -O3`，输入输出同格式，风险面比 PNG/JPEG 窄。SVG 不进容器。
+ */
+export function validateContainerOutput(
+  path: string,
+  bytes: Uint8Array,
+): boolean {
+  const format = detectFormat(path) ?? (isGifPath(path) ? "gif" : null);
+  if (format === "png") return validatePngStructure(bytes);
+  if (format === "jpeg") return validateJpegStructure(bytes);
+  return true;
+}
+
+/**
  * 候选是否可接受（§6.4）。有 wasm 解码器时真的解一遍；没有时退化为结构校验
  * （PNG：chunk 链 + CRC；JPEG：marker 链 + SOF/SOS/EOI；GIF：块链 + 逐帧 LZW 解码）。
  */

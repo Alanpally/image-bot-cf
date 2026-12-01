@@ -21,6 +21,7 @@ import {
   estimatePeakDecodeBytes,
   initCodecsFromModules,
   optimizeImage,
+  validateContainerOutput,
 } from "../src/optimize/dispatch";
 
 /** wasm/夹具装载见 ./wasm.ts（Node 侧放宽 workers-types 的 WebAssembly 类型）。 */
@@ -486,3 +487,40 @@ function insertPngTextChunk(
   const ihdr = readPngChunks(png)[0];
   return concatParts(png.subarray(0, ihdr.end), chunk, png.subarray(ihdr.end));
 }
+
+// §6.4 容器侧口径（2026-12-01）：容器救回的图不在 Worker 里全量解码（那正是它们被送走的原因），
+// 但结构必须自洽——截断/损坏的产物一样会毁仓库。
+describe("validateContainerOutput（容器产物结构校验）", () => {
+  const png = new Uint8Array(readFileSync("tests/fixtures/shot.png"));
+  const jpeg = new Uint8Array(readFileSync("tests/fixtures/photo.jpg"));
+
+  it("完好的 PNG / JPEG 通过", () => {
+    expect(validateContainerOutput("a/shot.png", png)).toBe(true);
+    expect(validateContainerOutput("a/photo.jpg", jpeg)).toBe(true);
+  });
+
+  it("截断的 PNG（丢 IEND / CRC 对不上）→ 拒绝", () => {
+    expect(validateContainerOutput("a/shot.png", png.slice(0, 200))).toBe(
+      false,
+    );
+    // 砍掉尾部 64 字节：IEND 缺失
+    expect(
+      validateContainerOutput("a/shot.png", png.slice(0, png.length - 64)),
+    ).toBe(false);
+  });
+
+  it("截断的 JPEG（无 EOI）→ 拒绝", () => {
+    expect(
+      validateContainerOutput("a/photo.jpg", jpeg.slice(0, jpeg.length - 64)),
+    ).toBe(false);
+  });
+
+  it("GIF / SVG / 未知扩展名 → 不做结构判断（放行）", () => {
+    // GIF 的结构校验要逐帧 LZW 解码，大 GIF 的帧缓冲正是要避开的开销
+    expect(validateContainerOutput("a/x.gif", new Uint8Array([1, 2, 3]))).toBe(
+      true,
+    );
+    expect(validateContainerOutput("a/x.svg", new Uint8Array([1]))).toBe(true);
+    expect(validateContainerOutput("a/x.bin", new Uint8Array([1]))).toBe(true);
+  });
+});

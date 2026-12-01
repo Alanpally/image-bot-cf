@@ -46,7 +46,11 @@ import {
 } from "../github/wiki-git";
 import { optimizeViaContainer } from "../container/oversize-client";
 import { MAX_CONTAINER_INPUT_BYTES } from "../container/limits";
-import { estimateImageDecodeBytes, optimizeImage } from "../optimize/dispatch";
+import {
+  estimateImageDecodeBytes,
+  optimizeImage,
+  validateContainerOutput,
+} from "../optimize/dispatch";
 import type {
   CodecSet,
   DeliverySkipReason,
@@ -1672,6 +1676,21 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
               }
             }
             if (rescued) {
+              // §6.4 容器侧口径：不做全量解码（它们正是"解码会撞墙"才被送进容器的），
+              // 但结构必须自洽——截断/损坏的产物一样会毁仓库，宁可少优化。
+              if (!validateContainerOutput(entry.path, rescued)) {
+                console.warn(
+                  `[OptimizeRun] ${entry.path}: container output failed structural ` +
+                    "validation; discarding (decode_failed)",
+                );
+                outcome.skipped.push({
+                  path: entry.path,
+                  reason: "decode_failed",
+                  tool: containerTool,
+                  sizeBytes: original.length,
+                });
+                return outcome;
+              }
               if (
                 await skipOverSignedCeiling(rescued.length, original.length)
               ) {
