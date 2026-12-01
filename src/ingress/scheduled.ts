@@ -21,6 +21,7 @@ import {
 import { toGithubApiError } from "../github/gitdata";
 import { parseImgbotConfig } from "../config/imgbotconfig";
 import type { Env } from "../types";
+import { docsUrlFromBase, type PrBodyOptions } from "../ux/templates";
 import {
   IMBOT_BRANCH,
   buildRecoveredPr,
@@ -371,6 +372,12 @@ export async function runPrPoisonSweep(
     else grouped.set(target.installationId, [target]);
   }
 
+  // 每轮一致：重建出的 PR 正文与 run 路径用同一个页脚（D13 的 /docs/），
+  // 否则巡检会把已成文的 PR 正文"降级"回 README 链接。
+  const prBodyOptions: PrBodyOptions = {
+    docsUrl: docsUrlFromBase(env.PUBLIC_BASE_URL),
+  };
+
   for (const [installationId, group] of grouped) {
     let token: string;
     try {
@@ -385,10 +392,14 @@ export async function runPrPoisonSweep(
 
     for (const target of group) {
       try {
-        await recoverRepoPr(token, {
-          repo: target.repo,
-          defaultBranch: target.defaultBranch,
-        });
+        await recoverRepoPr(
+          token,
+          {
+            repo: target.repo,
+            defaultBranch: target.defaultBranch,
+          },
+          prBodyOptions,
+        );
       } catch (error) {
         console.error(`pr poison sweep: repo ${target.repo} failed`, error);
       }
@@ -512,6 +523,7 @@ async function fetchTipCommit(
 async function recoverRepoPr(
   token: string,
   entry: { repo: string; defaultBranch: string | null },
+  prBodyOptions: PrBodyOptions,
 ): Promise<void> {
   const split = splitRepo(entry.repo);
   if (!split) return;
@@ -519,7 +531,7 @@ async function recoverRepoPr(
 
   // D18 P3：分片后可能有多个 `imgbot*` 分支，逐个补 PR。
   for (const branch of await listImgbotBranches(token, owner, repo)) {
-    await recoverBranchPr(token, entry, owner, repo, branch);
+    await recoverBranchPr(token, entry, owner, repo, branch, prBodyOptions);
   }
 }
 
@@ -549,6 +561,7 @@ async function recoverBranchPr(
   owner: string,
   repo: string,
   branch: string,
+  prBodyOptions: PrBodyOptions,
 ): Promise<void> {
   // ① 分支必须存在；404 即无事可做。
   const refRes = await requestOrNull(
@@ -604,6 +617,7 @@ async function recoverBranchPr(
   const content = buildRecoveredPr(
     tip.message,
     prOverridesFromConfig(configText),
+    prBodyOptions,
   );
   if (!content) return;
 

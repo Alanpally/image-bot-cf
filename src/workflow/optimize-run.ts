@@ -62,6 +62,7 @@ import {
   createCommitMessage,
   createPrBody,
   createPrTitle,
+  docsUrlFromBase,
   prTemplateSettings,
   renderSkipReportBody,
 } from "../ux/templates";
@@ -2491,6 +2492,8 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
           const { client } = await githubContext(env, installationId);
           const prOptions = {
             marketplaceUrl: env.MARKETPLACE_LISTING_URL,
+            // D13：页脚 docs 指向自托管 `/docs/`（同一部署域名）；未配 base 时回落 README。
+            docsUrl: docsUrlFromBase(env.PUBLIC_BASE_URL),
             skips: skipSummary,
           };
 

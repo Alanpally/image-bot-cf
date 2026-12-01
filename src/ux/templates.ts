@@ -48,13 +48,30 @@ export const EMPTY_BODY_MESSAGE =
   "Beep boop. Optimizing your images is my life. https://imgbot.net/ for more information.";
 
 // D7：页脚指向本项目（品牌归属），排版结构与原版一致。
-// 2026-11-17 定稿：真实仓库地址（Alanpally/image-bot-cf）；docs 指 README（用户文档入口）。
+// 2026-11-17 定稿：真实仓库地址（Alanpally/image-bot-cf）。
+// D13（2026-11-18）起自托管文档页在部署域名下，页脚 docs 由 `docsUrlFromBase` 按
+// `PUBLIC_BASE_URL` 推导；下面这个 README 只是**推导不出来时的回落**（本地开发/未配域名）。
 export const DOCS_URL = "https://github.com/Alanpally/image-bot-cf#readme";
 export const REPO_URL = "https://github.com/Alanpally/image-bot-cf";
 export const ISSUES_URL = "https://github.com/Alanpally/image-bot-cf/issues";
 // 未上架 Marketplace（D2/D3 无付费墙）→ 指向本 App 安装/管理页，与仪表盘 installUrl 同址。
 export const MARKETPLACE_URL =
   "https://github.com/apps/image-bot-cf/installations/new";
+
+/** D13：自托管文档页路径（`public/docs/`，与仪表盘 "Documentation" 链接同址）。 */
+export const DOCS_PATH = "/docs/";
+
+/**
+ * 由部署域名推导文档页 URL（D13：`/docs/` 是自托管页，PR 页脚与仪表盘指同一处）。
+ *
+ * 空/非 http(s) 输入返回 `null` → 调用方回落 {@link DOCS_URL}。自托管者配自己的
+ * `PUBLIC_BASE_URL` 就自动指向自己的文档页，不会把读者送到本项目的 README。
+ */
+export function docsUrlFromBase(baseUrl?: string | null): string | null {
+  const base = (baseUrl ?? "").trim().replace(/\/+$/, "");
+  if (!/^https?:\/\/[^/]/i.test(base)) return null;
+  return `${base}${DOCS_PATH}`;
+}
 
 /* -------------------------------------------------------------------------- */
 /* .NET 格式化等价                                                             */
@@ -264,16 +281,22 @@ export function createPrTitle(settings?: PrTemplateSettings | null): string {
 }
 
 /**
- * 页脚行。`marketplaceUrl` 缺省/空串时用内置 {@link MARKETPLACE_URL}，
- * 便于部署后把 `🏪 marketplace` 指向已上架的 Marketplace listing。
+ * 页脚行。`marketplaceUrl` 缺省/空串时用内置 {@link MARKETPLACE_URL}；
+ * `docsUrl` 缺省/空串时用内置 {@link DOCS_URL}（README 回落）——生产由
+ * `docsUrlFromBase(env.PUBLIC_BASE_URL)` 传自托管 `/docs/`。
  */
-export function createFooterLine(marketplaceUrl?: string | null): string {
+export function createFooterLine(
+  marketplaceUrl?: string | null,
+  docsUrl?: string | null,
+): string {
   const marketplace =
     typeof marketplaceUrl === "string" && marketplaceUrl.length > 0
       ? marketplaceUrl
       : MARKETPLACE_URL;
+  const docs =
+    typeof docsUrl === "string" && docsUrl.length > 0 ? docsUrl : DOCS_URL;
   return (
-    `[📝 docs](${DOCS_URL}) | ` +
+    `[📝 docs](${docs}) | ` +
     `[:octocat: repo](${REPO_URL}) | ` +
     `[🙋🏾 issues](${ISSUES_URL}) | ` +
     `[🏪 marketplace](${marketplace})`
@@ -506,6 +529,11 @@ export interface PrBodyOptions {
    */
   marketplaceUrl?: string | null;
   /**
+   * 覆盖内置模板页脚的 `📝 docs` 链接（D13 自托管 `/docs/`）。
+   * 空串/缺省 = 回落 {@link DOCS_URL}（README）。`prBody` 覆盖路径不受影响。
+   */
+  docsUrl?: string | null;
+  /**
    * D20：本轮"没优化成"的结论。缺省/null = 不展开折叠段（无跳过的正文与上游逐字一致）。
    */
   skips?: SkipSummary | null;
@@ -525,7 +553,9 @@ export function createPrBody(
   let body =
     !imageStats || imageStats.length === 0
       ? `${EMPTY_BODY_MESSAGE}\n\n`
-      : buildPrBodyTemplate(createFooterLine(options?.marketplaceUrl));
+      : buildPrBodyTemplate(
+          createFooterLine(options?.marketplaceUrl, options?.docsUrl),
+        );
 
   if (settings?.prBody != null) {
     body = settings.prBody;

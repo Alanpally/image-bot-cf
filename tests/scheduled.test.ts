@@ -151,6 +151,16 @@ describe("buildRecoveredPr", () => {
     );
   });
 
+  // D13：巡检重建的 body 必须和 run 路径同款页脚，否则会把既有 PR 的
+  // `/docs/` 链接"降级"回 README（正文被 cron 覆盖）。
+  it("传 docsUrl 时重建出的页脚指向 /docs/，与 run 路径一致", () => {
+    const docsUrl = "https://imgbot.example.com/docs/";
+    const recovered = buildRecoveredPr(SINGLE_COMMIT, null, { docsUrl });
+    expect(recovered).not.toBeNull();
+    expect(recovered!.body).toContain(`[📝 docs](${docsUrl})`);
+    expect(recovered!.body).not.toContain("[📝 docs](https://github.com/");
+  });
+
   it("config 的 prTitle / prBody 覆盖生效（支持 magic tags）", () => {
     const overrides = prOverridesFromConfig(
       JSON.stringify({
