@@ -33,8 +33,8 @@ import {
   GitDataClient,
   GithubApiError,
   normalizeRef,
-  toBase64,
   toGithubApiError,
+  type CommitAddition,
   type CommitAuthor,
   type FetchLike,
 } from "../github/gitdata";
@@ -134,12 +134,14 @@ const IMAGE_PATH_PATTERN = /\.(png|jpe?g|gif|svg)$/i;
 const MAX_SCAN_ENTRIES = 2000;
 /** D1 `runs.error` 截断长度（避免把整页 HTML 写进库）。 */
 const MAX_ERROR_LENGTH = 500;
+
 /**
- * 重放取 blob 的并发度（`commit` 步）。每张一次 GitHub 请求；串行时 200 张/片 ≈ 1 分钟，
- * 640 条重放会把 5 分钟步骤超时撑爆（真实仓库实测）。内存上界 = 单片产物上限
- *（§14.19 起为 {@link GRAPHQL_PRODUCT_CEILING}）。
+ * 重放 blob 的取用**在拼请求体时串行进行**（§14.25 流式提交）。
+ *
+ * 旧实现并发 8 一次性取齐：内存上界 = 8 × 单片产物上限（可能是 8 × 20MB），而且整片
+ * base64 还要再翻三倍。改成懒加载后一次只持有一张，代价是 200 张重放/片从 ~5s 变 ~40s
+ *（每步 10 分钟上限，够用）。要再快只能做"有界预取 + 边取边吐"，还没做。
  */
-const REPLAY_FETCH_CONCURRENCY = 8;
 
 const STEP_CONFIG = {
   initRun: {
@@ -821,62 +823,39 @@ async function deliverShard(input: {
   let newSha: string;
   let included: ReplayStat[] = [];
   if (route === "graphql") {
-    const additions: Array<{
-      path: string;
-      contentsBase64: string;
-    }> = [];
-    let bytes = 0;
-    let maxFileBytes = 0;
-    for (const image of images) {
-      const staged = await env.STAGING.get(
-        stagingKey(runId, image.path, "opt"),
-      );
-      if (!staged) {
-        throw new Error(`missing staged result for ${image.path}`);
-      }
-      const buffer = new Uint8Array(await staged.arrayBuffer());
-      bytes += buffer.length;
-      maxFileBytes = Math.max(maxFileBytes, buffer.length);
-      additions.push({
+    // §14.25：载荷**懒加载**——每条只在拼请求体时取字节、编码、吐块，随即释放。
+    // 提交步骤因此不再同时持有"全片 base64 + JSON 串 + UTF-8 编码"，峰值 ≈ 当前这一张。
+    const additions: CommitAddition[] = [
+      ...images.map((image) => ({
         path: image.path,
-        contentsBase64: toBase64(buffer),
-      });
-    }
-    // 重放取 blob 是每张一次 GitHub 请求：串行时 200 张/片 ≈ 1 分钟，
-    // 640 条重放会把步骤超时撑爆（真实仓库实测）。并发 8 的内存上界 = 单片预算。
-    const replayPayloads = await mapLimit(
-      replays,
-      REPLAY_FETCH_CONCURRENCY,
-      async (r) => {
-        const blob = await client.getBlobRaw(
-          owner,
-          repo,
-          r.blobSha,
-        );
-        return {
-          path: r.path,
-          contentsBase64: toBase64(blob),
-          size: blob.length,
-        };
-      },
-    );
-    for (let i = 0; i < replays.length; i += 1) {
-      const payload = replayPayloads[i];
-      bytes += payload.size;
-      maxFileBytes = Math.max(maxFileBytes, payload.size);
-      additions.push({
-        path: payload.path,
-        contentsBase64: payload.contentsBase64,
-      });
-      included.push(replays[i]);
-    }
-    // §14.25：GraphQL 提交的峰值 ≈ 3× base64 串（additions + JSON string +
-    // UTF-8 编码）。一行/片记**实际读出**的字节（不是缓存行的 result_size），
-    // 真仓 OOM（commit-1 首试被杀）时才能分清是"片太大"还是"单文件太大"。
+        load: async () => {
+          const staged = await env.STAGING.get(
+            stagingKey(runId, image.path, "opt"),
+          );
+          if (!staged) {
+            throw new Error(`missing staged result for ${image.path}`);
+          }
+          return new Uint8Array(await staged.arrayBuffer());
+        },
+      })),
+      // 重放取 blob 是每张一次 GitHub 请求（同样懒到拼体时）。
+      ...replays.map((r) => ({
+        path: r.path,
+        load: () => client.getBlobRaw(owner, repo, r.blobSha),
+      })),
+    ];
+    // 预算/日志用**记账字节**（缓存行的 result_size）。陈旧行导致实际更大时，
+    // 交给 GitHub 的 45MB 硬顶 + `recoverableCommitFailure` 的 REST fail-open 兜底。
+    const bytes =
+      images.reduce((sum, image) => sum + image.afterBytes, 0) +
+      replays.reduce((sum, r) => sum + r.afterBytes, 0);
+    const maxRecorded = [...images.map((i) => i.afterBytes), ...replays.map((r) => r.afterBytes)]
+      .reduce((max, n) => Math.max(max, n), 0);
+    for (const r of replays) included.push(r);
     console.log(
       `[OptimizeRun] ${repoFullName}: shard ${shard.branch} payload ` +
         `${Math.round(bytes / 1048576)}MB over ${additions.length} files ` +
-        `(max ${Math.round(maxFileBytes / 1048576)}MB)`,
+        `(max ${Math.round(maxRecorded / 1048576)}MB, streamed)`,
     );
     // 记录的 result_size 与实际 blob 可能略有出入（陈旧行）：真超了就改走 REST，
     // 不把整轮判死（§14.14：大图必须能被交付）。
@@ -2254,35 +2233,29 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
             };
           }
 
-          const additions: Array<{ path: string; contentsBase64: string }> = [];
+          const additions: CommitAddition[] = [];
+          // §14.25：单片路径同样懒加载（预算仍按记账字节，超了交给 REST fail-open）。
           for (const image of optimized) {
-            const staged = await env.STAGING.get(
-              stagingKey(runId, image.path, "opt"),
-            );
-            if (!staged) {
-              throw new Error(`missing staged result for ${image.path}`);
-            }
-            const bytes = new Uint8Array(await staged.arrayBuffer());
             additions.push({
               path: image.path,
-              contentsBase64: toBase64(bytes),
+              load: async () => {
+                const staged = await env.STAGING.get(
+                  stagingKey(runId, image.path, "opt"),
+                );
+                if (!staged) {
+                  throw new Error(`missing staged result for ${image.path}`);
+                }
+                return new Uint8Array(await staged.arrayBuffer());
+              },
             });
           }
           const includedReplay: ReplayStat[] = [];
-          const replayPayloads = await mapLimit(
-            plannedReplays,
-            REPLAY_FETCH_CONCURRENCY,
-            async (r) => {
-              const blob = await client.getBlobRaw(owner, repo, r.blobSha);
-              return { path: r.path, contentsBase64: toBase64(blob) };
-            },
-          );
-          for (let i = 0; i < plannedReplays.length; i += 1) {
+          for (const r of plannedReplays) {
             additions.push({
-              path: replayPayloads[i].path,
-              contentsBase64: replayPayloads[i].contentsBase64,
+              path: r.path,
+              load: () => client.getBlobRaw(owner, repo, r.blobSha),
             });
-            includedReplay.push(plannedReplays[i]);
+            includedReplay.push(r);
           }
           const { headline, body } = splitCommitMessage(message);
 

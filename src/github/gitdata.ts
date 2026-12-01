@@ -216,20 +216,116 @@ export async function toGithubApiError(
  * 所有方法都对 4xx 抛 `GithubApiError`；调用方负责幂等与重试策略（见 §5.3）。
  */
 /**
- * base64 编码（Workers 无 Buffer）。
+ * base64 的**分块**产出（Workers 无 Buffer）。
  *
- * 按 **3 字节对齐**分块逐块编码再拼接：每块的 base64 自成一体（中间块没有 padding），
- * 拼起来与整段编码逐字节相同，但不需要先在内存里铺一份与输入等大的 binary string。
- * §14.25：17MB 产物片因此少一份 17MB 的临时拷贝（GraphQL 提交的峰值本来就贴着 128MB 墙）。
+ * 按 **3 字节对齐**切块：每块的 base64 自成一体（中间块没有 padding），拼起来与整段编码
+ * 逐字节相同。§14.25：逐块产出让"把 base64 塞进请求体"这件事可以流式做——峰值只剩
+ * 单块（~32KB）而不是整份 base64 串。
  */
-export function toBase64(bytes: Uint8Array): string {
-  const CHUNK = 3 * 0x2000; // 24KB，3 的倍数，且参数个数离引擎上限有充足余量
-  let out = "";
-  for (let i = 0; i < bytes.length; i += CHUNK) {
-    const slice = bytes.subarray(i, Math.min(i + CHUNK, bytes.length));
-    out += btoa(String.fromCharCode(...slice));
+export function* base64Parts(
+  bytes: Uint8Array,
+  chunkBytes = 3 * 0x2000, // 24KB，3 的倍数，且参数个数离引擎上限有充足余量
+): Generator<string> {
+  for (let i = 0; i < bytes.length; i += chunkBytes) {
+    const slice = bytes.subarray(i, Math.min(i + chunkBytes, bytes.length));
+    yield btoa(String.fromCharCode(...slice));
   }
+}
+
+/** 整段 base64（小载荷用；大载荷走 {@link base64Parts} 流式拼）。 */
+export function toBase64(bytes: Uint8Array): string {
+  let out = "";
+  for (const part of base64Parts(bytes)) out += part;
   return out;
+}
+
+/**
+ * 一条 addition（§14.25）：要么直接给 base64，要么给"按需取字节"的 loader。
+ *
+ * loader 只在拼请求体时逐个调用 → 提交步骤的内存峰值从"全片 base64 串 + JSON 串 + UTF-8
+ * 编码"降到"当前这一张的原始字节"。`load` 抛错会中断请求体，请求被 GitHub 拒掉 →
+ * 步骤重试（与旧实现"提交前抛错"同样是失败语义，不会留下半个 commit）。
+ */
+export interface CommitAddition {
+  path: string;
+  /** 已完成编码的 base64（旧接口；两选一）。 */
+  contentsBase64?: string;
+  /** 懒加载原始字节（新接口；两选一）。 */
+  load?: () => Promise<Uint8Array>;
+}
+
+/**
+ * 把 `createCommitOnBranch` 的请求体做成流（§14.25）。
+ *
+ * 逐条 addition 产出 `{"path":…,"contents":"<base64 分块>"}`：懒加载的条目在这一刻才
+ * 取字节、编码、吐块，随即释放。整份 base64 串与整份 JSON 串都不会被物化。
+ */
+function commitBodyStream(args: {
+  query: string;
+  repositoryNameWithOwner: string;
+  branchName: string;
+  message: { headline: string; body?: string };
+  additions: CommitAddition[];
+  deletions?: string[];
+  expectedHeadOid: string;
+}): ReadableStream<Uint8Array> {
+  const encoder = new TextEncoder();
+  const parts = commitBodyParts(args);
+  return new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      const next = await parts.next();
+      if (next.done) {
+        controller.close();
+        return;
+      }
+      controller.enqueue(encoder.encode(next.value));
+    },
+  });
+}
+
+async function* commitBodyParts(args: {
+  query: string;
+  repositoryNameWithOwner: string;
+  branchName: string;
+  message: { headline: string; body?: string };
+  additions: CommitAddition[];
+  deletions?: string[];
+  expectedHeadOid: string;
+}): AsyncGenerator<string> {
+  const input = JSON.stringify({
+    branch: {
+      repositoryNameWithOwner: args.repositoryNameWithOwner,
+      branchName: args.branchName,
+    },
+    message: args.message,
+  });
+  // {"query":…,"variables":{"input":{<branch+message>,"fileChanges":{"additions":[ …
+  yield `{"query":${JSON.stringify(args.query)},"variables":{"input":${input.slice(
+    0,
+    -1,
+  )},"fileChanges":{"additions":[`;
+  let first = true;
+  for (const addition of args.additions) {
+    if (!first) yield ",";
+    first = false;
+    yield `{"path":${JSON.stringify(addition.path)},"contents":"`;
+    if (addition.contentsBase64 !== undefined) {
+      yield addition.contentsBase64;
+    } else {
+      if (!addition.load) {
+        throw new Error(`addition ${addition.path} has neither bytes nor base64`);
+      }
+      // 一次只持有一张图的原始字节；base64 分块吐完即可回收。
+      const bytes = await addition.load();
+      for (const part of base64Parts(bytes)) yield part;
+    }
+    yield `"}`;
+  }
+  yield `]${
+    args.deletions?.length
+      ? `,"deletions":${JSON.stringify(args.deletions.map((p) => ({ path: p })))}`
+      : ""
+  }},"expectedHeadOid":${JSON.stringify(args.expectedHeadOid)}}}}`;
 }
 
 export class GitDataClient {
@@ -294,6 +390,49 @@ export class GitDataClient {
       throw await toGithubApiError(
         result.response,
         method,
+        path,
+        result.text ?? undefined,
+      );
+    }
+    return result;
+  }
+
+  /**
+   * 流式请求体（§14.25）：`body` 是 ReadableStream 时**不**做 JSON.stringify。
+   * 错误映射与 {@link request} 保持一致（网络失败 → retryable 的 GithubApiError）。
+   */
+  private async requestStreamed(
+    path: string,
+    body: ReadableStream<Uint8Array>,
+  ): Promise<GithubHttpResult> {
+    let result: GithubHttpResult;
+    try {
+      result = await githubRequest({
+        token: this.token,
+        path,
+        init: {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body,
+        },
+        fetchImpl: this.fetchImpl,
+        base: this.apiBase,
+      });
+    } catch (err) {
+      if (err instanceof GithubNetworkError) {
+        throw new GithubApiError({
+          status: 0,
+          message: err.message,
+          retryable: true,
+          cause: err.cause ?? err,
+        });
+      }
+      throw err;
+    }
+    if (!result.ok) {
+      throw await toGithubApiError(
+        result.response,
+        "POST",
         path,
         result.text ?? undefined,
       );
@@ -446,7 +585,7 @@ export class GitDataClient {
       branchName: string;
       headline: string;
       body?: string;
-      additions: Array<{ path: string; contentsBase64: string }>;
+      additions: CommitAddition[];
       deletions?: string[];
       expectedHeadOid: string;
     },
@@ -456,37 +595,56 @@ export class GitDataClient {
     commit { oid }
   }
 }`;
-    const out = await this.request("POST", "/graphql", {
-      body: {
-        query,
-        variables: {
-          input: {
-            branch: {
-              repositoryNameWithOwner: `${owner}/${repo}`,
-              // PR/ref API 的教训同样适用：这里只认裸分支名
-              branchName: input.branchName.replace(
-                /^(?:refs\/heads\/|heads\/)/,
-                "",
-              ),
-            },
-            message: {
-              headline: input.headline,
-              ...(input.body ? { body: input.body } : {}),
-            },
-            fileChanges: {
-              additions: input.additions.map((a) => ({
-                path: a.path,
-                contents: a.contentsBase64,
-              })),
-              ...(input.deletions?.length
-                ? { deletions: input.deletions.map((p) => ({ path: p })) }
-                : {}),
-            },
+    // PR/ref API 的教训同样适用：这里只认裸分支名
+    const branchName = input.branchName.replace(/^(?:refs\/heads\/|heads\/)/, "");
+    const message = {
+      headline: input.headline,
+      ...(input.body ? { body: input.body } : {}),
+    };
+    // §14.25：全是现成 base64 → 走原来的 JSON 路径（兼容、无行为变化）；
+    // 只要有一条是懒加载 → 用流式请求体，避免把整片 base64/JSON 同时铺在堆上。
+    const streamed = input.additions.some(
+      (a) => a.load !== undefined && a.contentsBase64 === undefined,
+    );
+    const out = streamed
+      ? await this.requestStreamed(
+          "/graphql",
+          commitBodyStream({
+            query,
+            repositoryNameWithOwner: `${owner}/${repo}`,
+            branchName,
+            message,
+            additions: input.additions,
+            ...(input.deletions?.length
+              ? { deletions: input.deletions }
+              : {}),
             expectedHeadOid: input.expectedHeadOid,
+          }),
+        )
+      : await this.request("POST", "/graphql", {
+          body: {
+            query,
+            variables: {
+              input: {
+                branch: {
+                  repositoryNameWithOwner: `${owner}/${repo}`,
+                  branchName,
+                },
+                message,
+                fileChanges: {
+                  additions: input.additions.map((a) => ({
+                    path: a.path,
+                    contents: a.contentsBase64,
+                  })),
+                  ...(input.deletions?.length
+                    ? { deletions: input.deletions.map((p) => ({ path: p })) }
+                    : {}),
+                },
+                expectedHeadOid: input.expectedHeadOid,
+              },
+            },
           },
-        },
-      },
-    });
+        });
     const json = out.body as {
       data?: { createCommitOnBranch?: { commit?: { oid?: unknown } } };
       errors?: Array<{ message?: string; type?: string }>;
