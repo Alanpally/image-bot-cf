@@ -55,8 +55,12 @@ node scripts/chaos-webhook.mjs   # CHAOS_REPO / CHAOS_INSTALLATION_ID 可覆盖�
 ### GitHub API
 
 - 仓库资源用 **installation token**；App JWT 只够 `/app/*` 系端点。例外：`GET /repos/{o}/{r}/installation`（查 installation 归属）是 **App 视角**端点，只认 JWT/安装 token——用户 token 会被拒（2026-11-17 仪表盘真仓踩坑）；"这个用户能否看到该仓"用用户 token 查 `GET /repos/{o}/{r}`，两个主体各查各的。
-- PR/ref API 只认**裸分支名**（`imgbot`）——`ensureRef` 的 `heads/imgbot` 形式透传过去就是 422。
-- **force-push 让 PR 瞬间变空会触发 GitHub 自动关闭**——commit 走暂存分支中转（D5）：commit 落 `imgbot-staging`，再一次性 force 落 `imgbot`。
+- PR/ref API 只认**裸分支名**（`imgbot`），`refs/heads/imgbot` / `heads/imgbot` 直接打过去是 422。
+  客户端已经两道归一化（`normalizeRef` 处理 refs 创建，`createPull` / `findOpenPullByHead` 剥前缀），
+  所以**内部调用**可以传 `heads/x`；一次性脚本直接打 API 时必须自己剥。
+- **force-push 让 PR 瞬间变空会触发 GitHub 自动关闭**——commit 走暂存分支中转（D5）：commit 落
+  `heads/imgbot-staging-<runId>`（**按 run 唯一**，2026-11-17 修掉并发 run 互踩；commit 步用完即删），
+  再一次性 force 落 `imgbot`。
 - **REST Git Data API 不服务 `.wiki` 仓**（判别实验见 DESIGN §11）——wiki 走 `wiki-git.ts`（isomorphic-git，需 `nodejs_compat`）。
 - GitHub App 的 webhook 里 `installation`/`installation_repositories` 无订阅选项（自动投递）；Recent Deliveries 不显示 = webhook 未激活。
 
