@@ -258,6 +258,19 @@ describe("ignoredFiles：与原版 NormalizePattern 逐行为等价", () => {
     );
   });
 
+  // README / public/docs 里推荐的写法必须真的生效（文档示例 = 测试，防漂移）
+  it.each<[string, string, boolean]>([
+    ["docs/**", "docs/a.png", true],
+    ["docs/**", "docs/a/b.png", true],
+    ["**/test_images/**", "src/test_images/x.png", true],
+    ["public/special_images/*", "public/special_images/a.png", true],
+    ["path/to/prefix*", "path/to/prefix-image.png", true],
+  ])("文档示例 %s 匹配 %s === %s", (pattern, path, expected) => {
+    expect(isPathIgnored(path, compileIgnorePatterns([pattern]))).toBe(
+      expected,
+    );
+  });
+
   it("normalizeIgnorePattern 与 C# 字符串操作一致", () => {
     expect(normalizeIgnorePattern("*.png")).toBe(".*.png");
     expect(normalizeIgnorePattern("**/test_images/**")).toBe(

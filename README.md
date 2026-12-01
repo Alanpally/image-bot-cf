@@ -42,7 +42,7 @@ Place it at the repository root (all fields optional):
 ```json
 {
   "schedule": "daily",
-  "ignoredFiles": ["docs/**/*.png"],
+  "ignoredFiles": ["docs/**"],
   "aggressiveCompression": false,
   "compressWiki": true,
   "minKBReduced": 10,
@@ -53,7 +53,7 @@ Place it at the repository root (all fields optional):
 ```
 
 - `schedule`: `daily` | `weekly` | `monthly` — periodic re-optimization
-- `ignoredFiles`: glob patterns (case-insensitive), `*` does not cross `/`
+- `ignoredFiles`: matched with the original Imgbot's semantics, **not** a full glob engine. Case-insensitive, unanchored substring match; `**` crosses `/`; a **leading** `*` is a prefix wildcard; every other regex character keeps its regex meaning (`.` matches any character, `+` is a quantifier). A `*` that follows a `/` only repeats the slash, so `docs/*.png` matches neither `docs/a.png` nor `docs/x/a.png` (upstream quirk, kept for compatibility) — write `docs/**` or `**/*.png` instead
 - `minKBReduced`: minimum total KB saved to open/update a PR (default 10; `0` or `null` = no threshold)
 - `aggressiveCompression`: switch JPEG/PNG/GIF to lossy variants
 - `maxFilesPerPr`: images per pull request (default **200**, clamped to 50–500). A 450-image run with the default opens three PRs (200 / 200 / 50); they can be merged in any order, one at a time
