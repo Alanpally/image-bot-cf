@@ -86,6 +86,13 @@ export async function handleWebhook(
       await applyMarketplacePurchase(env, payload);
     }
 
+    // ④″ 安装归属：`installations` 是 `private-quota` 的 login 兜底（run 期没有 account id），
+    // 也是隐私政策里"记录 owning account 的 login/type"的落地。此前全仓库没有写入点，
+    // 线上表恒为空（2026-12-01 核对 COUNT(*) = 0）。幂等 UPSERT，不产生 run。
+    if (event === "installation" || event === "installation_repositories") {
+      await recordInstallation(env, payload);
+    }
+
     for (const desc of descriptors) {
       await env.ROUTER.send(
         deliveryId ? { ...desc, delivery_id: deliveryId } : desc,
@@ -113,6 +120,45 @@ export async function handleWebhook(
     // 内部错误不泄露细节给调用方（GitHub 侧只看状态码）
     console.error("webhook ingress failed", error);
     return json({ ok: false, error: "internal_error" }, 500);
+  }
+}
+
+/* -------------------------------------------------------------------------- */
+/* 安装归属（`installations`）                                                 */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * `installation` / `installation_repositories` 的 payload：
+ * `{action, installation: {id, account: {login, type}}}`。
+ *
+ * 只写 account 的 login/type：`plan_id` 是 P3 前的占位（计费层用
+ * `marketplace_purchases`），`created_at` 保留首见时刻（冲突时不覆盖）。
+ * 畸形 payload（缺 account）静默跳过——仍 202，避免 GitHub 反复重投。
+ */
+const INSTALLATION_UPSERT =
+  "INSERT INTO installations (installation_id, account_login, account_type, created_at) " +
+  "VALUES (?, ?, ?, ?) " +
+  "ON CONFLICT(installation_id) DO UPDATE SET " +
+  "account_login = excluded.account_login, " +
+  "account_type = excluded.account_type";
+
+async function recordInstallation(env: Env, payload: unknown): Promise<void> {
+  const body = payload as Record<string, unknown> | null;
+  const installation = body?.installation as Record<string, unknown> | undefined;
+  const account = installation?.account as Record<string, unknown> | undefined;
+  const installationId = installation?.id;
+  const login = account?.login;
+  if (typeof installationId !== "number" || typeof login !== "string" || login === "") {
+    return;
+  }
+  const type = typeof account?.type === "string" ? account.type : null;
+  try {
+    await env.DB.prepare(INSTALLATION_UPSERT)
+      .bind(installationId, login, type, new Date().toISOString())
+      .run();
+  } catch (error) {
+    // 记账失败不该让 GitHub 重投整条事件（run 已经排队）；下次安装事件会补上。
+    console.error("webhook: installation upsert failed", error);
   }
 }
 

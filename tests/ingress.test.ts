@@ -62,8 +62,10 @@ interface Harness {
   deliveryRows: Map<string, string | null>;
   /** `marketplace_purchases` 的内存复刻（account_id 主键）。 */
   purchases: Map<number, Record<string, unknown>>;
+  /** `installations` 的内存复刻（installation_id 主键）。 */
+  installations: Map<number, Record<string, unknown>>;
   /** 写入计数（去重断言用；可变对象避免 getter 被解构时定型）。 */
-  stats: { purchaseWrites: number };
+  stats: { purchaseWrites: number; installationWrites: number };
   router: { fail: boolean };
 }
 
@@ -72,7 +74,8 @@ function createHarness(): Harness {
   const sendOptions: unknown[] = [];
   const deliveryRows = new Map<string, string | null>();
   const purchases = new Map<number, Record<string, unknown>>();
-  const counters = { purchaseWrites: 0 };
+  const installations = new Map<number, Record<string, unknown>>();
+  const counters = { purchaseWrites: 0, installationWrites: 0 };
   const router = { fail: false };
 
   const db = {
@@ -81,6 +84,22 @@ function createHarness(): Harness {
         bind(...params: unknown[]) {
           return {
             async run() {
+              if (sql.includes("INSERT INTO installations")) {
+                const [installationId, login, type, createdAt] = params as [
+                  number,
+                  string,
+                  string | null,
+                  string,
+                ];
+                installations.set(installationId, {
+                  account_login: login,
+                  account_type: type,
+                  created_at:
+                    installations.get(installationId)?.created_at ?? createdAt,
+                });
+                counters.installationWrites += 1;
+                return { success: true, meta: { changes: 1 } };
+              }
               if (sql.includes("INSERT INTO marketplace_purchases")) {
                 const [
                   accountId,
@@ -153,6 +172,7 @@ function createHarness(): Harness {
     sendOptions,
     deliveryRows,
     purchases,
+    installations,
     stats: counters,
     router,
   } as Harness;
@@ -547,6 +567,49 @@ describe("handleWebhook", () => {
     expect(response.status).toBe(202);
     await expect(response.json()).resolves.toEqual({ ok: true, queued: 0 });
     expect(sent).toHaveLength(0);
+  });
+
+  // 2026-12-01：`installations` 此前没有任何写入点（线上表恒为空），
+  // private-quota 的 login 兜底与隐私政策里的"记录 login/type"都落空。
+  it("installation(created) → 落 installations 行（account login/type）", async () => {
+    const { env, installations, stats } = createHarness();
+    const payload = {
+      action: "created",
+      installation: {
+        id: 99,
+        account: { login: "acme", type: "Organization" },
+      },
+      repositories: [{ full_name: "acme/site", default_branch: "main" }],
+    };
+
+    const response = await handleWebhook(
+      await hookRequest(payload, {
+        event: "installation",
+        delivery: "d-inst-1",
+      }),
+      env,
+    );
+
+    expect(response.status).toBe(202);
+    expect(installations.get(99)).toMatchObject({
+      account_login: "acme",
+      account_type: "Organization",
+    });
+    expect(stats.installationWrites).toBe(1);
+  });
+
+  it("installation 缺 account → 不写行、不报错（仍 202）", async () => {
+    const { env, installations } = createHarness();
+    const response = await handleWebhook(
+      await hookRequest(
+        { action: "created", installation: { id: 99 }, repositories: [] },
+        { event: "installation", delivery: "d-inst-2" },
+      ),
+      env,
+    );
+
+    expect(response.status).toBe(202);
+    expect(installations.size).toBe(0);
   });
 
   it("非 POST → 404", async () => {
