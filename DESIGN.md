@@ -1668,5 +1668,17 @@ scan 期把 `imgbot*` 分支快照写进 step 结果，**提交期用同一份�
 - 结构契约（`tests/stale-base-guard.test.ts`）改成断言"守卫在 `commit` 步内、且先于把分片计划
   交出去"，另加一条断言守住投递体里的 `commitOnBranchWithRetry` / `updateRef` / fail-open。
 
-**这一节仍然是未验证**：新结构尚未真仓复跑。验收点：`commit-1` 一次过、20 个
-`commit-shard-*` 各一次成功、`images_optimized` 与 `image_cache` 回填口径不变。
+**真仓验收（2026-12-01，部署 `ab55cb39`，run `d7fd9483`，`pictures` 再全量重跑）**：
+
+| 观察点 | 结果 |
+| --- | --- |
+| `commit-1` | **2 秒**完成，只返回 `{status:"sharded"}` 计划（对照：修前 39s 被杀） |
+| `commit-shard-*` | 20 片各一次成功，单片 10–14s |
+| 唯一 OOM | `commit-shard-3`（`imgbot-4`，14MB / 3 文件 / 最大 8MB）首试 3s 被杀 → 30s 后重试 10s 成功 |
+| 收口 | `pr_open`、`images_optimized: 49`、`image_cache` **+49 行（全正向）**、20 个 PR，GraphQL commit 全 `verified: true` |
+
+结论：整步重算 20 片的 OOM 没了，失败半径缩到单片、且自动重试即过。**残留**：单片在"热"
+isolate 里偶发首试 OOM（两次真仓都落在同一片 `imgbot-4`，重试必过）——怀疑是 step 间共享
+isolate 里 V8 没在 128MB 墙前触发 GC；已把 `commitShard` 重试提到 4 次，并把 `toBase64`
+改成 3 字节对齐分块（17MB 单文件片少一份 17MB 拷贝）。要根治只剩"把 GraphQL body 做成
+流式请求体"或"降 `GRAPHQL_PRODUCT_CEILING`"，都还没做。
