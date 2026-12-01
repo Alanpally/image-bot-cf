@@ -53,6 +53,28 @@ export function scheduleGate(
   return nowMs - lastMs >= SCHEDULE_PERIOD_MS[schedule];
 }
 
+/**
+ * D22：自动触发的 run 是否该被 `schedule` 门限挡下。
+ *
+ * 原版 `Schedule.ShouldOptimizeImages` 在 `CompressImages` 主流程里判定，所以**任何**
+ * 触发（push / installation / 定时）都受它约束；本重建最初只让每日 cron 过这道门，
+ * push 推图照样立刻开 PR —— 与文档和上游都不一致（2026-12-01 修）。
+ *
+ * - 没配 `schedule` → 不挡（默认「图一来就开 PR」）。
+ * - `manual`（仪表盘点的那一下）→ 不挡：用户明确要求。
+ * - 其余触发器 → 剩余窗口内挡下（`lastRunAt` 为空 = 从未跑过，放行）。
+ */
+export function shouldSkipForSchedule(
+  schedule: ScheduleValue | null | undefined,
+  trigger: string | null | undefined,
+  lastRunAt: string | number | Date | null | undefined,
+  now: Date | number = Date.now(),
+): boolean {
+  if (!schedule) return false;
+  if (trigger === "manual") return false;
+  return !scheduleGate(schedule, lastRunAt, now);
+}
+
 /* -------------------------------------------------------------------------- */
 /* ③ 30min 卡死 PR 巡检（原版 `PrPoisonHandler`）                             */
 /* -------------------------------------------------------------------------- */

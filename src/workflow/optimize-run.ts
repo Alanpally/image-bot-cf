@@ -23,6 +23,7 @@ import {
   parseImgbotConfig,
   defaultConfig,
 } from "../config/imgbotconfig";
+import { shouldSkipForSchedule } from "../ingress/scheduled-logic";
 import {
   type InstallationTokenCache,
   getInstallationToken,
@@ -242,7 +243,10 @@ interface LoadConfigResult {
 }
 
 /** 本轮不进入扫描的终态原因（load-config 判定，run() 映射成 `skipped_disabled`）。 */
-type SkipSignalReason = "repo_disabled" | "private_quota_exceeded";
+type SkipSignalReason =
+  | "repo_disabled"
+  | "private_quota_exceeded"
+  | "schedule";
 
 /**
  * load-config 结果用判别式返回：终态原因必须随 step 结果一起重放，
@@ -1339,6 +1343,71 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
                 ),
               )
             : parseImgbotConfig(null);
+
+          // D22：`schedule` 与原版一样拦**所有自动触发**（原版
+          // `Schedule.ShouldOptimizeImages` 在 `CompressImages` 主流程里判定）。
+          // 手动触发是用户点的，绕开；定时重扫在 cron 侧已过门，这里复核无害。
+          // 门限基准沿用 D8 的替代口径：D1 里该仓库上一次 run（排除本轮），
+          // 而不是原版扫 git 历史找 bot commit。
+          if (config.schedule && params.trigger !== "manual") {
+            const lastRow = await env.DB.prepare(
+              "SELECT MAX(created_at) AS last_run_at FROM runs " +
+                "WHERE installation_id = ? AND repo = ? AND run_id <> ?",
+            )
+              .bind(installationId, params.repo, runId)
+              .first<{ last_run_at: string | null }>();
+            if (
+              shouldSkipForSchedule(
+                config.schedule,
+                params.trigger,
+                lastRow?.last_run_at ?? null,
+              )
+            ) {
+              console.log(
+                `[OptimizeRun] ${params.repo}: schedule ${config.schedule} ` +
+                  `not due yet (last run ${lastRow?.last_run_at ?? "never"}), skipping`,
+              );
+              await patchRun(env, runId, {
+                state: "skipped_schedule",
+                error: `outside_schedule: ${config.schedule}`,
+              });
+              return { kind: "skipped" as const, reason: "schedule" as const };
+            }
+          }
+
+          // D22：`schedule` 与原版一样拦**所有自动触发**（原版
+          // `Schedule.ShouldOptimizeImages` 在 `CompressImages` 主流程里判定）。
+          // 手动触发是用户点的，绕开；定时重扫在 cron 侧已过门，这里复核无害。
+          // 门限基准沿用 D8 的替代口径：D1 里该仓库上一次 run（排除本轮），
+          // 而不是原版扫 git 历史找 bot commit。
+          if (config.schedule && params.trigger !== "manual") {
+            const lastRow = await env.DB.prepare(
+              "SELECT MAX(created_at) AS last_run_at FROM runs " +
+                "WHERE installation_id = ? AND repo = ? AND run_id <> ?",
+            )
+              .bind(installationId, params.repo, runId)
+              .first<{ last_run_at: string | null }>();
+            if (
+              shouldSkipForSchedule(
+                config.schedule,
+                params.trigger,
+                lastRow?.last_run_at ?? null,
+              )
+            ) {
+              console.log(
+                `[OptimizeRun] ${params.repo}: schedule ${config.schedule} ` +
+                  `not due yet (last run ${lastRow?.last_run_at ?? "never"}), skipping`,
+              );
+              await patchRun(env, runId, {
+                state: "skipped_schedule",
+                error: `outside_schedule: ${config.schedule}`,
+              });
+              return {
+                kind: "skipped" as const,
+                reason: "schedule" as const,
+              };
+            }
+          }
 
           // §5.3 步返回 ≤1MiB：候选清单超 2000 张先截断（分页多步属 P2）
           const imageEntries = tree.filter((entry) =>
@@ -2734,9 +2803,10 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
       }
     } catch (err) {
       if (err instanceof RepoDisabledSignal) {
-        // load-config 已把 runs.state 写成 skipped_disabled，error = 信号原因
-        //（repo_disabled / private_quota_exceeded）；正常收尾，不记失败、不重试。
-        terminalState = "skipped_disabled";
+        // load-config 已把 runs.state / runs.error 写好（见各分支的 patchRun）；
+        // 正常收尾，不记失败、不重试。D22 的 schedule 有独立终态。
+        terminalState =
+          err.reason === "schedule" ? "skipped_schedule" : "skipped_disabled";
       } else {
         failure = err;
         terminalState = "failed";
