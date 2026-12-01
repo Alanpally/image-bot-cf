@@ -23,6 +23,7 @@ import {
   GitDataClient,
   GithubApiError,
   normalizeRef,
+  toBase64,
   type FetchLike,
 } from "../src/github/gitdata";
 
@@ -673,6 +674,16 @@ describe("auth / getInstallationToken", () => {
 // ---------------------------------------------------------------------------
 // §4.2 Git Data 读写
 // ---------------------------------------------------------------------------
+
+describe("gitdata / toBase64（§14.25：3 字节对齐分块，不快照一份 binary string）", () => {
+  it("与 Buffer 的 base64 逐字节一致（含跨块边界）", () => {
+    for (const size of [0, 1, 2, 3, 24_575, 24_576, 24_577, 100_003]) {
+      const bytes = new Uint8Array(size);
+      for (let i = 0; i < size; i += 1) bytes[i] = (i * 37 + 11) & 0xff;
+      expect(toBase64(bytes)).toBe(Buffer.from(bytes).toString("base64"));
+    }
+  });
+});
 
 describe("gitdata / ref 归一化", () => {
   it("接受 imgbot / heads/ / refs/heads/ 三种写法", () => {

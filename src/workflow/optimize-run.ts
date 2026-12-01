@@ -180,7 +180,8 @@ const STEP_CONFIG = {
   // §14.25：单片投递独立成步（每片一个全新 isolate）。单片载荷 ≈ 3× base64 串，
   // 20 片挤在一个步骤里连建成会把 128MB 墙撞穿（真仓首试 39s 被杀）。
   commitShard: {
-    retries: { limit: 3, delay: "30 seconds", backoff: "exponential" },
+    // 真仓实测：单片偶发首试 OOM（同一步重试即过，§14.25），所以留比 `commit` 更多一次。
+    retries: { limit: 4, delay: "30 seconds", backoff: "exponential" },
     timeout: "10 minutes",
   },
   openPr: {
