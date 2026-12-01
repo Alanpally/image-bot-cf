@@ -8,6 +8,7 @@
 import { parseImgbotConfig } from "../config/imgbotconfig";
 import type { ImageStat, RepoConfig } from "../types";
 import { createPrBody, createPrTitle, parseStats } from "../ux/templates";
+import type { PrBodyOptions } from "../ux/templates";
 
 /** §2.1：唯一长驻分支名。 */
 export const IMBOT_BRANCH = "imgbot";
@@ -127,12 +128,13 @@ export type PrOverrideSettings = Pick<RepoConfig, "prTitle" | "prBody">;
 export function buildRecoveredPr(
   commitMessage: string | null | undefined,
   settings?: PrOverrideSettings | null,
+  options?: PrBodyOptions | null,
 ): RecoveredPrContent | null {
   const stats = parseStats(commitMessage);
   if (!stats || stats.length === 0) return null;
   return {
     title: createPrTitle(settings),
-    body: createPrBody(stats, settings),
+    body: createPrBody(stats, settings, options),
     stats,
   };
 }

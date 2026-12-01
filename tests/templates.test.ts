@@ -5,6 +5,8 @@ import {
   createPrBody,
   createPrTitle,
   DEFAULT_PR_TITLE,
+  DOCS_PATH,
+  docsUrlFromBase,
   SKIPS_TAG,
   DOCS_URL,
   EMPTY_BODY_MESSAGE,
@@ -252,6 +254,46 @@ describe("PR body", () => {
     ).toContain(`[🏪 marketplace](${MARKETPLACE_URL})`);
   });
 
+  it("docsUrl 选项把页脚 docs 换成自托管 /docs/，其余三个链接不动", () => {
+    const stats: ImageStat[] = [
+      { name: "a.png", before: "10.00kb", after: "5.00kb", percent: 50 },
+    ];
+    const body = createPrBody(stats, undefined, {
+      docsUrl: "https://imgbot.example.com/docs/",
+    });
+
+    expect(body).toContain("[📝 docs](https://imgbot.example.com/docs/)");
+    expect(body).not.toContain(`[📝 docs](${DOCS_URL})`);
+    // 只动 docs：repo / issues / marketplace 仍指本项目
+    expect(body).toContain(`[:octocat: repo](${REPO_URL})`);
+    expect(body).toContain(`[🙋🏾 issues](${ISSUES_URL})`);
+    expect(body).toContain(`[🏪 marketplace](${MARKETPLACE_URL})`);
+
+    // 空串 = 回落 README（本地开发/未配 PUBLIC_BASE_URL 的部署）
+    expect(
+      createPrBody(stats, undefined, { docsUrl: "" }),
+    ).toContain(`[📝 docs](${DOCS_URL})`);
+  });
+
+  // D13：`/docs/` 由部署域名推导，自托管跟随自己的 PUBLIC_BASE_URL。
+  it("docsUrlFromBase：规整尾斜杠、只认 http(s)、空/非法回落 null", () => {
+    expect(docsUrlFromBase("https://imgbot.alanpally.com")).toBe(
+      `https://imgbot.alanpally.com${DOCS_PATH}`,
+    );
+    expect(docsUrlFromBase("https://imgbot.alanpally.com/")).toBe(
+      "https://imgbot.alanpally.com/docs/",
+    );
+    expect(docsUrlFromBase("  http://localhost:8787  ")).toBe(
+      "http://localhost:8787/docs/",
+    );
+    expect(docsUrlFromBase("")).toBeNull();
+    expect(docsUrlFromBase(null)).toBeNull();
+    expect(docsUrlFromBase(undefined)).toBeNull();
+    // 非 URL（漏了 scheme、只有主机名）不猜，交给调用方回落 README
+    expect(docsUrlFromBase("imgbot.alanpally.com")).toBeNull();
+    expect(docsUrlFromBase("javascript:alert(1)")).toBeNull();
+  });
+
   it("多图：第 0 条是 Total，明细从第 1 条打起，表尾 N2 总计", () => {
     const stats = parseStats(
       "[ImgBot] Optimize images\n" +
@@ -437,24 +479,36 @@ describe("PR body「未优化」披露（§2.2 D20）", () => {
       "| wallpaper/huge.png | stays above 20 MB after optimization (over the signed-commit limit) | 24.0 MB |",
     );
     expect(body).toContain("…and 3 more not shown.");
-    expect(body).toContain("4 images are already as small as we can make them.");
+    expect(body).toContain(
+      "4 images are already as small as we can make them.",
+    );
     expect(body).toContain("2 images are deferred to a later run");
     expect(body).toContain("1 image was beyond the scan cap");
     // 折叠段在明细表之后、页脚之前
     expect(body.indexOf("Not optimized")).toBeGreaterThan(
       body.indexOf("| **Total :** |"),
     );
-    expect(body.indexOf("Not optimized")).toBeLessThan(body.indexOf("[📝 docs]"));
+    expect(body.indexOf("Not optimized")).toBeLessThan(
+      body.indexOf("[📝 docs]"),
+    );
   });
 
   it("自定义 prBody：只有放 `{skipped_details}` 才展示", () => {
-    const withTag = createPrBody(stats, { prBody: `x\n${SKIPS_TAG}\ny` }, {
-      skips: summary,
-    });
+    const withTag = createPrBody(
+      stats,
+      { prBody: `x\n${SKIPS_TAG}\ny` },
+      {
+        skips: summary,
+      },
+    );
     expect(withTag).toContain("Not optimized: 12 images");
     expect(withTag).not.toContain(SKIPS_TAG);
 
-    const withoutTag = createPrBody(stats, { prBody: "x\ny" }, { skips: summary });
+    const withoutTag = createPrBody(
+      stats,
+      { prBody: "x\ny" },
+      { skips: summary },
+    );
     expect(withoutTag).toBe("x\ny");
   });
 
@@ -496,9 +550,13 @@ describe("PR body「未优化」披露（§2.2 D20）", () => {
   });
 
   it("无统计时不残留裸标签", () => {
-    const body = createPrBody(null, { prBody: `a${SKIPS_TAG}b` }, {
-      skips: summary,
-    });
+    const body = createPrBody(
+      null,
+      { prBody: `a${SKIPS_TAG}b` },
+      {
+        skips: summary,
+      },
+    );
     expect(body).not.toContain(SKIPS_TAG);
   });
 });
