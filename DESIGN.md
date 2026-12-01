@@ -1682,3 +1682,42 @@ isolate 里偶发首试 OOM（两次真仓都落在同一片 `imgbot-4`，重试
 isolate 里 V8 没在 128MB 墙前触发 GC；已把 `commitShard` 重试提到 4 次，并把 `toBase64`
 改成 3 字节对齐分块（17MB 单文件片少一份 17MB 拷贝）。要根治只剩"把 GraphQL body 做成
 流式请求体"或"降 `GRAPHQL_PRODUCT_CEILING`"，都还没做。
+
+**第三轮：最终部署版本 + 小图多文件仓（2026-12-01，workflow 版本 `339165d0` = worker `226096d0`）**
+
+| run | 构图 | 路径 | 结果 |
+| --- | --- | --- | --- |
+| `d55b1d8f`（`org-notes`，40 张 27KB 夹具） | `sticky plan — 1 shard (40 fresh)` | **legacy 单提交路径**（1 片且是 `imgbot`） | 0 OOM，26s；PR #33 含 40 文件、commit `verified: true`；1.09MB → 92KB（−91%） |
+| `7dbc0417` 触发的清理轮 | 无新图 | `skipped_nochange` | 0 OOM |
+| `425fca87`（`wallpapers`，12 张 / 3 片） | 分片路径 | `commit-shard-0/1/2` | `commit-shard-2` 首试 8s OOM → 重试 49s 过（同 §14.25 的残留） |
+| `dc77160c`（`wallpapers`，纯重放 2 片） | 分片路径 | `commit-shard-0/1` | 0 OOM |
+| `09fd5058`（`wallpapers`，无事可做） | — | 计划步直接 `skipped_nochange` | 0 OOM |
+
+结论：最终部署版本在**两条提交路径**（legacy 单提交 / 分片）上都跑通；"40 个小文件一片"的
+载荷形状没有 OOM（40 × 27KB 的 base64 远小于照片片）。
+
+**测试仓现状（2026-12-01 起）**：`AlanVane/pictures` 已转私有并从 App installation 移除
+（installation 182631252 现在只覆盖 `AlanVane/org-notes`），所以"20 片 / 重放占满片位"的
+稳态场景**暂时没有可复现的仓**；`Alanpally/wallpapers` 是用户的真实仓（已在跑，最多 3 片），
+不适合做破坏性实验。夹具与缓存行已清理（`org-notes` 回到 464 行）。
+
+**第四轮：GraphQL 请求体流式化（2026-12-01，部署 `2a0164bf`）**
+
+动机：前三轮里"单片首试偶发 OOM"共 3 次（`pictures` 的 `imgbot-4` 两次、`wallpapers` 的
+`commit-shard-2` 一次），重试必过。根因是同一片载荷被物化三份（additions 的 base64 数组 +
+`JSON.stringify` 串 + fetch 的 UTF-8 编码）≈ 85MB，加上基线就贴着墙。
+
+改法：`createCommitOnBranch` 接受**懒加载** addition（`{path, load}`）；只要有一条是懒加载，
+请求体就用 `ReadableStream` 拼——JSON 框架 + 每条文件现场取字节、按 3 字节对齐分块吐 base64，
+一次只有一张的原始字节驻留。全 base64 的旧调用方仍走原 JSON 路径（零行为变化）。
+预算与日志改用记账字节，陈旧行造成实际偏大时由 GitHub 的 45MB 硬顶 + REST fail-open 兜底；
+重放 blob 改为在拼体时**串行**取用（代价：200 张重放/片从 ~5s 变 ~40s，仍在步骤 10 分钟内）。
+
+**真仓验收（`AlanVane/pictures`，两轮连跑）**：
+
+| run | 构图 | 结果 |
+| --- | --- | --- |
+| `c9c6c22b` | 清空缓存全量 | 72 步、20 个 `commit-shard-*`、**0 OOM、0 次失败尝试**（含前两轮必挂的 `imgbot-4`，14MB/3 文件）；`pr_open` 49 张 / 20 PR；日志确认 `… (max 8MB, streamed)` |
+| `a7fd9b82` | 紧接着的稳态轮（20 片全被重放占满） | `sticky plan — 20 shards (49 replays, 0 fresh)`；20 片全部 `content already at tip … skipping upload`（`unchangedCommitSha` 路径）→ **0 个 commit-shard 步骤、0 字节重传**；`images_optimized: 0`、`image_cache` 保持 49 行、PR 照旧刷新 |
+
+这两轮之后测试仓已复位（0 PR / 0 分支 / 0 缓存行 / `enabled = 0`）。

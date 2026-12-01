@@ -68,6 +68,79 @@ describe("createCommitOnBranch", () => {
     expect(fc.additions).toEqual([{ path: "a.png", contents: "aGVsbG8=" }]);
   });
 
+  it("懒加载 additions → 流式请求体，JSON 与旧路径逐字段一致（§14.25）", async () => {
+    let captured: string | null = null;
+    const loaded: string[] = [];
+    const impl: FetchLike = async (_input, init) => {
+      const body = init?.body;
+      if (body instanceof ReadableStream) {
+        captured = await new Response(body).text();
+      } else {
+        captured = String(body);
+      }
+      return jsonRes({
+        data: { createCommitOnBranch: { commit: { oid: "streamed" } } },
+      });
+    };
+    const client = new GitDataClient({ token: "t", fetchImpl: impl });
+
+    const small = new TextEncoder().encode("hello");
+    const empty = new Uint8Array(0);
+    // 跨多块（24KB 一块）的载荷，顺带钉住 3 字节对齐拼接
+    const big = new Uint8Array(70_003);
+    for (let i = 0; i < big.length; i += 1) big[i] = (i * 7) & 0xff;
+
+    const oid = await client.createCommitOnBranch("o", "r", {
+      branchName: "imgbot",
+      headline: "h",
+      body: "b",
+      additions: [
+        {
+          path: "a.png",
+          load: async () => {
+            loaded.push("a.png");
+            return small;
+          },
+        },
+        { path: "b.gif", load: async () => empty },
+        { path: "c.jpg", load: async () => big },
+      ],
+      deletions: ["gone.png"],
+      expectedHeadOid: "base",
+    });
+
+    expect(oid).toBe("streamed");
+    expect(loaded).toEqual(["a.png"]); // 只有懒加载条目才读字节
+    const parsed = JSON.parse(captured!) as {
+      query: string;
+      variables: {
+        input: {
+          branch: Record<string, string>;
+          message: Record<string, string>;
+          fileChanges: {
+            additions: Array<{ path: string; contents: string }>;
+            deletions: Array<{ path: string }>;
+          };
+          expectedHeadOid: string;
+        };
+      };
+    };
+    const input = parsed.variables.input;
+    expect(input.branch).toEqual({
+      repositoryNameWithOwner: "o/r",
+      branchName: "imgbot",
+    });
+    expect(input.message).toEqual({ headline: "h", body: "b" });
+    expect(input.expectedHeadOid).toBe("base");
+    expect(input.fileChanges.deletions).toEqual([{ path: "gone.png" }]);
+    expect(input.fileChanges.additions).toEqual([
+      { path: "a.png", contents: Buffer.from(small).toString("base64") },
+      { path: "b.gif", contents: "" },
+      { path: "c.jpg", contents: Buffer.from(big).toString("base64") },
+    ]);
+    expect(parsed.query).toContain("createCommitOnBranch");
+  });
+
   it("GraphQL errors（确定性）→ 抛错且不可重试", async () => {
     const { impl } = capturing(() =>
       jsonRes({ errors: [{ type: "FORBIDDEN", message: "invalid value" }] }),
