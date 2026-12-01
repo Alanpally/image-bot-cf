@@ -64,7 +64,7 @@
 | 项             | 规范                                                                                           | 原版源码                            |
 | -------------- | ---------------------------------------------------------------------------------------------- | ----------------------------------- |
 | 分支名         | `imgbot`；超过 `maxFilesPerPr` 时追加 `imgbot-2`、`imgbot-3`…（D18/§14，各片互不要求同时合并） | `Common/KnownGitHubs.cs`            |
-| PR 标题        | `[ImgBot] Optimize images`（`prTitle` 可覆盖，付费）                                           | 同上                                |
+| PR 标题        | `[ImgBot] Optimize images`（`prTitle` 可覆盖；原版限付费档，本构建免费——D2）                  | 同上                                |
 | PR 开启条件    | 有优化结果 **且** 总节省 ≥ `minKBReduced`（KB）                                                | `Threshold.cs`                      |
 | PR 更新        | 已存在 open PR → 按 head SHA 找到并**原地更新 body**                                           | `OpenPrFunction/PullRequest.cs`     |
 | commit 标题    | `[ImgBot] Optimize images`                                                                     | `KnownGitHubs.CommitMessageTitle`   |
@@ -265,6 +265,10 @@ Containers(beta): sharp/image_optim 处理解码峰值 >96MB（8-bit ≈8MP）/�
 > 2026-11-29 补（§14.19）：通道选择**不再是徽章代价的主要来源**。GraphQL 的产物上限从
 > 自设的 10MB 抬到实测安全的 20MB（`GRAPHQL_PRODUCT_CEILING`），大图分片回到 GitHub 亲签
 > 通道；REST 只留给 >20MB 的极端产物和 GraphQL 通道反复失败的兜底（fail-open）。
+>
+> **2026-11-30 再修正（§14.23）**：前半句已作废——产物 >20MB 的图不再走 REST，直接不交付
+> （`product_too_large` + PR 披露 + 负向缓存）。REST 只剩 **GraphQL 通道 fail-open** 一个触发条件，
+> R1「一律 Verified」不再有例外。
 
 ---
 
@@ -998,8 +1002,9 @@ base 重新优化），**绝不拿原图凑数**。实测坑：一条损坏的�
 → **已评估并否决（§14.20）**：压缩比只有 1.18x，估算只多装 18%，不值"估算 → 提交重切 → 兜底"的复杂度；
 真正的杠杆是把切片预算抬到 GraphQL 产物上限。
 
-**单张超预算的例外**：单张**源**就 >20MB 的图独占一片（不丢文件、不死循环）；产物 >20MB 时
-提交按 §14.19 走 REST 通道（仍能交付，只是没有 Verified 徽章），不再 `skipped_payload`。
+**单张超预算的例外**：单张**源**就 >20MB 的图独占一片（不丢文件、不死循环）；~~产物 >20MB 时提交按 §14.19 走 REST 通道（仍能交付，只是没有 Verified 徽章），不再 `skipped_payload`~~
+→ **2026-11-30 反转（§14.23）**：产物 >20MB **不交付**（`product_too_large` + PR 披露 + 负向缓存，
+不再每轮重压），REST 只剩 GraphQL 故障时的 fail-open。源 >20MB 独占一片的规则不变。
 
 **真仓验证（2026-11-29，`org-notes`）**：推 3 张 5.36MB 噪声 PNG（张数上限 200 远未到，
 字节先到）→ **3 个 PR，每个 1 个文件**（旧行为：3 张进同一个 PR = 16MB → `skipped_payload`）。
@@ -1034,7 +1039,8 @@ UHD 照片的产物基本仍在 10MB 以上。`createCommitOnBranch` 的 envelop
 > 2026-11-29 修正（§14.19）：这条"例外"覆盖的范围被实测缩小了一个数量级。当时的 10MB 是
 > **自设**预算而非 GitHub 限制——45MB 才是硬上限，31MB body 实测仍 `verified: true`。现在
 > 产物 20MB 以内一律走 GraphQL（含 10.4/11.5/11.6/16.6/16.6MB 那 5 片），REST 只剩
-> ">20MB 产物"与"GraphQL 通道 fail-open"两种触发条件。
+> "GraphQL 通道 fail-open" 一种触发条件 —— 原文还列了 ">20MB 产物"，那条已被 **§14.23
+> （2026-11-30）**取消：产物 >20MB 直接不交付，不再降级 REST。
 
 **行为变化**：
 
