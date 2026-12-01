@@ -198,6 +198,15 @@
                         <pre><code>["path/to/prefix*"]</code></pre>
                       </li>
                     </ul>
+                    <p class="docs-note">
+                      Matching is the original Imgbot's, not a full glob engine:
+                      case-insensitive, unanchored, <code>**</code> crosses
+                      folders, a leading <code>*</code> means "any prefix", and
+                      other regex characters keep their meaning. A single
+                      <code>*</code> after a <code>/</code> only repeats the
+                      slash, so <code>docs/*.png</code> matches nothing useful —
+                      write <code>docs/**</code> instead.
+                    </p>
                   </dd>
                 </div>
 
