@@ -132,6 +132,26 @@ export function shouldRebuildPr(input: PrPoisonInput): boolean {
   return true;
 }
 
+/**
+ * D23：`pulls` 里标记为 open、但 GitHub 上已不在 open 列表的行（被合并 / 关闭 / 手动删）。
+ *
+ * 为什么需要：`pulls.state` 只有两处写入——开/更新 PR 时置 `open`，以及本仓库主动关闭
+ * （分片对账、失败清理）时置 `closed`。**用户在 GitHub 上直接 merge / close 的那条路径
+ * 没有任何回写**，于是行会永远停在 `open`：
+ * - 仪表盘 stats 里那些 PR 看起来一直开着；
+ * - `pulls` 的保留策略只裁 `closed|merged`（PR #54），这些行因此永远不被裁。
+ *
+ * 以 GitHub 的 open 列表为准做差集：数据库说开着、GitHub 说没有 → 置 `closed`。
+ * 不区分 merged 还是 closed（那需要逐个 PR 再查一次，而两者对保留/展示的语义相同）。
+ */
+export function stalePullNumbers(
+  databaseOpen: readonly number[],
+  githubOpen: readonly number[],
+): number[] {
+  const open = new Set(githubOpen);
+  return databaseOpen.filter((number) => !open.has(number));
+}
+
 /** 巡检重建的 PR 内容。 */
 export interface RecoveredPrContent {
   title: string;

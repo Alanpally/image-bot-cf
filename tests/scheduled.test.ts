@@ -20,6 +20,7 @@ import {
   prOverridesFromConfig,
   scheduleGate,
   shouldSkipForSchedule,
+  stalePullNumbers,
   selectSweepTargets,
   shouldRebuildPr,
 } from "../src/ingress/scheduled-logic";
@@ -38,6 +39,22 @@ function ago(ms: number): string {
 // ---------------------------------------------------------------------------
 // scheduleGate
 // ---------------------------------------------------------------------------
+
+// D23：pulls.state 与 GitHub 的 open 列表对账（用户在网页上 merge/close 不会回写）
+describe("stalePullNumbers", () => {
+  it("数据库说 open、GitHub 上已不在 open 列表 → 需要标记 closed", () => {
+    expect(stalePullNumbers([1, 2, 3], [2])).toEqual([1, 3]);
+  });
+
+  it("全都在 GitHub 上还开着 → 不动", () => {
+    expect(stalePullNumbers([4, 5], [5, 4, 9])).toEqual([]);
+  });
+
+  it("数据库没有 open 行 → 空；GitHub 多于数据库 → 不影响", () => {
+    expect(stalePullNumbers([], [1, 2])).toEqual([]);
+    expect(stalePullNumbers([7], [7, 8])).toEqual([]);
+  });
+});
 
 describe("scheduleGate", () => {
   it("daily：23h 前跑过 → 跳过", () => {
