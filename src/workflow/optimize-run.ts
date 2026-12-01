@@ -1375,40 +1375,6 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
             }
           }
 
-          // D22：`schedule` 与原版一样拦**所有自动触发**（原版
-          // `Schedule.ShouldOptimizeImages` 在 `CompressImages` 主流程里判定）。
-          // 手动触发是用户点的，绕开；定时重扫在 cron 侧已过门，这里复核无害。
-          // 门限基准沿用 D8 的替代口径：D1 里该仓库上一次 run（排除本轮），
-          // 而不是原版扫 git 历史找 bot commit。
-          if (config.schedule && params.trigger !== "manual") {
-            const lastRow = await env.DB.prepare(
-              "SELECT MAX(created_at) AS last_run_at FROM runs " +
-                "WHERE installation_id = ? AND repo = ? AND run_id <> ?",
-            )
-              .bind(installationId, params.repo, runId)
-              .first<{ last_run_at: string | null }>();
-            if (
-              shouldSkipForSchedule(
-                config.schedule,
-                params.trigger,
-                lastRow?.last_run_at ?? null,
-              )
-            ) {
-              console.log(
-                `[OptimizeRun] ${params.repo}: schedule ${config.schedule} ` +
-                  `not due yet (last run ${lastRow?.last_run_at ?? "never"}), skipping`,
-              );
-              await patchRun(env, runId, {
-                state: "skipped_schedule",
-                error: `outside_schedule: ${config.schedule}`,
-              });
-              return {
-                kind: "skipped" as const,
-                reason: "schedule" as const,
-              };
-            }
-          }
-
           // §5.3 步返回 ≤1MiB：候选清单超 2000 张先截断（分页多步属 P2）
           const imageEntries = tree.filter((entry) =>
             IMAGE_PATH_PATTERN.test(entry.path),
