@@ -374,11 +374,15 @@ PNG 有损（b 路线，2026-11-17 落地）：gifenc `quantize`（MIT）调色�
 ### 6.4 完整性校验
 
 - **内联候选**：每张优化结果（非 SVG）重新解码一次，失败 → 丢弃该结果（保持原文件）
-- **容器产物**（2026-12-01 补，此前是空的）：不做全量解码——它们正是"解码会撞 128MB 墙"才被
-  送去容器的，在 Worker 里再解一次等于把问题搬回来；改为**结构校验**：PNG = chunk 链 + 每段
-  CRC，JPEG = marker 链 + SOF/SOS/EOI（`validateContainerOutput()`，不展开像素）。截断/损坏的
-  产物被判 `decode_failed` 丢弃。GIF 例外（其结构校验要逐帧 LZW 解码，帧缓冲正是要避开的开销；
-  容器侧是 `gifsicle -O3`，输入输出同格式）；SVG 不进容器。
+- **容器产物**——**两层**校验（2026-12-01 核对后更正；早先那条记录把它写成了"容器侧空白"，
+  与代码不符）：
+  1. **容器内**（`container/server.mjs` 的 `verifyCandidate`）：严格变小 + 用 sharp 真解码一次
+     （GIF 只看头/页数，`>50MP` 退化为元数据校验以免 RAW 展开爆内存）；不合格→回原字节 +
+     `error:<原因>`。
+  2. **Worker 侧**（`validateContainerOutput()`）：容器管不到"回程被截断/连接异常"这类情形，
+     所以收到字节后再做一次不展开像素的**结构校验**：PNG = chunk 链 + 每段 CRC，
+     JPEG = marker 链 + SOF/SOS/EOI。失败判 `decode_failed` 丢弃。GIF 在 Worker 侧不再校验
+     （结构校验要逐帧 LZW 解码，帧缓冲正是要避开的开销），SVG 不进容器。
 - 与原版一致的语义：宁可少优化，不可损坏
 - P1 起就做（wasm 解码器已在包内，成本≈0）
 
