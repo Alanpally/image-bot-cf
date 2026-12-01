@@ -11,9 +11,6 @@ import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 
 import {
   COMMITS_TRUNCATION_THRESHOLD,
-  WEB_MERGE_MAX_COMMITS,
-  getWebMergeTarget,
-  isDefaultWebMerge,
   isImagePath,
   mapEventToRuns,
 } from "../src/ingress/events";
@@ -815,82 +812,8 @@ const MERGE_COMMIT = "Merge pull request #12 from acme/imgbot";
 const SQUASH_COMMIT =
   "[ImgBot] Optimize images\n\n*Total -- 300.00kb -> 240.00kb (20%)";
 
-describe("isDefaultWebMerge", () => {
-  it("merge commit（head_commit 匹配 Merge pull request …/imgbot）→ true", () => {
-    expect(
-      isDefaultWebMerge(
-        webMergePush([], { head_commit: { message: MERGE_COMMIT } }),
-      ),
-    ).toBe(true);
-  });
-
-  it("commits 里带 Merge pull request …/imgbot → true", () => {
-    expect(isDefaultWebMerge(webMergePush([MERGE_COMMIT]))).toBe(true);
-  });
-
-  it("squash 单 commit 标题即 [ImgBot] Optimize images → true", () => {
-    expect(isDefaultWebMerge(webMergePush([SQUASH_COMMIT]))).toBe(true);
-  });
-
-  it(`恰好 ${WEB_MERGE_MAX_COMMITS} 个 commit 且其中一个含标题 → true`, () => {
-    expect(
-      isDefaultWebMerge(webMergePush(["chore: bump version", SQUASH_COMMIT])),
-    ).toBe(true);
-  });
-
-  it("普通 push 3 个 commit（即使含标题）→ false", () => {
-    expect(isDefaultWebMerge(webMergePush(["a", "b", SQUASH_COMMIT]))).toBe(
-      false,
-    );
-  });
-
-  it("合并自非 imgbot 分支（feature/x）→ false", () => {
-    expect(
-      isDefaultWebMerge(
-        webMergePush([], {
-          head_commit: { message: "Merge pull request #3 from acme/feature/x" },
-        }),
-      ),
-    ).toBe(false);
-  });
-
-  it("非默认分支的 push → false", () => {
-    expect(
-      isDefaultWebMerge(
-        webMergePush([SQUASH_COMMIT], { ref: "refs/heads/feature/x" }),
-      ),
-    ).toBe(false);
-  });
-
-  it("分支删除（deleted=true）→ false", () => {
-    expect(
-      isDefaultWebMerge(
-        webMergePush([SQUASH_COMMIT], {
-          deleted: true,
-          ref: "refs/heads/imgbot",
-        }),
-      ),
-    ).toBe(false);
-  });
-
-  it("人类普通提交 → false", () => {
-    expect(isDefaultWebMerge(webMergePush(["fix: typo in readme"]))).toBe(
-      false,
-    );
-  });
-
-  it("getWebMergeTarget 提取 installation + repo；缺字段 → null", () => {
-    expect(getWebMergeTarget(webMergePush([SQUASH_COMMIT]))).toEqual({
-      installationId: 42,
-      repo: "acme/site",
-    });
-    expect(getWebMergeTarget({ ref: "refs/heads/main" })).toBeNull();
-    expect(getWebMergeTarget(null)).toBeNull();
-  });
-});
-
 // ---------------------------------------------------------------------------
-// handleWebhook：202 后 waitUntil 删 heads/imgbot
+// handleWebhook：合并不再删分支（交给下一轮 run 的分片对账）
 // ---------------------------------------------------------------------------
 
 interface FetchCall {
@@ -943,7 +866,7 @@ function envWithAppKey(env: Env): Env {
 }
 
 describe("handleWebhook 合并后清理（D18 P3）", () => {
-  it("web 合并 → 202 且 waitUntil 删除 refs/heads/imgbot", async () => {
+  it("web 合并 → 202，但不删分支、不发 GitHub 请求（交给分片对账）", async () => {
     const { env, sent } = createHarness();
     const calls = stubGithubFetch(204);
     const { ctx, tasks } = createCtx();

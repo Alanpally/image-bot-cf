@@ -72,7 +72,7 @@
 | commit 标题    | `[ImgBot] Optimize images`                                                                     | `KnownGitHubs.CommitMessageTitle`   |
 | commit 作者    | `ImgBotApp <ImgBotHelp@gmail.com>`（→ D6 换 bot 身份）                                         | `KnownGitHubs.cs`                   |
 | commit 签名    | PGP 签名 → Verified 徽章（→ §4.3 决策）                                                        | `CommitSignature.cs`                |
-| 合并检测       | web UI 的 merge / squash 且 ≤2 commits → 删 `heads/imgbot`                                     | `WebHookFunction.IsDefaultWebMerge` |
+| 合并检测       | 由**下一轮 run 的分片对账**删除「已合并 / 计划外」的 `imgbot*` 分支（D18 P3）；webhook **不再**解析 merge 事件直接删 ref（分片下 commit message 相同、squash 又拍平历史，盲删会误伤其它分片）。旧的事件式判定（原版 `IsDefaultWebMerge` 移植）2026-12-01 已删除，只留行为说明 | `WebHookFunction.IsDefaultWebMerge`（已不适用） |
 | 分支被人类改动 | `imgbot` tip 作者 ≠ bot → 中止，不覆盖                                                         | `CompressImages.cs`                 |
 | 卡死恢复       | 30 分钟定时器：有 `imgbot` 分支但无 open PR 且分支比上次 PR 新 → 重建 PR                       | `PrPoisonHandler`                   |
 | 并发保护       | 每 installation 串行（`[Singleton("{InstallationId}")]`）                                      | `OpenPrFunction/OpenPr.cs`          |
