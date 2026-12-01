@@ -506,7 +506,7 @@ CREATE TABLE settings (                  -- 仪表盘/手动覆盖项（分支�
 
 | key 模式                   | 内容                                 | 生命周期                                      |
 | -------------------------- | ------------------------------------ | --------------------------------------------- |
-| `staging/{run_id}/{path}`  | 待优化/已优化字节                    | TTL 1 天（`cleanup` 步主动删 + 生命周期兜底） |
+| `staging/{run_id}/{path}`  | 待优化/已优化字节                    | TTL 1 天（`cleanup` 步主动删 + 生命周期兜底）。**2026-12-01 核对：兜底规则此前并不存在**——桶上只有 multipart abort，`cleanup` 没跑完的对象会永久留下；已补 `staging-expire-1d`（expire 1 天，全前缀） |
 | `payloads/{delivery_id}`   | 原始 webhook payload（可选，回放用） | TTL 7 天                                      |
 | `oversize/{run_id}/{path}` | 走 Containers 的大图中转             | TTL 1 天                                      |
 
