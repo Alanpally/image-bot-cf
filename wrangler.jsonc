@@ -23,7 +23,8 @@
     // 所以这里必须把 logs 写死（2026-12-02 排查：job 建好后 50 分钟无任何批次）。
     "logs": {
       "enabled": true,
-      "head_sampling_rate": 1
+      "head_sampling_rate": 1,
+      "destinations": ["grafana-logs"]
     },
     "issues": {
       "enabled": true
@@ -33,7 +34,8 @@
     // span 名/属性名不作契约（DESIGN.md §9-R11），出问题删掉这一段即可回退。
     "traces": {
       "enabled": true,
-      "head_sampling_rate": 1
+      "head_sampling_rate": 1,
+      "destinations": ["grafana-traces"]
     }
   },
   // wrangler d1 create image-bot-db（APAC）2026-11-17

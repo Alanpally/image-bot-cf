@@ -1988,6 +1988,8 @@ export function createLog(base: Partial<LogFields>): {
 **Logpush 的两道闸（2026-12-02 实测踩穿）**：① 建 job（`dataset=workers_trace_events` + `r2://…?account-id&access-key-id&secret-access-key`）；② **Worker 侧 opt-in**——wrangler 顶层 `logpush: true`，等价于面板 Worker → Settings → Observability → Logpush → Enable，且该开关只在 job 已存在时出现。只有 ① 时现象是 `enabled: true` + `last_complete: null` + `last_error: null`（CF 根本不投递，且不报错），极易被误判成凭据或桶权限问题。
 **2026-12-02 端到端验收**：打开 ② 后首个批次 ~1 分钟落地，键形如 `logs/workers/20261202/20261202T153044Z_20261202T153118Z_<hex>.log.gz`；单行 NDJSON 含 `ScriptName=image-bot-cf`、`EventType`（`fetch` / `scheduled` / `queue` 皆有）、`Outcome`、`CPUTimeMs`、`Logs[]`。**判别健康不要看 `last_complete`**——投递成功后它仍可能长期为 `null`（实测 `last_complete` 在已落盘两种批次后依旧 null），可靠信号是 `cf r2 objects list --bucket-name image-bot-logs --prefix logs/workers/<YYYYMMDD>`。
 
+OTLP 侧的验收信号是 `cf o11y destinations get <slug>` → `configuration.jobStatus.last_complete`（2026-12-02 实测：`grafana-logs` 15:42:32Z、`grafana-traces` 15:42:37Z，`last_error` 为空）。注意同一接口里 `configuration.headers.authorization` **读取时恒为 `null`（脱敏）**，不代表没配；判错请只看 `last_error`。
+
 事实依据（2026-12-01/02 核对，见 `docs/todo.md` 的核对命令）：Workers Logs 保留上限 7 天且
 30/90/365 天档"已宣布未上线"；Grafana 免费档 14 天、内置 SMTP 与邮件 contact point、
 **Tempo 告警在 Cloud 上不可用**（所以告警只建在日志上）；Logpush `workers_trace_events`
