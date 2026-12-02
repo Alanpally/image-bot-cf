@@ -656,9 +656,11 @@ function renderOverview() {
       marker: "02",
     },
     {
-      label: "Space saved so far",
+      // 口径：**所有 run 的 before−after 累计**（"提出来的降幅"），不区分 PR 是否合并——
+      // 已关闭未合并的 PR 也计入。所以文案用 proposed，不写 "saved"。
+      label: "Size reduction proposed",
       value: formatBytes(saved),
-      note: "across all repositories",
+      note: "across all repositories and runs",
       marker: "03",
     },
   ];
@@ -796,7 +798,7 @@ function renderRepo(repo) {
   }
   lastRun.append(lastRunValue);
   const saved = node("div", "repo-metric");
-  saved.append(node("span", "metric-label", "Total saved"));
+  saved.append(node("span", "metric-label", "Proposed savings"));
   saved.append(
     node(
       "strong",
@@ -968,7 +970,7 @@ function renderStats(repo, stats) {
   [
     ["Before", formatBytes(data.totals?.bytesBefore)],
     ["After", formatBytes(data.totals?.bytesAfter)],
-    ["Saved", `${Number(data.totals?.savedKb || 0).toLocaleString()} KB`],
+    ["Proposed", `${Number(data.totals?.savedKb || 0).toLocaleString()} KB`],
     ["Runs", String(data.totals?.runs ?? 0)],
   ].forEach(([label, value]) => {
     const item = node("div", "stats-total");
