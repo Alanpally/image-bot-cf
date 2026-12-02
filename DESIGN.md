@@ -747,6 +747,15 @@ GET  /api/repos/{o}/{r}/stats           → {totals, recentRuns[], pulls[]}
    webhook 用 `.dev.vars` 里的 `GITHUB_WEBHOOK_SECRET` 现签（`repositories: []` 不产生 run）。
    真仓用 `AlanVane/org-notes`（配置只有 `x-trigger` 标记，验收后已还原）。
 
+5. ~~**wiki 通道线上零真实跑过**~~（2026-12-02 首次真跑通过）：`compressWiki: true` 触发链路
+   `主 run（skipped_nochange）→ cleanup 追加 wiki 描述符 → wiki run（isomorphic-git clone→优化→push）` 一次走通。
+   证据（`AlanVane/org-notes`）：wiki 仓 `org-notes.wiki` 由首推建立；wiki run `state=done`、
+   `images_optimized=1`；wiki 侧提交作者 `image-bot-cf[bot]`、标题 `[ImgBot] Optimize images`；
+   夹具 `sample.png` 2,885,501 → **39,106 B**（噪声 PNG + `compressionLevel:0`，oxipng −98.6%）。
+   验证后已把 `compressWiki` 去掉、夹具从 wiki 删除（`test: remove wiki verification fixture`）。
+   注：wiki 仓**没有 REST 接口**（§11-2），验证用的推送/克隆都走 isomorphic-git（Node http 客户端），
+   与 Worker 侧同一条路径。
+
 4. **installation token 缓存只在本 isolate 内有效**（2026-12-02 核对）：§4.1 的表格与正文长期写着
    「DO 内缓存并提前 5min 轮换」，实际是 `src/workflow/optimize-run.ts` 顶部的模块级 `Map`
    （`MEMORY_TOKEN_CACHE`），代码里也留着 TODO（"P2 换成 DO/KV 缓存"）。后果是**每个需要 token 的
