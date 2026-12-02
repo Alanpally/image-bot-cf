@@ -9,8 +9,21 @@
   "limits": {
     "cpu_ms": 300000
   },
+  // 可观测性（DESIGN.md §15）：logs 一直开着；issues = 错误分组（open beta 免费，
+  // 只处理开启之后的流量）。**issues 必须写在配置里**——在面板手开、配置里没有，
+  // 下一次 deploy 会把它关掉（官方文档 2026-10-12 明确警告）。
   "observability": {
-    "enabled": true
+    "enabled": true,
+    "issues": {
+      "enabled": true
+    },
+    // traces：CF 原生 Automatic Tracing（open beta，2026-11-12 文档）。不需要 destination
+    // 就能在面板 Traces 页看 trace 树；Grafana 的 destinations 等 OTLP 目的地建好后按名字补。
+    // span 名/属性名不作契约（DESIGN.md §9-R11），出问题删掉这一段即可回退。
+    "traces": {
+      "enabled": true,
+      "head_sampling_rate": 1
+    }
   },
   // wrangler d1 create image-bot-db（APAC）2026-11-17
   "d1_databases": [
