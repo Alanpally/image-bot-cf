@@ -92,7 +92,7 @@ CREATE TABLE pulls (
   pr_number       INTEGER NOT NULL,
   branch          TEXT,                  -- D11：分片分支名（imgbot / imgbot-2…），旧行可为 NULL
   head_sha        TEXT,
-  state           TEXT,                  -- open|closed|merged
+  state           TEXT,                  -- open|closed（merged 是保留值：当前没有任何写入点，见 DESIGN D23）
   opened_at       TEXT,
   closed_at       TEXT,
   PRIMARY KEY (installation_id, repo, pr_number)
