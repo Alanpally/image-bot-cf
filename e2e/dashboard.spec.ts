@@ -146,6 +146,8 @@ test.describe("dashboard with mocked API", () => {
     await expect(panel.locator(".stats-total")).toHaveCount(4);
     await expect(panel.locator(".stats-total").nth(0)).toContainText("Before");
     await expect(panel.locator(".stats-total").nth(3)).toContainText("12");
+    // 节省量口径是"提出来的降幅"（不区分是否合并），文案用 Proposed
+    await expect(panel.getByText("Proposed")).toBeVisible();
 
     const headers = panel.locator(".history-table thead th");
     await expect(headers).toHaveText([
