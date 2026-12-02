@@ -110,6 +110,8 @@ export async function pruneExpired(
     {
       // PR 元数据与 runs 同窗（PRIVACY.md）。**open 行不删**：分片对账/巡检要按它
       // 判断"这个 PR 还开着"，删了会被当成已关闭。年龄用 closed_at，缺省回退 opened_at。
+      // `merged` 当前没有写入点（见 DESIGN D23），`IN (…)` 里留着它只作前瞻兜底：
+      // 万一将来开始记 merged，这里不必再改一次。
       key: "pulls",
       sql:
         "DELETE FROM pulls WHERE state IN ('closed', 'merged') " +

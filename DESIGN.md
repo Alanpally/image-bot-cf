@@ -53,7 +53,7 @@
 | D20 | PR body 追加「未优化」披露折叠段（2026-11-29 用户决策）：本轮跳过里**异常项**（`too_large`/`out_of_memory`/`decode_failed`/`unsupported`）逐条列出（上限 50 条且渲染 ≤4k 字符 + “+N more”），`not_smaller`/波次延后/扫描截断只给一行计数；无跳过时正文字节不变。实现为 magic tag `{skipped_details}`（默认模板已含，自定义 `prBody` 想展示需自己放）。commit message 不放：`parseStats` 遇未知行整段返回 null                                                                                                                                                        | 原版只列成功项 → 维护者看不到「为什么这张没动」，大图/内存墙会被误读成产品质量问题（§14.16）                                                                             |
 | D21 | 每仓一条 **digest issue**（2026-11-29 用户决策）：把「哪些图片没能优化」写到仓库 Issues 列表（异常项逐条、`not_smaller`/延后/截断只计数；结论没变不重写、清零自动关、复发重开）。App 新增 `Issues: read & write`                                                                                                                                                                                                                                                                                                                                                     | Check Run 挂在 commit 上，休眠仓（最近没有新 commit）等于不可见（§14.17）；issue 常驻且只在我们自己发起的 run 里写，是唯一覆盖「无 PR、无新 commit」的仓库内渠道         |
 | D22 | `schedule` 覆盖所有自动触发（2026-12-01）：原版 `Schedule.ShouldOptimizeImages` 在 `CompressImages` 主流程判定，本重建最初只让每日 cron 过门，push 推图仍立刻开 PR。现改为 run 在 `load-config` 读到 `.imgbotconfig` 后判定，`trigger: manual` 绕开；门限基准沿用 D8 的 D1 运行史（排除本轮），终态 `skipped_schedule`（`runs.error = outside_schedule: <周期>`） | 文档（docs 页 “limits PRs to at most once a day/week/month”）与上游一致才算对等；判定放在 run 里是因为配置只在 `load-config` 才读得到，webhook 侧要为它多打两次 GitHub API；`skipped_schedule` 与 `skipped_disabled` 都不计入 `QUOTA_DAILY_RUNS`，否则 push 密集的仓库会用空跑吃掉当日预算 |
-| D23 | `pulls.state` 对账（2026-12-01）：`pulls` 只有两处写入——开/更新 PR 置 open、**我们自己**关 PR 置 closed；用户在 GitHub 上 merge/close 没有回写，行会永远停在 open（实测线上 31 行 open，GitHub 三仓 open PR 均为 0）。30 分钟巡检对有 open 行的仓加一次 `GET /pulls?state=open` 做差集，缺失的置 closed（D23 不区分 merged/closed：两者对展示与保留语义相同，逐个再查要多一次调用） | 仪表盘 stats 里那些 PR 看起来一直开着；且 PR #54 的保留策略只裁 `closed|merged`，这些行永远裁不掉（隐私声明写 open 的"开多久留多久"会退化成永久） |
+| D23 | `pulls.state` 对账（2026-12-01）：`pulls` 只有两处写入——开/更新 PR 置 open、**我们自己**关 PR 置 closed；用户在 GitHub 上 merge/close 没有回写，行会永远停在 open（实测线上 31 行 open，GitHub 三仓 open PR 均为 0）。30 分钟巡检对有 open 行的仓加一次 `GET /pulls?state=open` 做差集，缺失的置 closed（D23 不区分 merged/closed：两者对展示与保留语义相同，逐个再查要多一次调用）。**`merged` 至今没有任何生产者**：全仓库只有两处写入（开/更新 → `open`、我们关 → `closed`），线上 323 行全是 `closed`；保留策略保留 `IN ('closed','merged')` 只作前瞻兜底 | 仪表盘 stats 里那些 PR 看起来一直开着；且 PR #54 的保留策略只裁 `closed|merged`，这些行永远裁不掉（隐私声明写 open 的"开多久留多久"会退化成永久） |
 
 > **D17 附注（2026-11-28）**：付费档已撤下（仅剩 `Open source` 免费档）；依据与加回前置条件见 §P3「已撤下全部付费档」。
 
@@ -490,7 +490,7 @@ CREATE TABLE pulls (
   pr_number       INTEGER NOT NULL,
   branch          TEXT,                  -- D11：imgbot / imgbot-2…（旧行 NULL）
   head_sha        TEXT,
-  state           TEXT,                  -- open|closed|merged
+  state           TEXT,                  -- open|closed（merged 是保留值：当前没有任何写入点）
   opened_at       TEXT, closed_at        TEXT,
   PRIMARY KEY (installation_id, repo, pr_number)
 );
