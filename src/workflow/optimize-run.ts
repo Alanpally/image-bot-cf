@@ -453,7 +453,7 @@ async function saveReportState(
   repo: string,
   state: {
     number: number | null;
-    state: "open" | "closed";
+    state: "open" | "closed" | "disabled";
     fingerprint: string | null;
   },
 ): Promise<void> {
@@ -2677,7 +2677,8 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
               .first<ReportStateRow>();
             const issueState =
               row?.report_issue_state === "open" ||
-              row?.report_issue_state === "closed"
+              row?.report_issue_state === "closed" ||
+              row?.report_issue_state === "disabled"
                 ? row.report_issue_state
                 : null;
             const action = decideReportAction({
@@ -2779,6 +2780,29 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
             }
             await create();
           } catch (err) {
+            // 410 = 该仓关了 Issues（GitHub 对 /issues 的固定答复）。记成 disabled，
+            // 之后同一份异常项集合不再重试，只在集合变化时再来一次（见 report.ts）。
+            if (err instanceof GithubApiError && err.status === 410) {
+              const saved = hasExceptionalSkips(skipSummary)
+                ? await sha256Hex(
+                    new TextEncoder().encode(
+                      buildReportFingerprint(skipSummary),
+                    ),
+                  )
+                : null;
+              await saveReportState(env, installationId, params.repo, {
+                number: null,
+                state: "disabled",
+                fingerprint: saved,
+              }).catch(() => {
+                /* 记账失败不该影响 run */
+              });
+              console.warn(
+                `[OptimizeRun] ${params.repo}: issues are disabled on this ` +
+                  "repository (410); digest issue marked disabled",
+              );
+              return;
+            }
             console.warn(
               `[OptimizeRun] ${params.repo}: skip report failed (non-fatal)`,
               err,

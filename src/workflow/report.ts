@@ -55,8 +55,14 @@ export type ReportAction = "none" | "create" | "update" | "close";
 export interface ReportState {
   /** D1 `repos.report_issue_number`；null = 还没有 issue。 */
   issueNumber: number | null;
-  /** D1 `repos.report_issue_state`；null = 未知（老库/编号失效）。 */
-  issueState: "open" | "closed" | null;
+  /**
+   * D1 `repos.report_issue_state`；null = 未知（老库/编号失效）。
+   *
+   * `disabled` = 该仓关了 Issues（GitHub 对 `/issues` 返回 410）：写过一次就不再重试，
+   * 直到异常项集合变化（指纹变了）才试着重开路径 —— 维护者重新启用 Issues 后，
+   * 下一次跳过集合变化就会自动恢复。
+   */
+  issueState: "open" | "closed" | "disabled" | null;
   /** D1 `repos.report_fingerprint`（上一次写入的指纹）。 */
   lastFingerprint: string | null;
   /** 本轮指纹（`hasExceptional` 为 false 时可为空串）。 */
@@ -73,9 +79,18 @@ export interface ReportState {
  */
 export function decideReportAction(state: ReportState): ReportAction {
   if (!state.hasExceptional) {
+    // 没异常项：除了"还开着要关"，其余一律不发请求（`disabled` 更没有东西可关）。
+    if (state.issueState === "disabled") return "none";
     return state.issueNumber !== null && state.issueState !== "closed"
       ? "close"
       : "none";
+  }
+  // Issues 被关掉过的仓库：只有异常项集合**变了**才再试一次（同一份结论不再撞 410）。
+  if (state.issueState === "disabled") {
+    return state.lastFingerprint !== null &&
+      state.lastFingerprint === state.fingerprint
+      ? "none"
+      : "create";
   }
   if (state.issueNumber === null) return "create";
   if (state.issueState === "closed") return "update";

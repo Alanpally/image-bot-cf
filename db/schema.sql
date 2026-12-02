@@ -17,7 +17,7 @@ CREATE TABLE repos (
   last_run_at          TEXT,
   -- D21：每仓一条 digest issue 的指针（"哪些图片没能优化"）
   report_issue_number  INTEGER,
-  report_issue_state   TEXT,             -- open | closed
+  report_issue_state   TEXT,             -- open | closed | disabled（仓库关了 Issues）
   report_fingerprint   TEXT,             -- 上次写入的异常项指纹（结论没变就不重写）
   PRIMARY KEY (installation_id, name)
 );

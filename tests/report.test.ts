@@ -96,7 +96,7 @@ describe("buildReportFingerprint（只覆盖异常集合）", () => {
 describe("decideReportAction（状态机）", () => {
   const state = (patch: Partial<Parameters<typeof decideReportAction>[0]>) => ({
     issueNumber: null as number | null,
-    issueState: null as "open" | "closed" | null,
+    issueState: null as "open" | "closed" | "disabled" | null,
     lastFingerprint: null as string | null,
     fingerprint: "fp",
     hasExceptional: true,
@@ -139,6 +139,29 @@ describe("decideReportAction（状态机）", () => {
     ).toBe("close");
     expect(
       decideReportAction(state({ hasExceptional: false, fingerprint: "" })),
+    ).toBe("none");
+  });
+
+  // 2026-12-01：仓库关了 Issues 时 GitHub 对 /issues 返回 410。记成 disabled 后
+  // 同一份异常项集合不再重试；集合变了（指纹变化）才再试一次，维护者重开 Issues 即自动恢复。
+  it("disabled + 同一份指纹 → none（不再撞 410）", () => {
+    expect(
+      decideReportAction(
+        state({ issueState: "disabled", lastFingerprint: "fp" }),
+      ),
+    ).toBe("none");
+    expect(
+      decideReportAction(
+        state({ issueState: "disabled", lastFingerprint: "other" }),
+      ),
+    ).toBe("create");
+  });
+
+  it("disabled + 没有异常项 → none（没东西可关，也不发请求）", () => {
+    expect(
+      decideReportAction(
+        state({ issueState: "disabled", hasExceptional: false, fingerprint: "" }),
+      ),
     ).toBe("none");
   });
 
