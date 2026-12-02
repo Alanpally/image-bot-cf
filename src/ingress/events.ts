@@ -4,10 +4,10 @@
  * 纯函数、零 IO：只读 payload，产出描述符；绝不携带图片字节（128KB 消息上限）。
  * `delivery_id` 由 ingress 层补充（本函数签名不含投递信封，保持可单测）。
  *
- * 同时提供「web 合并 imgbot → 删分支」的纯判定（§2.1，原版
- * `WebHookFunction.IsDefaultWebMerge`）；副作用在 `./webhook.ts`。
+ * 合并后的分支清理**不在这里**：webhook 不再解析 merge 事件直接删 ref（D18 P3 之前会，
+ * 分片下 commit message 一样、squash 又拍平历史，盲删会误伤其它分片的 PR），改由下一轮 run
+ * 的分片对账完成。
  */
-import { COMMIT_MESSAGE_TITLE } from "../ux/templates";
 import type { RunDescriptor } from "../types";
 
 /** §1.1 支持的图片扩展名（大小写不敏感）。 */
@@ -164,87 +164,7 @@ function mapPushEvent(body: Record<string, unknown>): RunDescriptor[] {
   return [desc];
 }
 
-// ---------------------------------------------------------------------------
-// 合并删分支判定（§2.1，原版 `IsDefaultWebMerge`）
-// ---------------------------------------------------------------------------
 
-/** commit 列表里是否出现 ImgBot 的标题行（squash 后剩下的那个 commit）。 */
-export function isImgbotCommitMessage(message: string): boolean {
-  return message.includes(COMMIT_MESSAGE_TITLE);
-}
-
-/** §2.1：web 合并只认 ≤2 个 commit（merge commit 或 squash 单 commit）。 */
-export const WEB_MERGE_MAX_COMMITS = 2;
-
-/** GitHub web 合并 commit 的标题格式；`\S+` 是 head owner。 */
-const WEB_MERGE_PATTERN = new RegExp(
-  `Merge pull request #\\d+ from \\S+/${IMBOT_BRANCH}`,
-);
-
-/**
- * 合并判定核心：`commits.length <= 2` 且满足任一：
- * - 任一 commit message 含 `[ImgBot] Optimize images`（merge / squash 都覆盖）；
- * - `head_commit.message` 匹配 `Merge pull request #<n> from <owner>/imgbot`。
- *
- * 参数放宽到 `string | {message}`：测试向量可读，调用方也不必先窄化。
- */
-export function isImgbotWebMerge(
-  commits: readonly (string | { message?: string | null })[],
-  headCommitMessage: string | null = null,
-): boolean {
-  if (commits.length > WEB_MERGE_MAX_COMMITS) return false;
-
-  const messages: string[] = [];
-  for (const commit of commits) {
-    const message =
-      typeof commit === "string" ? commit : (commit?.message ?? "");
-    if (message) messages.push(message);
-  }
-
-  if (messages.some(isImgbotCommitMessage)) return true;
-  return (
-    headCommitMessage !== null && WEB_MERGE_PATTERN.test(headCommitMessage)
-  );
-}
-
-/**
- * 从原始 push payload 判定「默认分支上的 imgbot web 合并」。
- * 只认 `refs/heads/{repository.default_branch}`；删分支/非默认分支一律 false。
- */
-export function isDefaultWebMerge(payload: unknown): boolean {
-  const body = asRecord(payload);
-  if (!body) return false;
-  if (body.deleted === true) return false;
-
-  const repository = asRecord(body.repository);
-  const defaultBranch = asString(repository?.default_branch);
-  if (!defaultBranch) return false;
-  if (asString(body.ref) !== `${REFS_HEADS}${defaultBranch}`) return false;
-
-  const commits = asArray(body.commits)
-    .map((item) => asRecord(item))
-    .filter((item): item is Record<string, unknown> => item !== null)
-    .map((item) => asString(item.message) ?? "");
-
-  const headMessage = asString(asRecord(body.head_commit)?.message);
-  return isImgbotWebMerge(commits, headMessage);
-}
-
-/** 合并删分支的副作用目标（`owner/name` + installation）。 */
-export interface WebMergeTarget {
-  installationId: number;
-  repo: string;
-}
-
-/** 从 push payload 提取删 ref 的目标；字段不全时返回 null。 */
-export function getWebMergeTarget(payload: unknown): WebMergeTarget | null {
-  const body = asRecord(payload);
-  if (!body) return null;
-  const installationId = asNumber(asRecord(body.installation)?.id);
-  const repo = asString(asRecord(body.repository)?.full_name);
-  if (installationId === null || !repo) return null;
-  return { installationId, repo };
-}
 
 // ---------------------------------------------------------------------------
 // payload 窄化helpers（payload 是完全不可信的外部 JSON）

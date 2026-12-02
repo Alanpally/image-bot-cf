@@ -15,7 +15,7 @@ Optimized images mean smaller files without sacrificing quality. Lossless compre
 - Opens `[ImgBot] Optimize images` pull requests — `imgbot`, `imgbot-2`, … — splitting a run that exceeds `maxFilesPerPr` files; repeated runs update the open ones in place
 - Honors `.imgbotconfig`: `ignoredFiles`, `minKBReduced`, `aggressiveCompression`, `compressWiki`, `schedule`, `maxFilesPerPr`, `prTitle`, `prBody` (with `{optimization_ratio}` / `{optimization_details}` magic tags)
 - Optimizes `<repo>.wiki` alongside the repo when `compressWiki: true`
-- Deletes a shard branch once its PR is merged, and closes/deletes shards that no longer carry content (no leftover branches, no duplicate PRs); aborts politely if a human pushes to one of those branches
+- Deletes a shard branch on its next run once the PR is merged, and closes/deletes shards that no longer carry content (no leftover branches, no duplicate PRs); aborts politely if a human pushes to one of those branches
 - Dashboard (GitHub OAuth) for repo toggles, default-branch override, manual "Request new optimization", and per-repo stats
 - Tells you what it could **not** optimize: a folded "Not optimized" section in every PR body, plus one per-repository issue (`ImageBot report: images that could not be optimized`) that updates only when the list changes and closes itself once everything can be optimized
 
