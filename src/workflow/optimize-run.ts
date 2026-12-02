@@ -1383,8 +1383,10 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
           const imageEntries = tree.filter((entry) =>
             IMAGE_PATH_PATTERN.test(entry.path),
           );
-          // 截断必须在仪表盘可见（`runs.error` 是唯一展示位），但**不让 run 失败**：
-          // 截断只缩小本轮覆盖范围，不是错误；下一轮（或配置缩窄后）自然补上。
+          // 截断必须在仪表盘可见（`runs.error` 是唯一展示位），但**不让 run 失败**。
+          // ⚠️ 窗口是**固定的树序前 MAX_SCAN_ENTRIES 张**：超出的尾部**不会**在后续轮次自动补上
+          //（2026-12-02 核对后更正旧注释的"下一轮自然补上"）。只有 ignoredFiles 缩窄、前面文件
+          // 消失，或将来做 P2 分页，尾部才会被覆盖。
           const scanNotes: string[] = [];
           const beyondScanCap = Math.max(
             0,
@@ -2646,7 +2648,8 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
           return { prNumber };
         });
 
-        // §5.1：PR 开启后停在 pr_open；merged_cleanup → done 由合并 webhook / cron 推进。
+        // §5.1：PR 开启后 run 就停在 `pr_open` —— 合并本身**不推进**任何 run 状态
+        //（没有 `merged_cleanup` 这个终态：分支/PR 记录由下一轮 run 的分片对账回收，D18 P3/D23）。
         terminalState = "pr_open";
       } else {
         terminalState =

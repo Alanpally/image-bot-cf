@@ -59,6 +59,9 @@ Place it at the repository root (all fields optional):
 - `aggressiveCompression`: switch JPEG/PNG/GIF to lossy variants
 - `maxFilesPerPr`: images per pull request (default **200**, clamped to 50–500). A 450-image run with the default opens three PRs (200 / 200 / 50); they can be merged in any order, one at a time
 - `prTitle` / `prBody`: replace the PR title and body wholesale; `{optimization_ratio}`, `{optimization_details}` and `{skipped_details}` still expand at runtime — free on every plan. `{skipped_details}` is the "not optimized" block: it is already placed in the built-in body, and a custom body shows it only if you include the tag
+- A single run scans at most **2,000 images** (tree order). On a larger repository the rest is recorded as
+   `scan_truncated` in the run and is **not** picked up by later runs — narrow `ignoredFiles` or split the repo
+   if you need full coverage
 - Limits per PR: `maxFilesPerPr` images **and** 20 MB of source bytes (every optimized file is strictly smaller than its original, so this bounds the payload to the same 20 MB that GitHub-signed commits allow). One run opens at most 20 PRs; anything beyond that is **deferred to a later run** rather than squeezed into oversized PRs. Each shard only reports its own files (`*Total` is that shard's total). Every commit is GitHub-signed: PRs stay under 20 MB of optimized bytes (GitHub's own hard limit is a 45 MB request payload). An image that would still exceed 20 MB after optimization is **not delivered** — it is skipped and listed in the PR's "Not optimized" section (it is rare, and unsigned commits are not worth a second delivery path). A file that cannot fit in a single PR even alone is reported through `skipped_payload` with the numbers (narrow it with `ignoredFiles` or raise `minKBReduced`)
 
 ## Migrating from Imgbot

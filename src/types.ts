@@ -59,7 +59,6 @@ export type RunState =
   | "optimizing"
   | "committing"
   | "pr_open"
-  | "merged_cleanup"
   | "done"
   | "skipped_threshold"
   | "skipped_nochange"

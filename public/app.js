@@ -237,7 +237,7 @@ function formatState(value) {
 
 function stateClass(value) {
   const normalized = String(value || "").toLowerCase();
-  if (["done", "pr_open", "merged_cleanup", "merged"].includes(normalized))
+  if (["done", "pr_open", "merged"].includes(normalized))
     return "positive";
   if (normalized.startsWith("skipped")) return "neutral";
   if (normalized === "failed" || normalized === "aborted_by_human")
