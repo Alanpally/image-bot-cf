@@ -100,6 +100,7 @@ Note: a Workflow instance pins the code version at creation — right after a de
 
 - [DESIGN.md](DESIGN.md) — full design spec, original-behavior contract, risk register (中文)
 - [AGENTS.md](AGENTS.md) — agent/dev guide and hard-won gotchas (中文)
+- [docs/todo.md](docs/todo.md) — open tasks, known limits and the decisions not to act (with the date of the last check)
 - [LICENSES.md](LICENSES.md) — third-party component licenses
 - `bench/RESULTS.md` — compression benchmark vs the original toolchain
 
