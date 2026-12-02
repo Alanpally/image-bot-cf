@@ -222,7 +222,7 @@ Containers(beta): sharp/image_optim 处理解码峰值 >96MB（8-bit ≈8MP）/�
 | `WebHookFunction`                            | Worker `ingress`                                      | 128MB 内存；GitHub 要求 ~10s 内应答         |
 | `RouterFunction` + 6 队列                    | Queue `router` + **Workflow**                         | 消息 128KB（只传描述符）；步进重试/状态持久 |
 | `CompressImagesFunction`（600s/图、750s/仓） | Workflow 步 `optimize-batch`，`limits.cpu_ms: 300000` | 5min CPU/步，**墙钟不限**（强于原版）       |
-| `InstallationTokenProvider`                  | WebCrypto RS256 + DO/KV token 缓存                    | token TTL 1h，提前 5min 轮换                |
+| `InstallationTokenProvider`                  | WebCrypto RS256 + **isolate 内存** token 缓存（DO/KV 版**未实现**，见 §13.7-4） | token TTL 1h，提前 5min 轮换                |
 | LibGit2Sharp clone/commit/push               | Git Data API（§4.2）                                  | 内容写入二级限速 80/min、500/hr             |
 | `[Singleton(installationId)]`                | Durable Object `repo:{installation}/{repo}`           | 单线程天然串行                              |
 | Azure Tables ×4                              | D1                                                    | 10GB/库；查询/次 1,000                      |
@@ -240,7 +240,7 @@ Containers(beta): sharp/image_optim 处理解码峰值 >96MB（8-bit ≈8MP）/�
 
 1. **App JWT（RS256）**：`crypto.subtle.importKey("pkcs8", der, {name:"RSASSA-PKCS1-v1_5", hash:"SHA-256"}, …)` → sign → base64url。claims：`iat=now-60`、`exp=now+600`、`iss=appId`。PEM 解析注意 `\n` 转义还原。GitHub 后台下载的 PEM 是 PKCS#1（`BEGIN RSA PRIVATE KEY`），`pemToPkcs8Der` 自动包成 PKCS#8；加密 PEM 明确不支持。
    - 或直接用 `universal-github-app-jwt` v2 / `@octokit/auth-app`（已验证可在 workerd 运行；token cache 传 DO/KV 实现）。
-2. **installation token**：`POST /app/installations/{id}/access_tokens`，TTL 1h；DO 内缓存并提前 5min 轮换。不落盘持久化。
+2. **installation token**：`POST /app/installations/{id}/access_tokens`，TTL 1h；提前 5min 轮换。**当前实现是 Workflow isolate 内的内存 `Map`（`MEMORY_TOKEN_CACHE`）**——同一 isolate 复用了就省一次，换 isolate 就得重取；原设计的「DO 内缓存」**尚未实现**（代码里留着 TODO，见 §13.7-4）。不落盘持久化。
 3. **webhook HMAC**：对**原始字节**做 `HMAC-SHA256`（先 `arrayBuffer()` 再 parse，重序列化会毁摘要），`crypto.subtle.verify`；失败 401。
 4. **去重**：`x-github-delivery` 入 `deliveries` 表（唯一索引），重复投递直接 202 丢弃。
 
@@ -746,6 +746,15 @@ GET  /api/repos/{o}/{r}/stats           → {totals, recentRuns[], pulls[]}
    证据取法：`wrangler d1 execute image-bot-db --remote --command "…"`（`runs` / `pulls` / `installations`），
    webhook 用 `.dev.vars` 里的 `GITHUB_WEBHOOK_SECRET` 现签（`repositories: []` 不产生 run）。
    真仓用 `AlanVane/org-notes`（配置只有 `x-trigger` 标记，验收后已还原）。
+
+4. **installation token 缓存只在本 isolate 内有效**（2026-12-02 核对）：§4.1 的表格与正文长期写着
+   「DO 内缓存并提前 5min 轮换」，实际是 `src/workflow/optimize-run.ts` 顶部的模块级 `Map`
+   （`MEMORY_TOKEN_CACHE`），代码里也留着 TODO（"P2 换成 DO/KV 缓存"）。后果是**每个需要 token 的
+   步骤都可能重新 POST 一次 `/app/installations/{id}/access_tokens`**：同一 run 的 10–70 个步骤里，
+   只有落在同一 isolate 的那部分能复用。不影响正确性（token TTL 1h、提前 5min 轮换的语义由缓存
+   实现执行），影响的是调用数与延迟——巨仓一轮可能多出几十次 token 换取。
+   **要真做**：新增一个按 `installation_id` 分片的 DO（或把缓存放 `RepoLock` 同一 DO 的 storage），
+   接上已存在的 `InstallationTokenCache` 接口即可；需要一次 `migrations` 增量。暂不做。
 
 ---
 
