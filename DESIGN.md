@@ -2028,7 +2028,7 @@ Grafana 承担。
 
 | 阶段 | 内容                                                                 | DoD                                                                     |
 | ---- | -------------------------------------------------------------------- | ----------------------------------------------------------------------- |
-| P0   | 只配置：`traces.enabled`、OTLP destination、Logpush job、R2 生命周期 | 面板能看到容器日志与 trace 树；R2 有当日对象；**不做任何代码改动**      |
+| P0   | 只配置：`traces.enabled`、OTLP destination、Logpush job、R2 生命周期 | **已完成（2026-12-02）**：R2 出现当日 NDJSON 批次、`grafana-logs`/`grafana-traces` 的 `jobStatus.last_complete` 均有值。额外踩穿两道闸：`logpush: true` 必须写在 Worker 配置里，只建 job 不投递（§15.4） |
 | P1   | `src/log.ts` + 68 处收口 + `x-run-id` + PR 隐藏标记                  | `npm run typecheck && npm test` 零错；真 run 后按 `run_id` 能捞出全链路 |
 | P2   | `run_events` DDL + 裁决写入 + `/ops` + prune                         | `curl /ops/run/<id>` 返回完整时间线；90 天 prune 有单测                 |
 | P3   | cron 自检事件 + 两条 Grafana 规则 + 开 CF Issues                     | 手工注入一条 `health.stuck_run` 能收到邮件                              |
