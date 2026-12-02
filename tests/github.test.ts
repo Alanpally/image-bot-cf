@@ -4,7 +4,7 @@
  * 全部使用 Node 自带 WebCrypto + `node:crypto` 交叉验证，不引新依赖。
  */
 
-import { beforeAll, describe, expect, it } from "vitest";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { createHmac } from "node:crypto";
 
 import {
@@ -579,6 +579,64 @@ describe("auth / getInstallationToken", () => {
 
     expect(second).toEqual(first);
     expect(calls).toHaveLength(1);
+  });
+
+  // 2026-12-02：cache-miss 是"要不要上 DO/KV 缓存"的唯一硬指标，必须可观测且不带 token。
+  describe("观测日志（cache miss）", () => {
+    const expiresAt = new Date(NOW_MS + 3600_000).toISOString();
+
+    const run = async (cache?: InstallationTokenCache) => {
+      const { impl } = createFetchMock(() =>
+        jsonResponse({ token: "ghs_x", expires_at: expiresAt }),
+      );
+      return getInstallationToken({
+        installationId: 987,
+        appId: "123456",
+        privateKeyPem: testKey.privatePem,
+        fetchImpl: impl,
+        ...(cache ? { cache } : {}),
+        nowMs: NOW_MS,
+      });
+    };
+
+    afterEach(() => {
+      vi.restoreAllMocks();
+    });
+
+    it("无缓存实现 / 冷缓存 / 临期 各记一行，且不含 token 值", async () => {
+      const log = vi.spyOn(console, "log").mockImplementation(() => {});
+
+      await run(); // 没有 cache
+      await run(memoryCache()); // cold
+
+      const cache = memoryCache();
+      cache.store.set(
+        cacheKey,
+        JSON.stringify({
+          token: "ghs_old",
+          expiresAt: new Date(NOW_MS + 200_000).toISOString(),
+        }),
+      );
+      await run(cache); // expiring
+
+      const lines = log.mock.calls.map((call) => String(call[0]));
+      expect(lines).toEqual([
+        "auth: installation token fetch (cache no-cache) installation=987",
+        "auth: installation token fetch (cache cold) installation=987",
+        "auth: installation token fetch (cache expiring) installation=987",
+      ]);
+      // 日志绝不带 token 明文
+      expect(lines.join("\n")).not.toContain("ghs_");
+    });
+
+    it("缓存命中时不打日志（稳态零噪音）", async () => {
+      const log = vi.spyOn(console, "log").mockImplementation(() => {});
+      const cache = memoryCache();
+      await run(cache); // 第一次：cold，会记一行
+      log.mockClear();
+      await run(cache); // 第二次：命中
+      expect(log).not.toHaveBeenCalled();
+    });
   });
 
   it("剩余寿命不足 300s 时提前轮换", async () => {

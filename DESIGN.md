@@ -755,6 +755,10 @@ GET  /api/repos/{o}/{r}/stats           → {totals, recentRuns[], pulls[]}
    实现执行），影响的是调用数与延迟——巨仓一轮可能多出几十次 token 换取。
    **要真做**：新增一个按 `installation_id` 分片的 DO（或把缓存放 `RepoLock` 同一 DO 的 storage），
    接上已存在的 `InstallationTokenCache` 接口即可；需要一次 `migrations` 增量。暂不做。
+   **观测（2026-12-02 已加）**：`getInstallationToken` 在缓存未命中时打一行
+   `auth: installation token fetch (cache no-cache|cold|expiring) installation=<id>`（不含 token）。
+   用 Workers Logs 统计「每个 run 的这行数量」即是切换信号：稳态若接近每步一行，说明 isolate 复用率低；
+   再叠加 GitHub 侧的 App 级 403，就是做 P2 的时点。
 
 ---
 
