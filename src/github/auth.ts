@@ -232,6 +232,11 @@ export async function getInstallationToken(
   const nowMs = opts.nowMs ?? Date.now();
   const cacheKey = installationTokenCacheKey(opts.installationId);
 
+  // 缓存未命中/临期时的**观测点**（2026-12-02）：缓存实现目前是 isolate 内内存
+  // （见 DESIGN §13.7-4），跨 isolate 的步骤会各取一次。这行日志让「一轮到底取了多少次
+  // token」可观测 —— 频次是决定要不要上 DO/KV 版缓存的唯一硬指标。
+  // 只记录安装 id 与原因，绝不记录 token 本身。
+  let fetchReason: "no-cache" | "cold" | "expiring" = "no-cache";
   if (opts.cache) {
     const cached = await opts.cache.get(cacheKey);
     const parsed = parseCachedToken(cached);
@@ -243,8 +248,14 @@ export async function getInstallationToken(
       ) {
         return parsed;
       }
+      fetchReason = "expiring";
+    } else {
+      fetchReason = "cold";
     }
   }
+  console.log(
+    `auth: installation token fetch (cache ${fetchReason}) installation=${opts.installationId}`,
+  );
 
   const jwt = await generateAppJwt(opts.appId, opts.privateKeyPem, nowMs);
   const apiBase = (opts.apiBase ?? GITHUB_API_BASE).replace(/\/+$/, "");
