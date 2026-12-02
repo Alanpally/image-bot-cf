@@ -136,6 +136,14 @@
                 fit in one run is delivered by the next one, so a huge image
                 repository arrives in waves instead of failing.
               </p>
+              <p class="docs-note">
+                A single run looks at the first 2,000 images in tree order. On a
+                repository larger than that, the remainder is reported in the
+                run's error field as <code>scan_truncated</code> and — unlike the
+                per-PR backlog — it is <em>not</em> picked up automatically later.
+                Narrow <code>ignoredFiles</code> (or split the repository) if you
+                need full coverage.
+              </p>
             </section>
 
             <section
