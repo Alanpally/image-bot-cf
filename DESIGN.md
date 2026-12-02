@@ -760,6 +760,13 @@ GET  /api/repos/{o}/{r}/stats           → {totals, recentRuns[], pulls[]}
    用 Workers Logs 统计「每个 run 的这行数量」即是切换信号：稳态若接近每步一行，说明 isolate 复用率低；
    再叠加 GitHub 侧的 App 级 403，就是做 P2 的时点。
 
+   **同日实测（`AlanVane/pictures`，用 `ignoredFiles` 只放开 `wallpaper/`：37 张 / 57MB，
+   9 个 `optimize-batch-*` + 3 个 `commit-shard-*` + init/load/scan/open-pr/report/cleanup ≈ 17 步）**：
+   `wrangler tail` 全程只有 **1 行** `cache cold`，其余步骤全部命中 —— 同一 run 的步骤确实落在同一 isolate。
+   于是 P2 的收益只剩**跨 run 复用**（1 次/run → 1 次/小时/installation）：50 run/天时约省 26 次调用/天，
+   相对 App 级预算可忽略。**结论：P2 在当前架构下不值得做**；除非将来观测到"一个 run 出现多行"，
+   那说明步骤开始跨 isolate，才重新评估。
+
 ---
 
 ## 14. 巨仓分批 PR：方案决策（2026-11-28）
