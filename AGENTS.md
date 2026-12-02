@@ -37,6 +37,17 @@ node scripts/chaos-webhook.mjs   # CHAOS_REPO / CHAOS_INSTALLATION_ID 可覆盖�
 | 步级输出（跳过原因/优化明细） | `wrangler workflows instances describe optimize-run <run_id>`（JSON 为转义串，grep 用 `reason[^,}]*` 之类宽容模式）                                 |
 | 文案/徽章                     | PR body 与 commit 的 `verification` 字段（REST 提交无徽章属正常——见 §4.3，徽章走 GraphQL 通道）                                                     |
 
+**清理仪式（2026-12-02 踩过，代价是 20 个 PR）**
+
+- **恢复被 scoped 的 `.imgbotconfig` 的那次 push 本身会触发一次 run**。如果当时缓存已被清空、
+  配置又恢复成全量范围，就会跑全仓、开一堆 PR（实测 `pictures` 一口气开了 #487–506 共 20 个）。
+  正确顺序：**先把 `repos.enabled = 0`**（或先还原 `image_cache`）→ 再推恢复提交 → 最后按需重新启用。
+- 收尾别只删分支：`pulls` 里对应的行也要一起收（`UPDATE pulls SET state='closed' … WHERE state='open'`），
+  否则要等下一轮 30 分钟巡检才对齐；`image_cache` 里为该仓新写入的行也要删。
+- 用 `ignoredFiles` 缩范围时，**缩的是"扫什么"，不是"跑不跑"**：任何 push 都会产出一个完整 run。
+- 仓库已开启 **Automatically delete head branches**（2026-12-02）：合并 PR 后不再积累 `imgbot*`/feature 分支；
+  之前积下的 36 条已清空。
+
 ## 硬护栏
 
 - **git**：提交走 `feat/*` 分支（main 禁直提）；推送禁 master/main——wiki 仓初始化例外，由用户手动执行。
