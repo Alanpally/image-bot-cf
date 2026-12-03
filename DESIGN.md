@@ -1975,9 +1975,11 @@ export function createLog(base: Partial<LogFields>): {
 契约拒绝/走容器通道）。成功优化的图只进 `runs.images_optimized` 聚合，不落行。
 按 50 run/天估 ≈ 750 行/天，90 天 ≈ 6.8 万行——D1 无压力。
 
-**写入纪律**：同一 phase 的多条事件用 `env.DB.batch()` 一次写；**任何写入失败都不得中断 run**，
-降级为只发日志并 `level=warn`。保留期 `RETENTION_DAYS.runEvents = 90`，复用 `*/30`/`0 3` 的
-`pruneExpired`（`src/maintenance.ts`）。
+**写入纪律（2026-12-03 定案）**：`src/events.ts` 的 `createEventRecorder` 缓冲行、**每个 phase 结束 flush 一次**
+（`runPhase` 的 `finally`），每批 `env.DB.batch()` 分块 ≤50 条；**任何写入失败都不得中断 run**——只 `log.warn
+({ event: "events.persist_failed" })` 并丢弃这批。图级 `decision` 每 run 封顶 **500 行**，超出只累加计数，
+flush 时补一条 `decision_omitted`（`payload: {count}`）。保留期 `RETENTION_DAYS.runEvents = 90`，复用
+`*/30`/`0 3` 的 `pruneExpired`（`src/maintenance.ts`）。
 
 ### 15.4 三个落点与保留
 
