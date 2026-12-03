@@ -2007,18 +2007,18 @@ export function createLog(base: Partial<LogFields>): {
 | `pr_limit` | 不进 PR 传参 | 只计数（延后，下轮再处理） |
 | `container_channel` | 不进 PR 传参 | 不披露（执行路径，不是结论） |
 
-**两个稀有码的实测边界（2026-12-03）**
+**两个稀有码的实测边界（2026-12-03，含同日修正）**
 
 - `unsupported` 在正常管道**理论上不可达**：扫描期只放行 `png/jpe?g/gif/svg`，而
   `detectFormat()` 对这四个扩展名全部有映射。它保留为防御代码（例如将来放宽扫描正则）。
-- `decode_failed` 依赖 codec 抛错或候选校验失败。完全无效的输入**不一定**进这个码：
-  实测 2048 字节垃圾字节流 + `.jpg`，机制是 `stripMetadata()` 原样返回、`reoptimizeHuffman()`
-  返回 null，于是**唯一候选就是输入本身**，`candidate.length < originalSize` 不成立 →
-  落到 `not_smaller`。后果不只是措辞不准：`not_smaller` 不在 D20 的披露清单里，
-  所以损坏的资源既不会被维护者看到，又会被写进负向缓存、永不重试——这是个**诊断盲点**。
-  判定信号其实已有：`readDeclaredHeader()` 对这类输入返回 null，可作为"无法解析"的代理。
-  但该解析器只覆盖 png/jpeg/gif，若把它直接当成解码判据，可能把"解析器不认识的合法图"
-  误判成 `decode_failed` 而不再优化——所以目前**不改判据**，只记录该盲点。
+- `decode_failed` **曾经被 `not_smaller` 吞掉**：完全无效的输入不会让 codec 抛错——`stripMetadata()`
+  原样返回、`reoptimizeHuffman()` 返回 null，唯一候选就是输入本身，于是记成 `not_smaller`
+  （"已经最优"）。后果不只是措辞：`not_smaller` 不在 D20 披露清单里，损坏资源既不被维护者看到，
+  又被写进负向缓存、永不重试。
+  **已修**：`optimizeImage` 在"无更小候选"时追加判据——`format !== "svg"` 且
+  `readDeclaredHeader()` 返回 null（png/jpeg/gif 的标准头都解析不出）→ 记 `decode_failed`，
+  于是进 D20 披露。**行为不变**（两种都跳过），只改标签与披露口径。
+  仍不覆盖的情况：解析器认得头、但解码器解不动的文件（这类还是 `not_smaller`）。
 
 新增码时做三件事：在 `src/log.ts` 的枚举注释登记；判断它属于 `SkipReason`、`DeliverySkipReason`
 还是两者都不进；在上表补一行。

@@ -207,6 +207,16 @@ describe("JPEG（P1 无损 = 段剥离）", () => {
     expect(outcome.originalSize).toBe(original.length);
   });
 
+  it("无法解析的 JPEG 字节 → decode_failed（不是 not_smaller）", async () => {
+    // 2048 字节垃圾：JPEG 头解析不出宽高，codec 也没有更小的候选。
+    // 以前会被记成 not_smaller（"已经最优"），现在按"无法解析"记 decode_failed。
+    const garbage = new Uint8Array(2048).map((_, i) => (i * 37) % 251);
+    const outcome = await optimizeImage("bad.jpg", garbage, { codecs });
+
+    expect(outcome.skipped).toBe("decode_failed");
+    expect(outcome.optimized).toBeNull();
+  });
+
   it("EOI 之后的尾随杂字节被丢弃", async () => {
     const original = fixtureBytes("photo.jpg");
     const noisy = concatParts(original, new Uint8Array(1024).fill(0x41));
