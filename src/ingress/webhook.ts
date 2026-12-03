@@ -99,6 +99,12 @@ export async function handleWebhook(
         deliveryId ? { ...desc, delivery_id: deliveryId } : desc,
         { contentType: "json" },
       );
+      log.info({
+        event: "ingress.queued",
+        run_id: desc.run_id,
+        repo: desc.repo,
+        trigger: desc.trigger,
+      });
     }
 
     // ④′ 去重落账（唯一主键 + INSERT OR IGNORE；并发同投递仅一行生效）

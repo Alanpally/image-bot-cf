@@ -92,8 +92,7 @@ function writeRecord(level: LogLevel, record: Record<string, unknown>): void {
 /**
  * 绑定上下文（`run_id` / `repo`）后返回 logger；不带上下文就直接 `createLog()`。
  * 调用点可以在单条日志里覆盖任何 base 字段。
- */
-export function createLog(base: Omit<LogFields, "event"> = {}): Logger {
+ */ export function createLog(base: Omit<LogFields, "event"> = {}): Logger {
   const emit = (level: LogLevel, fields: LogFields): void => {
     const { err, ...rest } = fields;
     const record: Record<string, unknown> = { ...base, ...rest, level };
@@ -108,4 +107,34 @@ export function createLog(base: Omit<LogFields, "event"> = {}): Logger {
     warn: (fields) => emit("warn", fields),
     error: (fields) => emit("error", fields),
   };
+}
+
+/**
+ * 包住一个 phase：进 `phase.start`、出 `phase.end`（带 `duration_ms`）、抛 `phase.error` 后原样
+ * 重抛。Workflow 的 `step.do` 包在里面即可拿到步级时间线，且不改重试语义。
+ */
+export async function timed<T>(
+  log: Logger,
+  phase: Phase,
+  run: () => Promise<T>,
+): Promise<T> {
+  const startedAt = Date.now();
+  log.info({ event: `${phase}.start`, phase });
+  try {
+    const result = await run();
+    log.info({
+      event: `${phase}.end`,
+      phase,
+      duration_ms: Date.now() - startedAt,
+    });
+    return result;
+  } catch (error) {
+    log.error({
+      event: `${phase}.error`,
+      phase,
+      duration_ms: Date.now() - startedAt,
+      err: error,
+    });
+    throw error;
+  }
 }

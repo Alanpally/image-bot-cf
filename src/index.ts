@@ -150,6 +150,11 @@ async function handleRouterBatch(
           event: "queue.quota_exceeded",
           msg: "quota exceeded, dropping run",
         });
+      } else {
+        itemLog.info({
+          event: "queue.dispatched",
+          msg: "run submitted to the repo lock",
+        });
       }
       msg.ack();
     } catch (error) {
