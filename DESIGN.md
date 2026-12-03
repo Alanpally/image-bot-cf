@@ -1942,7 +1942,7 @@ RGBA 那一行是**真实 `optimizeImage` 在 Node 里的实测**（含候选再
 | `event`                                   | `<phase>.start` / `<phase>.end` / `<phase>.error` / `decision` / `health.*`                                                             |
 | `phase`                                   | `ingress` / `queue` / `lock` / `config` / `scan` / `optimize` / `commit` / `pr` / `report` / `finish`                                   |
 | `run_id`                                  | 关联键；`health.*` 可缺省                                                                                                               |
-| `reason`                                  | 仅 `decision`：`not_smaller` / `memory_wall` / `too_large` / `unsupported` / `cache_hit` / `ignored` / `container_channel` / `pr_limit` |
+| `reason`                                  | 仅 `decision`。八个码与生产者见下方对照表 |
 | `level`                                   | `info` / `warn` / `error`；**`decision` 恒为 `info`**                                                                                   |
 | `duration_ms`                             | 仅 `*.end`                                                                                                                              |
 | `repo` / `image_path` / `msg` / `payload` | 上下文；`payload` 写入前截断到 2KB                                                                                                      |
@@ -1968,6 +1968,23 @@ export function createLog(base: Partial<LogFields>): {
    否则容器 stdout 落在 `containers` dataset 里也认不出是哪次 run。
 4. commit message / PR body 末尾加 `<!-- imgbot-run: <run_id> -->`（渲染不可见，不破坏 §2 的
    UX 对等），让"用户反馈的那张 PR"能直接跳到 `/ops/run/<id>`。
+
+**reason 码与生产者（2026-12-03 对齐实现）**
+
+| 码 | 粒度 | 生产者 |
+| --- | --- | --- |
+| `not_smaller` | 每图 | `optimizeOne` 通用跳过分支（`optimizeImage` 返回无收益） |
+| `too_large` | 每图 | 内联不可处理（>8MP / >15MB）且容器未救回 |
+| `decode_failed` | 每图 | 解码失败，或容器产物结构校验不过 |
+| `product_too_large` | 每图 | 产物 >20MB，超过签名提交通道。与 `too_large` 不是一回事：一个卡在**输入/算力**，一个卡在**交付通道**，补救手段也不同 |
+| `memory_wall` | 每图 | 128MB 内存墙丢弃 |
+| `container_channel` | 每图 | 实际发出容器请求（含未被救回），`payload.rescued` 区分结果 |
+| `cache_hit` | **每轮一行** | 扫描期 `image_cache` 命中，`payload` 带 replayed / own_artifact / negative 拆分 |
+| `ignored` | **每轮一行** | 扫描期 `ignoredFiles` 过滤 |
+| `pr_limit` | **每轮一行** | 分片上限（D19 `maxFilesPerPr` + `MAX_PR_SHARDS = 20`）导致新图延后 |
+
+聚合码（`cache_hit` / `ignored` / `pr_limit`）刻意不逐张落行：一轮 1153 张图逐行写会淹没时间线，
+也会吃掉 500 行的图级封顶。`unsupported` 只经通用分支写入，尚未单独验证。
 
 ### 15.3 `run_events`（表结构见 §7.1）
 
