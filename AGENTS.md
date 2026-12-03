@@ -13,7 +13,7 @@ npx wrangler deploy               # 同时构建 container/ 的 Docker 镜像（
 ```
 
 - GitHub App 本地凭据在 `.dev.vars`（照 `.dev.vars.example` 填；PKCS#1 原样粘贴即可）。远端 secrets 用 `npx wrangler secret put`。
-- **本机 Docker 镜像源（`docker.1ms.run`）缺 `node:22-slim` 的 manifest**（2026-12-02）：容器镜像重建会在 `FROM node:22-slim` 处 404，整个 `wrangler deploy` 因此失败。容器未改动时用 `npx wrangler deploy --containers-rollout none` 跳过构建；真要重建镜像前先修镜像源。
+- **本机 Docker 镜像源（`docker.1ms.run`）缺 `node:22-slim` 的 manifest**（2026-12-02，已绕过）：容器基础镜像 2026-12-03 升到 `node:26-slim`（Active LTS），镜像源可正常拉取。若再遇 `failed to resolve source metadata`，先 `docker pull` 目标 tag；容器未改动时用 `npx wrangler deploy --containers-rollout none` 跳过构建。
 - **本机 Docker 解析不了外网 DNS**（容器里 `Temporary failure resolving 'deb.debian.org'`，镜像构建的 `apt-get` 必失败）。部署时加 `WRANGLER_CI_OVERRIDE_NETWORK_MODE_HOST=1`，让 `docker build --network host` 借用宿主的 `127.0.0.1` 解析器。
 - 部署后立刻触发的 run 会踩**旧版本**（Workflow 实例在创建时钉住版本）：等 ~1 分钟再触发，或直接重触发一次。
 

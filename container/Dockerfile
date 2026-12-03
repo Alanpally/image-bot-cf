@@ -6,7 +6,7 @@
 #
 # 许可（§9-R7 定案）：GPL 的 gifsicle 只在这里以独立进程 CLI 调用，不链接进 Worker 产物。
 
-FROM node:22-slim
+FROM node:26-slim
 
 # jpegtran 来自 libjpeg-turbo-progs；optipng / gifsicle 直接可用。
 # ca-certificates 供 sharp 的下载/校验路径（构建期），运行时保留成本极低。
