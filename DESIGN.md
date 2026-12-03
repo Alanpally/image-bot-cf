@@ -2104,19 +2104,30 @@ GET /ops/pr/:owner/:repo/:number
 
 ### 15.6 告警
 
-| 信号                                    | 位置                                    | 规则                       |
-| --------------------------------------- | --------------------------------------- | -------------------------- |
-| `event = <phase>.error`                 | Grafana（Loki）                         | 15 分钟内 count > 0 → 邮件 |
-| `event = health.stuck_run`              | Grafana（Loki）                         | 15 分钟内 count > 0 → 邮件 |
-| 运行时异常（uncaught / CPU 超限 / 5xx） | **CF Issues**（免费 open beta，零配置） | 自动分组，可选 webhook     |
+| 信号                                                                 | 位置                                    | 规则                                                 |
+| -------------------------------------------------------------------- | --------------------------------------- | ---------------------------------------------------- |
+| `event = <phase>.error`                                              | Grafana（Loki）                         | 15 分钟内 count > 0 → 邮件                           |
+| `event = webhook.rejected`                                           | Grafana（Loki）                         | 15 分钟内 count > 5 → 邮件（扫描器 vs secret 配错）  |
+| `event = cron.*_failed` / `sweep.load_targets_failed` / `webhook.ingress_failed` / `queue.dlq_*` / `health.check_failed` | Grafana（Loki） | 15 分钟内 count > 0 → 邮件                           |
+| `event = events.persist_failed`                                      | Grafana（Loki）                         | 15 分钟内 count > 0 → 邮件                           |
+| `event = decision_omitted`                                           | Grafana（Loki）                         | 1 小时内 count > 0 → 邮件                            |
+| `event = decision` + `reason = decode_failed`                        | Grafana（Loki）                         | 1 小时内 count > 5 → 邮件                            |
+| `event = health.pr_burst`                                            | Grafana（Loki）                         | 15 分钟内 count > 0 → 邮件（1h 新开 PR ≥ 20 时发出） |
+| 运行时异常（uncaught / CPU 超限 / 5xx）                              | **CF Issues**（免费 open beta，零配置） | 自动分组，可选 webhook                               |
 
 `*/30` 的 cron 分支（`src/index.ts`）在巡检之后并列跑 `reportHealth`（`src/maintenance.ts`）：
-只判 D1 才知道的两件事——不早于 30 分钟仍 `running` 的 run（与 `/ops/health` 同窗口）、
-`dead_letters` 是否有行。**条件为零时一条日志都不发**（否则每 30 分钟两条"一切正常"），
-所以 Grafana 规则可以只写 `count > 0`。事件名：`health.stuck_run` / `health.dlq_backlog`
-（带 `count`，后者带 `oldest`）；自检自身失败退成 `health.check_failed` warn，不连坐巡检。
-`health.no_recent_run` **不做**：安静的仓库没有 run 是正常状态，不是故障。
+只判 D1 才知道的三件事——不早于 30 分钟仍 `running` 的 run（与 `/ops/health` 同窗口）、
+`dead_letters` 是否有行、1 小时内新开 PR 数是否达到 `MAX_PR_SHARDS`（20）。**条件为零时
+一条日志都不发**（否则每 30 分钟往日志里塞"一切正常"），所以 Grafana 规则可以只写
+`count > 0`。事件名：`health.stuck_run` / `health.dlq_backlog` / `health.pr_burst`
+（都带 `count`；DLQ 带 `oldest`；PR burst 带 `threshold`/`window_ms`，是 warn——
+满片波次可能合法，到线只要求人工确认）。自检自身失败退成 `health.check_failed` warn，
+不连坐巡检。`health.no_recent_run` **不做**：安静的仓库没有 run 是正常状态，不是故障。
 **只发日志，不自己发邮件**，发信统一由 Grafana 承担。
+
+`webhook.rejected` 由 `handleWebhook` 在返回 401 之前发出，`reason` 是
+`invalid_signature` / `missing_signature`，只带 `delivery_id` 与 `github_event`（不记 body、
+签名或 secret）；401 响应与之前逐字一致。
 
 **Grafana 侧落地记录（2026-12-03，stack `alanpally`）**
 
@@ -2131,7 +2142,10 @@ GET /ops/pr/:owner/:repo/:number
   可靠自检 = 建一条 `expr: vector(1)` 的临时规则让它 `firing`，确认收到信后删掉（实测 2 分钟内到达）。
 - 规则落点：folder `imgbot`、rule group `imgbot-health`、`receiver: imgbot-email`、
   `for: 0s`、`noDataState: OK`（配合"零值时根本不发日志"，没有数据不误报）、评估间隔 1m。
-  两条规则 uid：`ag65aroig01kwb`（stuck_run）、`eg65arztcglc0b`（dlq_backlog）。
+  当前 9 条规则 uid：`ag65aroig01kwb`（stuck_run）、`eg65arztcglc0b`（dlq_backlog）、
+  `imgbot-phase-error`、`imgbot-cron-failed`、`imgbot-events-persist-failed`、
+  `imgbot-webhook-rejected`、`imgbot-decision-omitted`、`imgbot-decode-failed`、
+  `imgbot-pr-burst`。
 
 ### 15.7 实施分期
 
