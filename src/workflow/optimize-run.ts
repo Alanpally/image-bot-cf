@@ -1592,6 +1592,20 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
                   maxFilesPerPr: loaded.config.maxFilesPerPr,
                 }).slice(freshPlan.shards.length).length;
           if (freshPlan.deferredFresh > 0) {
+            // §15.2 裁决码 pr_limit：分片上限（D19 maxFilesPerPr + MAX_PR_SHARDS）导致
+            // 这批新图本轮排不进来。聚合一行，回答"这轮为什么少优化了 N 张"。
+            events.add({
+              phase: "scan",
+              event: "decision",
+              level: "info",
+              reason: "pr_limit",
+              payload: {
+                count: freshPlan.deferredFresh,
+                shards: deferredShards,
+                max_files_per_pr: loaded.config.maxFilesPerPr,
+                shards_in_use: branchesInUse.length,
+              },
+            });
             log.info({
               event: "scan.wave_deferred",
               msg: `wave 1 — ${freshPlan.deferredFresh} new images (${deferredShards} shards) deferred to a later run`,
@@ -1767,6 +1781,22 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
                   runtime: over.runtime ?? null,
                   input_mb: Math.round(original.length / 1048576),
                   output_mb: rescued ? Math.round(rescued.length / 1048576) : 0,
+                });
+                // §15.2 裁决码 container_channel：这张图走了容器通道（含未被救回的情况）。
+                // 与上面的日志互补——日志 14 天，这条进 D1 90 天且能和 runs/pulls join。
+                events.add({
+                  phase: "optimize",
+                  event: "decision",
+                  level: "info",
+                  image_path: entry.path,
+                  reason: "container_channel",
+                  payload: {
+                    tool: over.tool,
+                    runtime: over.runtime ?? null,
+                    input_bytes: original.length,
+                    output_bytes: rescued ? rescued.length : null,
+                    rescued: rescued !== null,
+                  },
                 });
               } else {
                 log.warn({
