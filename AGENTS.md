@@ -4,6 +4,20 @@ Imgbot（GitHub 图片优化机器人）在 Cloudflare 上的完整重建：GitH
 
 **Spec**（设计与偏差登记、实测考据）：`DESIGN.md` —— 改动管道语义前、实现与文档冲突时、需要架构决策依据时读它；你发现的设计偏差也写回它。
 
+## Agent skills
+
+### Issue tracker
+
+issue 存在本仓库的 GitHub Issues（`Alanpally/image-bot-cf`，走 `gh` CLI）。详见 `docs/agents/issue-tracker.md`。
+
+### Triage labels
+
+沿用五个默认 triage 标签：`needs-triage`、`needs-info`、`ready-for-agent`、`ready-for-human`、`wontfix`。详见 `docs/agents/triage-labels.md`。
+
+### Domain docs
+
+单上下文（single-context）：根目录 `GLOSSARY.md` + `docs/adr/`。详见 `docs/agents/domain.md`。
+
 ## 校验与部署
 
 ```bash
@@ -32,14 +46,14 @@ webhook 侧混沌（重复投递 / 伪造签名，会触发真实 run）：
 node scripts/chaos-webhook.mjs   # CHAOS_REPO / CHAOS_INSTALLATION_ID 可覆盖目标
 ```
 
-| 观察点                        | 命令                                                                                                                                                |
-| ----------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
-| run 终态                      | `wrangler d1 execute image-bot-db --remote --command "SELECT state, images_optimized, pr_number, error FROM runs ORDER BY created_at DESC LIMIT 1"` |
-| 步级输出（跳过原因/优化明细） | `wrangler workflows instances describe optimize-run <run_id>`（JSON 为转义串，grep 用 `reason[^,}]*` 之类宽容模式）                                 |
-| 文案/徽章                     | PR body 与 commit 的 `verification` 字段（REST 提交无徽章属正常——见 §4.3，徽章走 GraphQL 通道）                                                     |
-| 单次 run 全时间线             | `curl -s -H "Authorization: Bearer $(cat ~/.config/imgbot/ops-token)" https://imgbot.alanpally.com/ops/run/<run_id>`（run + events + pulls 一次拿全）                                    |
-| 卡死 / DLQ / 最近 run         | `curl -s -H "Authorization: Bearer $(cat ~/.config/imgbot/ops-token)" https://imgbot.alanpally.com/ops/health` |
-| 容器调用（tool / Node 版本）  | Grafana LogQL `{service_name="image-bot-cf"} | json | event = "optimize.container_ran"`；归档里同样按 `event` 过滤。容器 stdout 只有面板 7 天，无 Logpush 数据集 |
+| 观察点                        | 命令                                                                                                                                                  |
+| ----------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- |
+| run 终态                      | `wrangler d1 execute image-bot-db --remote --command "SELECT state, images_optimized, pr_number, error FROM runs ORDER BY created_at DESC LIMIT 1"`   |
+| 步级输出（跳过原因/优化明细） | `wrangler workflows instances describe optimize-run <run_id>`（JSON 为转义串，grep 用 `reason[^,}]*` 之类宽容模式）                                   |
+| 文案/徽章                     | PR body 与 commit 的 `verification` 字段（REST 提交无徽章属正常——见 §4.3，徽章走 GraphQL 通道）                                                       |
+| 单次 run 全时间线             | `curl -s -H "Authorization: Bearer $(cat ~/.config/imgbot/ops-token)" https://imgbot.alanpally.com/ops/run/<run_id>`（run + events + pulls 一次拿全） |
+| 卡死 / DLQ / 最近 run         | `curl -s -H "Authorization: Bearer $(cat ~/.config/imgbot/ops-token)" https://imgbot.alanpally.com/ops/health`                                        |
+| 容器调用（tool / Node 版本）  | Grafana LogQL `{service_name="image-bot-cf"} \| json \| event = "optimize.container_ran"`；归档里同样按 `event` 过滤。容器 stdout 只有面板 7 天，无 Logpush 数据集 |
 
 **清理仪式（2026-12-02 踩过，代价是 20 个 PR）**
 
