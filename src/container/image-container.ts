@@ -13,6 +13,10 @@
  */
 import { Container } from "@cloudflare/containers";
 
+import { createLog } from "../log";
+
+const log = createLog();
+
 export class ImageContainer extends Container {
   /** 容器内 HTTP 服务端口（container/server.mjs 的 PORT，默认 8000）。 */
   defaultPort = 8000;
@@ -20,7 +24,10 @@ export class ImageContainer extends Container {
   sleepAfter = "5m";
 
   onError(error: unknown): void {
-    const message = error instanceof Error ? error.message : String(error);
-    console.error("[image-container] container error:", message);
+    log.error({
+      event: "container.process_error",
+      msg: "container error",
+      err: error,
+    });
   }
 }

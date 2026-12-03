@@ -18,11 +18,12 @@ import {
   parseDeliveryHeaders,
   verifyWebhookSignature,
 } from "../github/webhook";
-import {
-  mapEventToRuns,
-} from "./events";
+import { createLog } from "../log";
+import { mapEventToRuns } from "./events";
 
 const SIGNATURE_HEADER = "x-hub-signature-256";
+
+const log = createLog();
 
 /**
  * POST-only webhook handler。
@@ -118,7 +119,11 @@ export async function handleWebhook(
     return json({ ok: true, queued: descriptors.length }, 202);
   } catch (error) {
     // 内部错误不泄露细节给调用方（GitHub 侧只看状态码）
-    console.error("webhook ingress failed", error);
+    log.error({
+      event: "webhook.ingress_failed",
+      msg: "ingress failed",
+      err: error,
+    });
     return json({ ok: false, error: "internal_error" }, 500);
   }
 }
@@ -144,11 +149,16 @@ const INSTALLATION_UPSERT =
 
 async function recordInstallation(env: Env, payload: unknown): Promise<void> {
   const body = payload as Record<string, unknown> | null;
-  const installation = body?.installation as Record<string, unknown> | undefined;
+  const installation = body?.installation as
+    Record<string, unknown> | undefined;
   const account = installation?.account as Record<string, unknown> | undefined;
   const installationId = installation?.id;
   const login = account?.login;
-  if (typeof installationId !== "number" || typeof login !== "string" || login === "") {
+  if (
+    typeof installationId !== "number" ||
+    typeof login !== "string" ||
+    login === ""
+  ) {
     return;
   }
   const type = typeof account?.type === "string" ? account.type : null;
@@ -158,7 +168,12 @@ async function recordInstallation(env: Env, payload: unknown): Promise<void> {
       .run();
   } catch (error) {
     // 记账失败不该让 GitHub 重投整条事件（run 已经排队）；下次安装事件会补上。
-    console.error("webhook: installation upsert failed", error);
+    log.error({
+      event: "webhook.installation_upsert_failed",
+      installation_id: installationId,
+      msg: "installation upsert failed",
+      err: error,
+    });
   }
 }
 
@@ -266,4 +281,3 @@ function asId(value: unknown): number | null {
       ? Number(value.trim())
       : null;
 }
-

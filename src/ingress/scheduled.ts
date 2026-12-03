@@ -20,6 +20,7 @@ import {
 } from "../github/http";
 import { toGithubApiError } from "../github/gitdata";
 import { parseImgbotConfig } from "../config/imgbotconfig";
+import { createLog } from "../log";
 import type { Env } from "../types";
 import { docsUrlFromBase, type PrBodyOptions } from "../ux/templates";
 import {
@@ -43,6 +44,8 @@ export const CRON_PR_POISON = "*/30 * * * *";
 export const CRON_SCHEDULE = "0 3 * * *";
 
 const CONFIG_PATH = ".imgbotconfig";
+
+const log = createLog();
 
 /* -------------------------------------------------------------------------- */
 /* HTTP helpers                                                                */
@@ -120,10 +123,13 @@ async function listInstallationIds(env: Env): Promise<number[]> {
     url = nextLink(res.link);
   }
   if (url) {
-    console.warn(
-      `cron: installation listing truncated at MAX_PAGES=${MAX_PAGES} ` +
-        `(${ids.length} installations seen); remaining installations skipped`,
-    );
+    log.warn({
+      event: "sweep.list_installations_truncated",
+      sweep: "schedule",
+      max_pages: MAX_PAGES,
+      count: ids.length,
+      msg: "installation listing truncated; remaining installations skipped",
+    });
   }
   return ids;
 }
@@ -161,10 +167,14 @@ async function listInstallationRepos(
   }
   if (url) {
     // 分页见底还有 next：明确记录被截断的 installation，别静默少扫。
-    console.warn(
-      `cron: installation ${installationId} repository listing truncated at ` +
-        `MAX_PAGES=${MAX_PAGES} (${repos.length} repos seen); remaining repos skipped`,
-    );
+    log.warn({
+      event: "sweep.list_repositories_truncated",
+      sweep: "schedule",
+      installation_id: installationId,
+      max_pages: MAX_PAGES,
+      count: repos.length,
+      msg: "repository listing truncated; remaining repos skipped",
+    });
   }
   return repos;
 }
@@ -234,7 +244,12 @@ export async function runScheduleSweep(
   try {
     installationIds = await listInstallationIds(env);
   } catch (error) {
-    console.error("schedule sweep: list installations failed", error);
+    log.error({
+      event: "sweep.list_installations_failed",
+      sweep: "schedule",
+      msg: "list installations failed",
+      err: error,
+    });
     return;
   }
 
@@ -249,10 +264,13 @@ export async function runScheduleSweep(
       token = await installationToken(env, installationId);
       repos = await listInstallationRepos(token, installationId);
     } catch (error) {
-      console.error(
-        `schedule sweep: installation ${installationId} failed`,
-        error,
-      );
+      log.error({
+        event: "sweep.installation_failed",
+        sweep: "schedule",
+        installation_id: installationId,
+        msg: "installation failed",
+        err: error,
+      });
       continue;
     }
 
@@ -260,7 +278,14 @@ export async function runScheduleSweep(
       try {
         await maybeScheduleRepo(env, token, installationId, entry, now);
       } catch (error) {
-        console.error(`schedule sweep: repo ${entry.repo} failed`, error);
+        log.error({
+          event: "sweep.repo_failed",
+          sweep: "schedule",
+          installation_id: installationId,
+          repo: entry.repo,
+          msg: "repo failed",
+          err: error,
+        });
       }
     }
   }
@@ -355,15 +380,29 @@ export async function runPrPoisonSweep(
   try {
     targets = selectSweepTargets(await loadSweepSources(env), now);
   } catch (error) {
-    console.error("pr poison sweep: load D1 targets failed", error);
+    log.error({
+      event: "sweep.load_targets_failed",
+      sweep: "pr_poison",
+      msg: "load D1 targets failed",
+      err: error,
+    });
     return;
   }
 
   if (targets.length === 0) {
-    console.log("pr poison sweep: no D1 history, nothing to sweep");
+    log.info({
+      event: "sweep.no_targets",
+      sweep: "pr_poison",
+      msg: "no D1 history, nothing to sweep",
+    });
     return;
   }
-  console.log(`pr poison sweep: ${targets.length} target repo(s)`);
+  log.info({
+    event: "sweep.targets_selected",
+    sweep: "pr_poison",
+    count: targets.length,
+    msg: "target repo(s)",
+  });
 
   // 按 installation 分组：每个 installation 只换一次 token，一个目标失败不连坐。
   const grouped = new Map<number, SweepTarget[]>();
@@ -384,10 +423,13 @@ export async function runPrPoisonSweep(
     try {
       token = await installationToken(env, installationId);
     } catch (error) {
-      console.error(
-        `pr poison sweep: installation ${installationId} token failed`,
-        error,
-      );
+      log.error({
+        event: "sweep.token_failed",
+        sweep: "pr_poison",
+        installation_id: installationId,
+        msg: "installation token failed",
+        err: error,
+      });
       continue;
     }
 
@@ -405,7 +447,14 @@ export async function runPrPoisonSweep(
         // 不会触发任何写入，行会永远停在 open。以 GitHub 的 open 列表为准做一次对账。
         await reconcilePullStates(env, token, installationId, target.repo);
       } catch (error) {
-        console.error(`pr poison sweep: repo ${target.repo} failed`, error);
+        log.error({
+          event: "sweep.repo_failed",
+          sweep: "pr_poison",
+          installation_id: installationId,
+          repo: target.repo,
+          msg: "repo failed",
+          err: error,
+        });
       }
     }
   }
@@ -570,10 +619,13 @@ async function reconcilePullStates(
       .bind(now, installationId, repoFullName, prNumber)
       .run();
   }
-  console.log(
-    `pr poison sweep: ${repoFullName}: marked ${stale.length} pull row(s) closed ` +
-      "(no longer open on GitHub)",
-  );
+  log.info({
+    event: "sweep.pull_rows_closed",
+    sweep: "pr_poison",
+    repo: repoFullName,
+    count: stale.length,
+    msg: "marked pull row(s) closed (no longer open on GitHub)",
+  });
 }
 
 async function recoverRepoPr(
@@ -688,7 +740,11 @@ async function recoverBranchPr(
     }),
   });
   const created = res.body as { number?: unknown };
-  console.log(
-    `pr poison sweep: recreated PR #${String(created.number)} for ${entry.repo}`,
-  );
+  log.info({
+    event: "sweep.pr_recreated",
+    sweep: "pr_poison",
+    repo: entry.repo,
+    pr_number: created.number,
+    msg: "recreated PR",
+  });
 }

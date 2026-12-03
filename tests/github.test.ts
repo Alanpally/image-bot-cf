@@ -619,14 +619,18 @@ describe("auth / getInstallationToken", () => {
       );
       await run(cache); // expiring
 
-      const lines = log.mock.calls.map((call) => String(call[0]));
-      expect(lines).toEqual([
-        "auth: installation token fetch (cache no-cache) installation=987",
-        "auth: installation token fetch (cache cold) installation=987",
-        "auth: installation token fetch (cache expiring) installation=987",
+      const records = log.mock.calls.map(
+        (call) => call[0] as Record<string, unknown>,
+      );
+      expect(
+        records.map((r) => [r.event, r.cache_reason, r.installation_id]),
+      ).toEqual([
+        ["auth.installation_token_fetch", "no-cache", 987],
+        ["auth.installation_token_fetch", "cold", 987],
+        ["auth.installation_token_fetch", "expiring", 987],
       ]);
       // 日志绝不带 token 明文
-      expect(lines.join("\n")).not.toContain("ghs_");
+      expect(JSON.stringify(records)).not.toContain("ghs_");
     });
 
     it("缓存命中时不打日志（稳态零噪音）", async () => {

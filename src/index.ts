@@ -25,6 +25,9 @@ import {
   handleDeadLetterBatch,
   pruneExpired,
 } from "./maintenance";
+import { createLog } from "./log";
+
+const log = createLog();
 
 export { RepoLock } from "./do/repo-lock";
 export { OptimizeRun } from "./workflow/optimize-run";
@@ -60,7 +63,11 @@ export default {
     if (event.cron === CRON_PR_POISON) {
       ctx.waitUntil(
         runPrPoisonSweep(env).catch((error) => {
-          console.error("cron: pr poison sweep failed", error);
+          log.error({
+            event: "cron.pr_poison_sweep_failed",
+            msg: "pr poison sweep failed",
+            err: error,
+          });
         }),
       );
       return;
@@ -69,23 +76,39 @@ export default {
     if (event.cron === CRON_SCHEDULE) {
       ctx.waitUntil(
         runScheduleSweep(env).catch((error) => {
-          console.error("cron: schedule sweep failed", error);
+          log.error({
+            event: "cron.schedule_sweep_failed",
+            msg: "schedule sweep failed",
+            err: error,
+          });
         }),
       );
       // 保留策略：只在每日 03:00 的这条 cron 上跑（这条本身就是日频）。
       ctx.waitUntil(
         pruneExpired(env)
           .then((counts) => {
-            console.log("cron: retention prune", counts);
+            log.info({
+              event: "cron.prune_completed",
+              msg: "retention prune",
+              counts,
+            });
           })
           .catch((error) => {
-            console.error("cron: retention prune failed", error);
+            log.error({
+              event: "cron.prune_failed",
+              msg: "retention prune failed",
+              err: error,
+            });
           }),
       );
       return;
     }
 
-    console.warn(`cron: unrecognized schedule ${JSON.stringify(event.cron)}`);
+    log.warn({
+      event: "cron.unrecognized_schedule",
+      cron: event.cron,
+      msg: "unrecognized schedule",
+    });
   },
 };
 
@@ -102,13 +125,19 @@ async function handleRouterBatch(
   // Queues 陷阱：任一消息抛出未捕获错误 → **整批**重试。
   // 因此每条消息独立 try/catch，成功/永久失败各自 ack。
   for (const msg of batch.messages) {
+    let itemLog = createLog();
     try {
       const desc = msg.body;
       if (!isRunDescriptor(desc)) {
-        console.error("router: malformed message body, dropping", desc);
+        itemLog.error({
+          event: "queue.malformed_message",
+          msg: "malformed message body, dropping",
+          body: JSON.stringify(desc)?.slice(0, 500),
+        });
         msg.ack();
         continue;
       }
+      itemLog = createLog({ run_id: desc.run_id, repo: desc.repo });
 
       // §5.4 唯一入口漏斗：锁空闲 → 建实例；锁占用 → 防抖合并
       const stub = env.REPO_LOCK.getByName(
@@ -117,9 +146,10 @@ async function handleRouterBatch(
       const result = await stub.submit(desc);
       if (result.quotaExceeded) {
         // D10 配额：不启动、不重试（ack），运维看日志/仪表盘 429
-        console.warn(
-          `router: quota exceeded, dropping run ${desc.run_id} for ${desc.repo}`,
-        );
+        itemLog.warn({
+          event: "queue.quota_exceeded",
+          msg: "quota exceeded, dropping run",
+        });
       }
       msg.ack();
     } catch (error) {
@@ -128,7 +158,11 @@ async function handleRouterBatch(
         msg.retry({ delaySeconds: 30 * attempts });
       } else {
         // 不可重试：ack 掉，避免同一条消息打满 max_retries 进 DLQ
-        console.error("router: non-retryable submit failure, dropping", error);
+        itemLog.error({
+          event: "queue.submit_failed",
+          msg: "non-retryable submit failure, dropping",
+          err: error,
+        });
         msg.ack();
       }
     }

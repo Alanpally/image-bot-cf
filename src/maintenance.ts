@@ -15,7 +15,10 @@
  * 表与列的来源：`db/schema.sql`。image_cache 的 `optimized_at` 是 TEXT（可空），
  * 因此只按它判定陈旧；NULL 行不动（无法判定年龄，且它们本就是无害的候选缓存）。
  */
+import { createLog } from "./log";
 import type { Env } from "./types";
+
+const log = createLog();
 
 /* -------------------------------------------------------------------------- */
 /* 常量                                                                        */
@@ -127,7 +130,12 @@ export async function pruneExpired(
         .run();
       counts[spec.key] = result?.meta?.changes ?? 0;
     } catch (error) {
-      console.error(`maintenance: prune ${spec.key} failed`, error);
+      log.error({
+        event: "maintenance.prune_table_failed",
+        table: spec.key,
+        msg: "prune failed",
+        err: error,
+      });
     }
   }
 
@@ -211,13 +219,20 @@ export async function handleDeadLetterBatch(
         nowMs,
       );
     } catch (error) {
-      console.error("dlq: failed to persist dead letter", error);
+      log.error({
+        event: "queue.dlq_persist_failed",
+        queue: batch.queue,
+        msg: "failed to persist dead letter",
+        err: error,
+      });
     }
-    console.error(
-      `dlq: ${batch.queue} message exhausted retries (attempts=${
-        msg.attempts ?? "?"
-      }): ${body.slice(0, 500)}`,
-    );
+    log.error({
+      event: "queue.dlq_exhausted",
+      queue: batch.queue,
+      attempts: msg.attempts ?? null,
+      body: body.slice(0, 500),
+      msg: "message exhausted retries",
+    });
     msg.ack();
   }
 }

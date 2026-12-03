@@ -30,6 +30,9 @@
 import type { FetchLike } from "../github/http";
 import { githubRequest } from "../github/http";
 import type { Env } from "../types";
+import { createLog } from "../log";
+
+const log = createLog();
 
 /** 会话 cookie 名（固定，前端与 api.ts 都按它取）。 */
 export const SESSION_COOKIE = "ib_session";
@@ -559,10 +562,12 @@ async function refreshAccessToken(args: {
         },
       });
     } catch (error) {
-      console.error(
-        `dashboard auth: token refresh network failure (attempt ${attempt + 1})`,
-        error,
-      );
+      log.error({
+        event: "dashboard.token_refresh_network_failed",
+        attempt: attempt + 1,
+        msg: "token refresh network failure",
+        err: error,
+      });
       continue;
     }
 
@@ -570,11 +575,12 @@ async function refreshAccessToken(args: {
     if (!res.ok) {
       // 400/401 = refresh token 失效/被撤销；5xx 也不值得重试（换下次请求再说
       // 也没意义——会话已经没有可用 token）。
-      console.error(
-        `dashboard auth: token refresh rejected`,
-        res.status,
-        raw.slice(0, 200),
-      );
+      log.error({
+        event: "dashboard.token_refresh_rejected",
+        status: res.status,
+        detail: raw.slice(0, 200),
+        msg: "token refresh rejected",
+      });
       return null;
     }
 
