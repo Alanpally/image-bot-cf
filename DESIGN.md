@@ -2025,11 +2025,12 @@ export function createLog(base: Partial<LogFields>): {
 | 码 | 结果 | 依据 |
 | --- | --- | --- |
 | `too_large` | ✅ 命中 | `OiaVillage…UHD.jpg` 26,826,758 B 超过 24MB 容器输入上限 → 跳过并记 `too_large` |
-| `product_too_large` | ❌ 未命中 | 两张边缘样本 20.34MB / 20.12MB 走容器后合计省 7.3MB（约 17%），产物远低于 20MB 上限。触发窗口是 (20MB, 24MB] 且收益 <1.7%，本仓没有这种图；临时构造又被上传通道挡住（API 对约 29MB 请求体返回 401，1MB 正常） |
+| `product_too_large` | ✅ 命中（临时阈值） | 真阈值下本仓没有可用样本（两张 20MB 图分别省 17%/无收益，窗口 (20,24]MB 且收益 <1.7%）。把 `skipOverSignedCeiling` 的判据临时降到 10MB 后，`CausewayStones…UHD.jpg` 的产物 21,329,992 B 被正确记为 `product_too_large`；同轮 `CPMall` 因容器返回 not_smaller（无产物）仍记 `too_large`，说明两条路径确实不同。判据已还原为 `GRAPHQL_PRODUCT_CEILING` 并重新部署 |
 | `out_of_memory` | ❌ 未命中 | 被自家守卫挡住：36 B/px 估算 + >8MP/>15MB 转容器 + GIF `MAX_DECODE_PIXELS = 8e6`；故意触发等于绕过防线 |
 
-结论：`too_large` 的线上行为已确认；`product_too_large` 与 `out_of_memory` 保留为防御性分支，
-不再做伪造验证——它们存在的意义是"真出现时不至于炸"，而不是"必须能人为制造"。
+结论：`too_large` 与 `product_too_large` 的线上行为均已确认（后者靠临时阈值，判据已还原）；
+`out_of_memory` **不做**伪造验证——它被自有守卫挡着（36 B/px + 转容器 + GIF 帧数上限），
+强行触发等于先拆防线，验证价值为负。它保留为防御性分支。
 
 新增码时做三件事：在 `src/log.ts` 的枚举注释登记；判断它属于 `SkipReason`、`DeliverySkipReason`
 还是两者都不进；在上表补一行。
