@@ -1600,10 +1600,41 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
             });
           }
 
+          // §15.2 聚合裁决：缓存命中与 ignoredFiles 都是"正常没动"，逐张落行会把时间线淹掉，
+          // 所以每轮各一行；它们回答的是"这轮为什么只有这么几张在动"。
+          const cachedSkipped = candidates.length - pending.length;
+          if (cachedSkipped > 0) {
+            events.add({
+              phase: "scan",
+              event: "decision",
+              level: "info",
+              reason: "cache_hit",
+              payload: {
+                count: cachedSkipped,
+                replayed: replayed.length,
+                own_artifact: ownArtifactsSkipped,
+                negative: negativeCached,
+              },
+            });
+          }
+          const ignoredCount = loaded.entries.length - candidates.length;
+          if (ignoredCount > 0) {
+            events.add({
+              phase: "scan",
+              event: "decision",
+              level: "info",
+              reason: "ignored",
+              payload: { count: ignoredCount },
+            });
+          }
+
           await patchRun(env, runId, {
             state: "optimizing",
             images_total: candidates.length,
           });
+
+          // 与 optimize 回调同理：step 回调与编排层不在同一 isolate，必须就地落库。
+          await events.flush();
 
           return {
             batches,
