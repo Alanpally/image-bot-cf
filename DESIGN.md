@@ -1983,27 +1983,32 @@ export function createLog(base: Partial<LogFields>): {
 | `ignored` | **每轮一行** | 扫描期 `ignoredFiles` 过滤 |
 | `pr_limit` | **每轮一行** | 分片上限（D19 `maxFilesPerPr` + `MAX_PR_SHARDS = 20`）导致新图延后 |
 
-**两套词汇的映射（`decision.reason` ↔ `DeliverySkipReason` ↔ PR 披露）**
+**三套词汇的映射（`decision.reason` ↔ `SkipReason` / `DeliverySkipReason` ↔ PR 披露）**
 
-`decision.reason` 是**事件维度**（8+ 个码，进 `run_events` 与日志）；`DeliverySkipReason`
-（`src/types.ts`）是**交付文案维度**，只覆盖"交付期跳过"，PR body 的 `skipReasonCopy()`
-按它渲染英文。两者不是同一个枚举，靠下表对齐：
+代码里有三个并行概念，别把它们当成同一个枚举：
 
-| `decision.reason` | `DeliverySkipReason` | PR body 披露（D20） |
+- `SkipReason`（`src/types.ts`）：codec/扫描的结论 —— `not_smaller` / `too_large` / `decode_failed` /
+  `unsupported` / `ignored`。
+- `DeliverySkipReason`：**交付约束**造成的跳过，编排层判定 —— `out_of_memory` / `product_too_large`。
+- `SkippedImageInfo.reason = SkipReason | DeliverySkipReason`：PR body 与 digest issue 实际接收的并集。
+
+`decision.reason` 是**事件维度**（进 `run_events` 与日志），与上述类型的对应关系：
+
+| `decision.reason` | 若进 PR，走哪个类型 | PR body 披露（D20） |
 | --- | --- | --- |
-| `not_smaller` | — | 只计数，不逐条 |
-| `too_large` | — | 逐条（异常项） |
-| `out_of_memory` | `out_of_memory` | 逐条（异常项） |
-| `product_too_large` | `product_too_large` | 逐条（异常项） |
-| `decode_failed` | — | 逐条（异常项） |
-| `unsupported` | — | 逐条（异常项） |
-| `ignored` | — | 不披露（由配置决定） |
-| `cache_hit` | — | 不披露 |
-| `pr_limit` | — | 只计数（延后，下轮再处理） |
-| `container_channel` | — | 不披露（执行路径，不是结论） |
+| `not_smaller` | `SkipReason` | 只计数，不逐条 |
+| `too_large` | `SkipReason` | 逐条（异常项） |
+| `decode_failed` | `SkipReason` | 逐条（异常项） |
+| `unsupported` | `SkipReason` | 逐条（异常项） |
+| `ignored` | `SkipReason` | 不披露（由配置决定） |
+| `out_of_memory` | `DeliverySkipReason` | 逐条（异常项） |
+| `product_too_large` | `DeliverySkipReason` | 逐条（异常项） |
+| `cache_hit` | 不进 PR 传参 | 不披露 |
+| `pr_limit` | 不进 PR 传参 | 只计数（延后，下轮再处理） |
+| `container_channel` | 不进 PR 传参 | 不披露（执行路径，不是结论） |
 
-新增码时两件事都要做：在 `src/log.ts` 的枚举注释里登记，并在上面的表里指明它属于
-"事件维度"还是也进"交付文案维度"。
+新增码时做三件事：在 `src/log.ts` 的枚举注释登记；判断它属于 `SkipReason`、`DeliverySkipReason`
+还是两者都不进；在上表补一行。
 
 聚合码（`cache_hit` / `ignored` / `pr_limit`）刻意不逐张落行：一轮 1153 张图逐行写会淹没时间线，
 也会吃掉 500 行的图级封顶。`unsupported` 只经通用分支写入，尚未单独验证。
