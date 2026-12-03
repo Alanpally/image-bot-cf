@@ -18,6 +18,7 @@ import {
   parseInstallationIds,
   parseInstallationRepos,
   prOverridesFromConfig,
+  resolvePullState,
   scheduleGate,
   shouldSkipForSchedule,
   stalePullNumbers,
@@ -53,6 +54,51 @@ describe("stalePullNumbers", () => {
   it("数据库没有 open 行 → 空；GitHub 多于数据库 → 不影响", () => {
     expect(stalePullNumbers([], [1, 2])).toEqual([]);
     expect(stalePullNumbers([7], [7, 8])).toEqual([]);
+  });
+});
+
+describe("resolvePullState", () => {
+  const NOW = "2026-12-03T12:00:00Z";
+
+  it("merged_at 非空 → merged，关闭时间用合并时间", () => {
+    expect(
+      resolvePullState(
+        {
+          state: "closed",
+          mergedAt: "2026-12-02T09:00:00Z",
+          closedAt: "2026-12-02T09:00:01Z",
+        },
+        NOW,
+      ),
+    ).toEqual({ state: "merged", closedAt: "2026-12-02T09:00:00Z" });
+  });
+
+  it("未合并 → closed，优先用 GitHub 的 closed_at", () => {
+    expect(
+      resolvePullState(
+        {
+          state: "closed",
+          mergedAt: null,
+          closedAt: "2026-12-02T09:00:00Z",
+        },
+        NOW,
+      ),
+    ).toEqual({ state: "closed", closedAt: "2026-12-02T09:00:00Z" });
+  });
+
+  it("closed 但缺 closed_at → 回退本轮 now", () => {
+    expect(
+      resolvePullState(
+        { state: "closed", mergedAt: null, closedAt: null },
+        NOW,
+      ),
+    ).toEqual({ state: "closed", closedAt: NOW });
+  });
+
+  it("详情里又变成 open（快照过期）→ 不改写", () => {
+    expect(
+      resolvePullState({ state: "open", mergedAt: null, closedAt: null }, NOW),
+    ).toBeNull();
   });
 });
 

@@ -173,6 +173,9 @@ test.describe("dashboard with mocked API", () => {
       "imgbot",
       "imgbot-2",
     ]);
+    // D23：merged 与 open/closed 一样是可展示的终态。
+    await expect(panel.locator(".pull-state")).toHaveText(["Open", "Merged"]);
+    await expect(panel.locator(".pull-dates").nth(1)).toContainText("Merged ");
   });
 });
 
