@@ -25,6 +25,7 @@ import {
   DEAD_LETTER_QUEUE,
   handleDeadLetterBatch,
   pruneExpired,
+  reportHealth,
 } from "./maintenance";
 import { createLog } from "./log";
 
@@ -71,6 +72,8 @@ export default {
           });
         }),
       );
+      // §15.6 业务自检：与巡检并列，互不连坐（内部已 catch）。
+      ctx.waitUntil(reportHealth(env));
       return;
     }
 

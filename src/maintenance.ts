@@ -251,6 +251,52 @@ export async function handleDeadLetterBatch(
   }
 }
 
+/**
+ * §15.6 业务自检：每 30 分钟巡检后跑一次，只判「D1 才知道」的两件事——卡死的 run 与
+ * DLQ 积压。**条件为零时什么都不发**：Grafana 规则因此可以只写 `count > 0 in 15m`，
+ * 且不会每 30 分钟往日志里塞两条"一切正常"。
+ *
+ * 与 `/ops/health` 同口径（同一个 30 分钟窗口）；区别只是这里推日志、那边按需查。
+ */
+export const STUCK_RUN_MS = 30 * 60 * 1000;
+
+export async function reportHealth(
+  env: Env,
+  nowMs = Date.now(),
+): Promise<void> {
+  try {
+    const stuckBefore = new Date(nowMs - STUCK_RUN_MS).toISOString();
+    const stuck = await env.DB.prepare(
+      "SELECT COUNT(*) AS n FROM runs WHERE state = 'running' AND created_at < ?1",
+    )
+      .bind(stuckBefore)
+      .first<{ n: number }>();
+    if ((stuck?.n ?? 0) > 0) {
+      log.error({
+        event: "health.stuck_run",
+        msg: "runs stuck in running",
+        count: stuck?.n ?? 0,
+        window_ms: STUCK_RUN_MS,
+      });
+    }
+
+    const dlq = await env.DB.prepare(
+      "SELECT COUNT(*) AS n, MIN(received_at) AS oldest FROM dead_letters",
+    ).first<{ n: number; oldest: string | null }>();
+    if ((dlq?.n ?? 0) > 0) {
+      log.error({
+        event: "health.dlq_backlog",
+        msg: "dead letters pending",
+        count: dlq?.n ?? 0,
+        oldest: dlq?.oldest ?? null,
+      });
+    }
+  } catch (err) {
+    // 自检自身失败不能连坐巡检：只留一条 warn。
+    log.warn({ event: "health.check_failed", err });
+  }
+}
+
 /** body 转字符串：原本就是字符串就照抄，否则 JSON（不可序列化再退 String）。 */
 function describeBody(body: unknown): string {
   if (typeof body === "string") return body;

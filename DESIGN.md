@@ -2025,9 +2025,13 @@ GET /ops/health       → { stuck[], dlq{count,oldest}, lastRun{run_id,ageMs}, g
 | `event = health.stuck_run`              | Grafana（Loki）                         | 15 分钟内 count > 0 → 邮件 |
 | 运行时异常（uncaught / CPU 超限 / 5xx） | **CF Issues**（免费 open beta，零配置） | 自动分组，可选 webhook     |
 
-`*/30` 的 cron 分支（`src/ingress/scheduled.ts`）在巡检后追加自检，发 `health.stuck_run` /
-`health.dlq_backlog` / `health.no_recent_run` 事件——**只发日志，不自己发邮件**，发信统一由
-Grafana 承担。
+`*/30` 的 cron 分支（`src/index.ts`）在巡检之后并列跑 `reportHealth`（`src/maintenance.ts`）：
+只判 D1 才知道的两件事——不早于 30 分钟仍 `running` 的 run（与 `/ops/health` 同窗口）、
+`dead_letters` 是否有行。**条件为零时一条日志都不发**（否则每 30 分钟两条"一切正常"），
+所以 Grafana 规则可以只写 `count > 0`。事件名：`health.stuck_run` / `health.dlq_backlog`
+（带 `count`，后者带 `oldest`）；自检自身失败退成 `health.check_failed` warn，不连坐巡检。
+`health.no_recent_run` **不做**：安静的仓库没有 run 是正常状态，不是故障。
+**只发日志，不自己发邮件**，发信统一由 Grafana 承担。
 
 ### 15.7 实施分期
 
