@@ -71,6 +71,19 @@
 3. **线上核对脚本纳入月度清单**
    - `npm run verify:sessions`（会话密文真行断言）与 `npm run verify:listing`（listing 文案对账）都要求
      `gh`/`wrangler` 登录态，没进 CI，适合挂人工月检。
+5. **Sentry 窄口径接入（2026-12-03 评估后暂缓）**
+   - 评估依据（R2 归档，窗口 2026-12-02 → 12-03，约 1.5 天）：395 条 invocation 记录、
+     **0 个未捕获异常**、1 条 error 级日志，且那条是部署时容器版本滚动导致的退出
+     （`Runtime signalled the container to exit due to a new version rollout`），不是故障。
+   - 结论：Sentry 现在没有可接的东西；它覆盖的是异常堆栈与分组，覆盖不了 `run_events`
+     的裁决语义（§15.3）与 90 天业务时间线——那部分不能换（ADR-0002）。
+   - **触发条件（任一满足再做）**：① CF Issues 出现无法用 `err.name/message/stack(前 4 行)`
+     定位的异常；② 一个月内未捕获异常 ≥5 次；③ 确实需要 Worker → Queue → DO → Workflow 的
+     span 树（目前靠 `phase.*` 日志 + `run_events` 已够）。
+   - 届时形态：`@sentry/cloudflare` 只捕获未捕获异常与显式上报，`run_id` 作 tag；
+     不动日志、不动 `run_events`、不接 trace。
+   - 另：归档 2026-12-02 才开始写，攒满 30 天后应复核一次再下结论。
+
 4. **30 天保留策略的首次真观察**
    - `deliveries` 最老 2026-11-16（16 天），还没到窗口；满 30 天后可查 `MIN(received_at)` 是否前移。
 
