@@ -1720,6 +1720,7 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
                   entry.path,
                   original,
                   loaded.config.aggressiveCompression,
+                  runId,
                 );
                 rescued = over.optimized;
                 containerTool = over.tool;

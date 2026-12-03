@@ -46,6 +46,9 @@ export const OVERSIZE_CONTAINER_INSTANCES = 2;
 /** 容器侧读取 `x-imgbot-tool` 响应头的键（协议的一部分）。 */
 export const CONTAINER_TOOL_HEADER = "x-imgbot-tool";
 
+/** 容器日志的关联键请求头（DESIGN §15.2，只用于日志归并，不参与优化语义）。 */
+export const CONTAINER_RUN_ID_HEADER = "x-run-id";
+
 const CONTAINER_URL = "http://image-container/optimize";
 
 function describeError(error: unknown): string {
@@ -69,6 +72,7 @@ export async function optimizeViaContainer(
   path: string,
   bytes: Uint8Array,
   aggressive: boolean,
+  runId: string,
 ): Promise<OversizeResult> {
   // 硬上限在**碰绑定之前**判：超限的图不值得转输与容器内存，调用方按 too_large 跳过。
   if (bytes.length > MAX_CONTAINER_INPUT_BYTES) {
@@ -96,7 +100,12 @@ export async function optimizeViaContainer(
     try {
       const response = await stub.fetch(url, {
         method: "POST",
-        headers: { "content-type": "application/octet-stream" },
+        headers: {
+          "content-type": "application/octet-stream",
+          // 关联键（DESIGN §15.2）：容器把它写进自己的结构化日志，
+          // 容器 stdout 因此能按 run 归并，不再是一次盲盒调用。
+          [CONTAINER_RUN_ID_HEADER]: runId,
+        },
         body: bytes,
         signal: AbortSignal.timeout(OVERSIZE_TIMEOUT_MS),
       });
