@@ -92,6 +92,12 @@
 - **容器日志的查询路径**：容器 stdout 没有 Logpush 数据集可导出（FAQ 的说法与数据集清单不符），
   所以把容器侧事实镜像进 Worker 日志：`optimize.container_ran` 带 `tool` / `runtime` / `input_mb` / `output_mb`，
   与其它日志同链路。原始 stdout 只在面板 containers 数据集保留 7 天。
+- **`/ops/health` 活体验证**（2026-12-03）：注入一条 `state='running'`、`created_at` 40 分钟前的
+  run → `stuck[]` 命中 → 删除。判定口径（30 分钟窗口）在线上成立。
+- **`not_smaller` 的 decision 落库**（2026-12-03）：推一张已用 `jpegtran -optimize` 压到极限的 JPEG
+  → `run_events` 出现 1 条 `decision`，`reason='not_smaller'`。与 `too_large` 一起构成两类 skip 证据。
+- **日志体积/成本**（2026-12-03，当日 99 个归档对象）：总计约 50 KB，单批最大 4.8 KB，36 个对象
+  只有 cron 的几条记录。按此外推月增量约 1–2 MB，R2 365 天与 Grafana 免费档都远未触及。
 
 ## E. 复核用的只读命令
 
