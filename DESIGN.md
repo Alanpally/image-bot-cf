@@ -2076,8 +2076,14 @@ OTLP 侧的验收信号是 `cf o11y destinations get <slug>` → `configuration.
 ### 15.5 `/ops` 契约
 
 ```
-GET /ops/run/:id      → { run, events[], pulls[] }        // id 不存在或 token 错 → 404
+GET /ops/run/:id      → { run, events[], pulls[], truncated }  // id 不存在或 token 错 → 404
 GET /ops/health       → { stuck[], dlq{count,oldest}, lastRun{run_id,ageMs}, generatedAt }
+GET /ops/recent?limit=50&state=failed
+                      → { runs[], limit, state, generatedAt }
+GET /ops/repo/:owner/:repo?days=30
+                      → { repo, found, totals, runs[], pulls[], pullCounts[], reasons[], windowDays, generatedAt }
+GET /ops/pr/:owner/:repo/:number
+                      → { repo, pr_number, pull, runs[], generatedAt }
 ```
 
 - 鉴权：`Authorization: Bearer ${OPS_TOKEN}`（`wrangler secret put`），定长比较；**token 不进 URL**
@@ -2087,8 +2093,14 @@ GET /ops/health       → { stuck[], dlq{count,oldest}, lastRun{run_id,ageMs}, g
   `lastRun` = 最近一行 `runs`。
 - 路由：`wrangler.jsonc` 的 `assets.run_worker_first` 必须加 `/ops/*`，否则被 SPA 兜底吃掉
   （与 2026-11-18 `/api/*` 那次 500 同类坑）。
-- 返回体只含 `run` / `events` / `pulls` 三块：`run` 带 `error` 原文与终态，`events` 按 `ts` 升序
-  （默认全量，>500 行时只回最后 500 行并标 `truncated:true`），`pulls` 用于确认"这轮有没有开 PR"。
+- `/ops/run` 返回体只含 `run` / `events` / `pulls` 三块：`run` 带 `error` 原文与终态，`events` 按
+  `ts` 升序（默认全量，>500 行时只回最后 500 行并标 `truncated:true`），`pulls` 用于确认"这轮有没有开 PR"。
+- `/ops/recent`：`state` 精确匹配（`failed`、`skipped_guard`…），`limit` 默认 50、夹到 [1, 200]。
+- `/ops/repo`：按 repo 全名查询，不需要 installation_id；`reasons` 是 `run_events` 与 `runs` 的
+  join（`run_events` 没有 repo 列），窗口默认 30 天、夹到 [1, 90]；`pullCounts` 覆盖
+  open/merged/closed；未知仓库返回 200 + `found:false`。
+- `/ops/pr`：用 `runs.pr_number` 反查，不用从 PR body 抠隐藏标记；pull 与 runs 都为空才 404。
+- 查询参数非法（非数字/超长）→ 400 `{ error: "bad_request", field }`；鉴权失败仍统一 404。
 
 ### 15.6 告警
 

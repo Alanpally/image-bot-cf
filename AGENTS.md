@@ -52,6 +52,9 @@ node scripts/chaos-webhook.mjs   # CHAOS_REPO / CHAOS_INSTALLATION_ID 可覆盖�
 | 步级输出（跳过原因/优化明细） | `wrangler workflows instances describe optimize-run <run_id>`（JSON 为转义串，grep 用 `reason[^,}]*` 之类宽容模式）                                   |
 | 文案/徽章                     | PR body 与 commit 的 `verification` 字段（REST 提交无徽章属正常——见 §4.3，徽章走 GraphQL 通道）                                                       |
 | 单次 run 全时间线             | `curl -s -H "Authorization: Bearer $(cat ~/.config/imgbot/ops-token)" https://imgbot.alanpally.com/ops/run/<run_id>`（run + events + pulls 一次拿全） |
+| 最近失败 / 跳过               | `curl -s -H "Authorization: Bearer $(cat ~/.config/imgbot/ops-token)" "https://imgbot.alanpally.com/ops/recent?state=failed&limit=50"`              |
+| 某仓全貌（runs/PR/reason）    | `curl -s -H "Authorization: Bearer $(cat ~/.config/imgbot/ops-token)" "https://imgbot.alanpally.com/ops/repo/<owner>/<repo>?days=30"`                 |
+| 某 PR 对应哪些 run            | `curl -s -H "Authorization: Bearer $(cat ~/.config/imgbot/ops-token)" https://imgbot.alanpally.com/ops/pr/<owner>/<repo>/<number>`                     |
 | 卡死 / DLQ / 最近 run         | `curl -s -H "Authorization: Bearer $(cat ~/.config/imgbot/ops-token)" https://imgbot.alanpally.com/ops/health`                                        |
 | 容器调用（tool / Node 版本）  | Grafana LogQL `{service_name="image-bot-cf"} \| json \| event = "optimize.container_ran"`；归档里同样按 `event` 过滤。容器 stdout 只有面板 7 天，无 Logpush 数据集 |
 
