@@ -87,6 +87,12 @@
 4. **30 天保留策略的首次真观察**
    - `deliveries` 最老 2026-11-16（16 天），还没到窗口；满 30 天后可查 `MIN(received_at)` 是否前移。
 
+## D2. 已闭环（2026-12-03，留档说明做法）
+
+- **容器日志的查询路径**：容器 stdout 没有 Logpush 数据集可导出（FAQ 的说法与数据集清单不符），
+  所以把容器侧事实镜像进 Worker 日志：`optimize.container_ran` 带 `tool` / `runtime` / `input_mb` / `output_mb`，
+  与其它日志同链路。原始 stdout 只在面板 containers 数据集保留 7 天。
+
 ## E. 复核用的只读命令
 
 ```bash

@@ -576,6 +576,7 @@ describe("裸字节协议（§14.25：Worker ↔ 容器不再走 base64/JSON）"
           headers: {
             "content-type": "application/octet-stream",
             "x-imgbot-tool": "sharp-png",
+            "x-imgbot-runtime": "v26.14.0",
           },
         });
       },
@@ -589,6 +590,8 @@ describe("裸字节协议（§14.25：Worker ↔ 容器不再走 base64/JSON）"
     );
     expect(seen?.["x-run-id"]).toBe("run-abc");
     expect(result.tool).toBe("sharp-png");
+    // 容器日志没有可导出的数据集，Node 版本只能随响应回传进 Worker 日志
+    expect(result.runtime).toBe("v26.14.0");
   });
 
   it("容器原样回输入（无收益）→ null，且客户端不读整份 body", async () => {

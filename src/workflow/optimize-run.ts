@@ -1733,6 +1733,7 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
                     `${rescued ? Math.round(rescued.length / 1048576) : 0}MB`,
                   path: entry.path,
                   tool: over.tool,
+                  runtime: over.runtime ?? null,
                   input_mb: Math.round(original.length / 1048576),
                   output_mb: rescued ? Math.round(rescued.length / 1048576) : 0,
                 });

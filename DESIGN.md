@@ -1993,6 +1993,10 @@ flush 时补一条 `decision_omitted`（`payload: {count}`）。保留期 `RETEN
 **Logpush 的两道闸（2026-12-02 实测踩穿）**：① 建 job（`dataset=workers_trace_events` + `r2://…?account-id&access-key-id&secret-access-key`）；② **Worker 侧 opt-in**——wrangler 顶层 `logpush: true`，等价于面板 Worker → Settings → Observability → Logpush → Enable，且该开关只在 job 已存在时出现。只有 ① 时现象是 `enabled: true` + `last_complete: null` + `last_error: null`（CF 根本不投递，且不报错），极易被误判成凭据或桶权限问题。
 **2026-12-02 端到端验收**：打开 ② 后首个批次 ~1 分钟落地，键形如 `logs/workers/20261202/20261202T153044Z_20261202T153118Z_<hex>.log.gz`；单行 NDJSON 含 `ScriptName=image-bot-cf`、`EventType`（`fetch` / `scheduled` / `queue` 皆有）、`Outcome`、`CPUTimeMs`、`Logs[]`。**判别健康不要看 `last_complete`**——投递成功后它仍可能长期为 `null`（实测 `last_complete` 在已落盘两种批次后依旧 null），可靠信号是 `cf r2 objects list --bucket-name image-bot-logs --prefix logs/workers/<YYYYMMDD>`。
 
+**容器段的查询路径（2026-12-03）**：容器 stdout 没有可导出的 Logpush 数据集，能查的是 Worker 侧镜像：
+`{service_name="image-bot-cf"} | json | event = "optimize.container_ran"`，字段 `tool` / `runtime` / `input_mb` / `output_mb`；
+归档里同样可按 `event` 过滤。要看容器原始 stdout（崩溃/启动）只能进面板的 containers 数据集。
+
 OTLP 侧的验收信号是 `cf o11y destinations get <slug>` → `configuration.jobStatus.last_complete`（2026-12-02 实测：`grafana-logs` 15:42:32Z、`grafana-traces` 15:42:37Z，`last_error` 为空）。注意同一接口里 `configuration.headers.authorization` **读取时恒为 `null`（脱敏）**，不代表没配；判错请只看 `last_error`。
 
 事实依据（2026-12-01/02 核对，见 `docs/todo.md` 的核对命令）：Workers Logs 保留上限 7 天且
@@ -2070,5 +2074,9 @@ GET /ops/health       → { stuck[], dlq{count,oldest}, lastRun{run_id,ageMs}, g
    `wrangler workflows instances describe`（31 天）。
 3. **7/14 天之后只能查 D1**：`runs`（365 天）与 `run_events`（90 天）是长期历史，原始日志在
    R2 冷归档里需离线读。
-4. **容器日志经 Logpush 导出未实测**：P0 验收项，不通过则容器段只保留 CF 面板 7 天。
+4. **容器日志没有 Logpush 数据集**（2026-12-03 定案）：Containers FAQ 说可以导出，但账号级
+   Logpush 数据集清单与 `cf logpush account-jobs create --dataset` 的枚举里都没有 containers，
+   所以容器 stdout 只能看 CF 面板 7 天。**可查的容器事实因此改为镜像进 Worker 日志**：
+   `optimize.container_ran` 现在带 `tool` / `runtime`（容器回传的 Node 版本）/ `input_mb` / `output_mb`，
+   与其它 Worker 日志同链路（Grafana + R2 归档），不再依赖容器自己的 stdout。
 5. **无自适应采样**：`head_sampling_rate = 1`；CF 只支持头部采样，没有"只采错误/慢请求"。

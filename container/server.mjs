@@ -394,6 +394,9 @@ function sendBytes(res, status, bytes, tool) {
     "content-type": "application/octet-stream",
     "content-length": bytes.length,
     "x-imgbot-tool": sanitizeToolHeader(tool),
+    // 容器实际运行的 Node 版本：容器 stdout 没有 Logpush 数据集可导出，
+    // 只能随响应回传给 Worker，由 Worker 日志带进可查链路（DESIGN §15.4）。
+    "x-imgbot-runtime": process.version,
   });
   res.end(bytes);
 }
