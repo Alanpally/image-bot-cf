@@ -143,6 +143,8 @@ Details
   无跳过时替换为空串，正文与上游模板逐字一致。自定义 `prBody` 不写这个标签就不展示。
 - **D21**：同样的内容另有一条**每仓 digest issue**（§14.17）——PR 是审阅现场，issue 是常驻状态；
   无 PR / 休眠仓只能靠后者被看见。
+- **D24（可观测性）**：body 末尾追加一行 `<!-- imgbot-run: <run_id> -->`，Markdown 渲染不可见，
+  **不改变可视内容**；`createPrBody` 不传 `runId` 时（如巡检重建）输出与上游逐字节一致。
 - 页脚四链接 + Optimole 落款按 D7 换为本项目身份，**排版结构不变**。实测落点：
   `📝 docs` = `${PUBLIC_BASE_URL}/docs/`（D13 的自托管文档页，与仪表盘 "Documentation" 同址；
   未配 `PUBLIC_BASE_URL` 时回落本项目 README）；`repo` / `issues` = 本项目仓库；
