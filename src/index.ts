@@ -10,6 +10,7 @@
  */
 import type { Env, RunDescriptor } from "./types";
 import { handleWebhook } from "./ingress/webhook";
+import { handleOps } from "./ops";
 import { handleAuthRoute } from "./dashboard/auth";
 import { handleApiRoute } from "./dashboard/api";
 import {
@@ -185,6 +186,10 @@ async function dispatch(
   if (url.pathname === "/api/hook") {
     // ctx 让合并删分支能在 202 之后继续跑（waitUntil）。
     return handleWebhook(request, env, ctx);
+  }
+  // §15.5 运维只读端点：独立 Bearer token，不接入仪表盘会话。
+  if (url.pathname === "/ops" || url.pathname.startsWith("/ops/")) {
+    return handleOps(request, env);
   }
   // P3 仪表盘：OAuth 三路由（/api/auth/*）
   const auth = await handleAuthRoute(env, request, url);

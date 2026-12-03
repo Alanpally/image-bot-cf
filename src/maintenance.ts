@@ -34,6 +34,12 @@ export const RETENTION_DAYS = {
   imageCache: 180,
   /** `pulls` 与 `runs` 同窗：PRIVACY.md 把"run 历史 + PR 元数据"写作同一条保留期。 */
   pulls: 365,
+  /**
+   * §15.3：裁决语义的长期历史。90 天介于 `runs` 的 365 天与原始日志之间——
+   * CF Workers Logs 7 天、Grafana 14 天都只能看"刚才发生了什么"，
+   * 更早的"为什么这张图没动"只能查 `run_events`（DESIGN §15.4）。
+   */
+  runEvents: 90,
 } as const;
 
 /** DLQ 队列名（wrangler.jsonc `queues.consumers[].dead_letter_queue`）。 */
@@ -54,6 +60,7 @@ export interface PruneCounts {
   deadLetters: number;
   imageCache: number;
   pulls: number;
+  runEvents: number;
 }
 
 interface PruneSpec {
@@ -81,6 +88,7 @@ export async function pruneExpired(
     deadLetters: 0,
     imageCache: 0,
     pulls: 0,
+    runEvents: 0,
   };
 
   const specs: PruneSpec[] = [
@@ -120,6 +128,12 @@ export async function pruneExpired(
         "DELETE FROM pulls WHERE state IN ('closed', 'merged') " +
         "AND COALESCE(closed_at, opened_at) < ?",
       args: [cutoff(nowMs, RETENTION_DAYS.pulls)],
+    },
+    {
+      // §15.3：`ts` 是 toISOString()，字典序 = 时间序（与 runs/deliveries 同口径）。
+      key: "runEvents",
+      sql: "DELETE FROM run_events WHERE ts < ?",
+      args: [cutoff(nowMs, RETENTION_DAYS.runEvents)],
     },
   ];
 

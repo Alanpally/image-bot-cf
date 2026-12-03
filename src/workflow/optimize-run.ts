@@ -44,7 +44,8 @@ import {
   cloneWiki,
   pushWikiChanges,
 } from "../github/wiki-git";
-import { createLog, timed } from "../log";
+import { createEventRecorder } from "../events";
+import { createLog, timed, type Phase } from "../log";
 import { optimizeViaContainer } from "../container/oversize-client";
 import { MAX_CONTAINER_INPUT_BYTES } from "../container/limits";
 import {
@@ -1226,6 +1227,33 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
       return this.wikiPass(event, step);
     }
 
+    const events = createEventRecorder(env, {
+      run_id: runId,
+      repo: params.repo,
+    });
+    /**
+     * `timed` 的薄包装：phase.start 也落 `run_events`，end 带外层测得的
+     * duration_ms；每步结束（含抛错）都 flush，失败只 warn 不影响 run。
+     */
+    const runPhase = async <T>(
+      phase: Phase,
+      fn: () => Promise<T>,
+    ): Promise<T> => {
+      const startedAt = Date.now();
+      events.add({ phase, event: `${phase}.start` });
+      try {
+        const result = await timed(log, phase, fn);
+        events.add({
+          phase,
+          event: `${phase}.end`,
+          duration_ms: Date.now() - startedAt,
+        });
+        return result;
+      } finally {
+        await events.flush();
+      }
+    };
+
     let terminalState: RunState = "done";
     let failure: unknown = null;
     let imagesTotal = 0;
@@ -1250,7 +1278,7 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
       /* §5.4：锁在入口漏斗 `RepoLock.submit()` 里已经抢到（Workflow 实例   */
       /* 由它创建），所以这一步只做记账 + 首次续租。                         */
       /* ---------------------------------------------------------------- */
-      await timed(log, "lock", () => step.do("init-run", STEP_CONFIG.initRun, async () => {
+      await runPhase("lock", () => step.do("init-run", STEP_CONFIG.initRun, async () => {
         await this.heartbeat(runId, installationId, params.repo);
         await env.DB.prepare(
           "INSERT OR IGNORE INTO runs " +
@@ -1273,7 +1301,7 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
       /* ---------------------------------------------------------------- */
       /* ② load-config：默认分支 + 根树 + `.imgbotconfig`                  */
       /* ---------------------------------------------------------------- */
-      const loadedConfig = await timed(log, "config", () => step.do<LoadConfigOutcome>(
+      const loadedConfig = await runPhase("config", () => step.do<LoadConfigOutcome>(
         "load-config",
         STEP_CONFIG.loadConfig,
         async () => {
@@ -1463,7 +1491,7 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
       /* ---------------------------------------------------------------- */
       /* ③ scan-tree：忽略规则 + image_cache 比对 → 分块                   */
       /* ---------------------------------------------------------------- */
-      const scan = await timed(log, "scan", () => step.do<ScanResult>(
+      const scan = await runPhase("scan", () => step.do<ScanResult>(
         "scan-tree",
         STEP_CONFIG.scanTree,
         async () => {
@@ -1641,6 +1669,14 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
             reason: "product_too_large",
             sizeBytes: sourceBytes,
           });
+          events.add({
+            phase: "optimize",
+            event: "decision",
+            level: "info",
+            image_path: entry.path,
+            reason: "product_too_large",
+            payload: { size_bytes: sourceBytes },
+          });
           await env.DB.prepare(IMAGE_CACHE_UPSERT)
             .bind(
               installationId,
@@ -1727,6 +1763,14 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
                   tool: containerTool,
                   sizeBytes: original.length,
                 });
+                events.add({
+                  phase: "optimize",
+                  event: "decision",
+                  level: "info",
+                  image_path: entry.path,
+                  reason: "decode_failed",
+                  payload: { size_bytes: original.length },
+                });
                 return outcome;
               }
               if (
@@ -1754,6 +1798,14 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
               reason,
               tool: containerTool,
               sizeBytes: original.length,
+            });
+            events.add({
+              phase: "optimize",
+              event: "decision",
+              level: "info",
+              image_path: entry.path,
+              reason,
+              payload: { size_bytes: original.length },
             });
             // 负向缓存（§7.3）：确定性"不会更小"结论入库，免得每轮重试。
             // 注意：`too_large` 若是容器给出的 `error:not_smaller`，同样是确定性结论——
@@ -1822,6 +1874,14 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
               reason: "decode_failed",
               sizeBytes: entry.size,
             });
+            events.add({
+              phase: "optimize",
+              event: "decision",
+              level: "info",
+              image_path: entry.path,
+              reason: "decode_failed",
+              payload: { size_bytes: entry.size },
+            });
             return outcome;
           }
           throw err;
@@ -1855,7 +1915,7 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
         const task = batchQueue.shift()!;
         const { index } = task;
         try {
-          const result = await timed(log, "optimize", () => step.do<BatchStepResult>(
+          const result = await runPhase("optimize", () => step.do<BatchStepResult>(
             task.name,
             STEP_CONFIG.optimizeBatch,
             async () => {
@@ -1935,7 +1995,7 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
                 ? `optimize-image-${index}-${j}`
                 : `optimize-image-${index}-r${task.followup}-${j}`;
             try {
-              const single = await timed(log, "optimize", () => step.do<BatchResult>(
+              const single = await runPhase("optimize", () => step.do<BatchResult>(
                 singleName,
                 STEP_CONFIG.optimizeSingle,
                 async () => {
@@ -1958,6 +2018,14 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
                 reason: "memory_wall",
               });
               memorySkipped.push({ path: entry.path, sizeBytes: entry.size });
+              events.add({
+                phase: "optimize",
+                event: "decision",
+                level: "info",
+                image_path: entry.path,
+                reason: "memory_wall",
+                payload: { size_bytes: entry.size },
+              });
             }
           }
         }
@@ -1968,7 +2036,7 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
       /* ---------------------------------------------------------------- */
       /* ⑤ commit：阈值门 → 树（sha 引用）→ commit → 重建 imgbot 分支      */
       /* ---------------------------------------------------------------- */
-      const planned = await timed(log, "commit", () => step.do<CommitPlanOutcome>(
+      const planned = await runPhase("commit", () => step.do<CommitPlanOutcome>(
         "commit",
         STEP_CONFIG.commit,
         async () => {
@@ -2533,7 +2601,7 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
             });
             continue;
           }
-          const result = await timed(log, "commit", () => step.do<ShardDelivery>(
+          const result = await runPhase("commit", () => step.do<ShardDelivery>(
             `commit-shard-${index}`,
             STEP_CONFIG.commitShard,
             async () =>
@@ -2604,7 +2672,7 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
       /* ⑥ open-pr：建/更新 PR（模板逐字复刻）→ D1 pulls 记账              */
       /* ---------------------------------------------------------------- */
       if (committed.status === "committed") {
-        await timed(log, "pr", () => step.do("open-pr", STEP_CONFIG.openPr, async () => {
+        await runPhase("pr", () => step.do("open-pr", STEP_CONFIG.openPr, async () => {
           await this.heartbeat(runId, installationId, params.repo);
 
           // 与 `Stats.ParseStats(commitMessage)` 等价：`[0]` = Total（§2.2）
@@ -2733,7 +2801,7 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
       /* 无新 commit"的仓库内渠道。结论没变就一个 API 调用都不发。          */
       /* ---------------------------------------------------------------- */
       if (committed.status !== "failed") {
-        await timed(log, "report", () => step.do("report-skips", STEP_CONFIG.report, async () => {
+        await runPhase("report", () => step.do("report-skips", STEP_CONFIG.report, async () => {
           // 上报只是可见性，绝不能让 run 变 failed。
           try {
             const exceptional = hasExceptionalSkips(skipSummary);
@@ -2897,7 +2965,7 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
     /* ⑦ cleanup：清暂存 + 终态 + 释放锁（成功/跳过/失败都执行）            */
     /* ------------------------------------------------------------------ */
     try {
-      await timed(log, "finish", () => step.do("cleanup", STEP_CONFIG.cleanup, async () => {
+      await runPhase("finish", () => step.do("cleanup", STEP_CONFIG.cleanup, async () => {
         await this.heartbeat(runId, installationId, params.repo);
         await deleteStagingPrefix(env, runId);
 
@@ -3011,6 +3079,8 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
         err: cleanupErr,
       });
     }
+
+    await events.flush();
 
     if (failure) throw failure;
   }

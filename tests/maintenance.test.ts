@@ -75,7 +75,7 @@ beforeEach(() => {
 /* -------------------------------------------------------------------------- */
 
 describe("pruneExpired", () => {
-  it("六张表各一条 DELETE，时间下界按各自保留窗口（独立语句）", async () => {
+  it("七张表各一条 DELETE，时间下界按各自保留窗口（独立语句）", async () => {
     const db = new FakeD1({ changes: 7 });
 
     const counts = await pruneExpired(envWith(db), NOW);
@@ -87,6 +87,7 @@ describe("pruneExpired", () => {
       "DELETE FROM dead_letters WHERE received_at < ?",
       "DELETE FROM image_cache WHERE optimized_at IS NOT NULL AND optimized_at < ?",
       "DELETE FROM pulls WHERE state IN ('closed', 'merged') AND COALESCE(closed_at, opened_at) < ?",
+      "DELETE FROM run_events WHERE ts < ?",
     ]);
 
     const bounds = db.logs.map((entry) => entry.args[0]);
@@ -97,12 +98,14 @@ describe("pruneExpired", () => {
       iso(-RETENTION_DAYS.deadLetters * DAY_MS), // dead_letters 90 天
       iso(-RETENTION_DAYS.imageCache * DAY_MS), // image_cache 180 天
       iso(-RETENTION_DAYS.pulls * DAY_MS), // pulls 365 天（与 runs 同窗）
+      iso(-RETENTION_DAYS.runEvents * DAY_MS), // run_events 90 天
     ]);
     expect(bounds[1]).toBe("2026-10-19T03:00:00.000Z");
     expect(bounds[2]).toBe("2025-11-18T03:00:00.000Z");
     expect(bounds[3]).toBe("2026-08-20T03:00:00.000Z");
     expect(bounds[4]).toBe("2026-05-22T03:00:00.000Z");
     expect(bounds[5]).toBe("2025-11-18T03:00:00.000Z");
+    expect(bounds[6]).toBe("2026-08-20T03:00:00.000Z");
 
     // 每条语句只有一个绑定参数（时间界）。
     expect(db.logs.every((entry) => entry.args.length === 1)).toBe(true);
@@ -114,6 +117,7 @@ describe("pruneExpired", () => {
       deadLetters: 7,
       imageCache: 7,
       pulls: 7,
+      runEvents: 7,
     });
   });
 
@@ -122,7 +126,7 @@ describe("pruneExpired", () => {
 
     const counts = await pruneExpired(envWith(db), NOW);
 
-    expect(db.logs).toHaveLength(6);
+    expect(db.logs).toHaveLength(7);
     expect(counts).toEqual({
       sessions: 2,
       deliveries: 2,
@@ -130,6 +134,7 @@ describe("pruneExpired", () => {
       deadLetters: 0,
       imageCache: 2,
       pulls: 2,
+      runEvents: 2,
     });
     expect(console.error).toHaveBeenCalled();
   });
@@ -149,6 +154,7 @@ describe("pruneExpired", () => {
       deadLetters: 0,
       imageCache: 0,
       pulls: 0,
+      runEvents: 0,
     });
   });
 });

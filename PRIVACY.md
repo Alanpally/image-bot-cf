@@ -70,6 +70,7 @@ or to train machine learning models.
 | Debug/error captures                        | 90 days                                                            |
 | Image optimization cache (hashes and sizes) | 180 days                                                           |
 | Run history and pull request metadata       | 365 days (open pull requests are kept while they are open)         |
+| Run events (observability)                  | 90 days (event metadata only; no image bytes or tokens)            |
 
 Installation and repository configuration is kept after you uninstall the App:
 uninstalling stops all further access to your repositories but does not delete

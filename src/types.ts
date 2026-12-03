@@ -252,4 +252,9 @@ export interface Env {
    * AES-256-GCM 密文（`v1:<iv-b64>:<ct-b64>`）落库。
    */
   SESSION_ENCRYPTION_KEY?: string;
+  /**
+   * 运维只读端点（`/ops/*`）的 Bearer token（`wrangler secret put OPS_TOKEN`）。
+   * 未配置 = 端点一律 404。
+   */
+  OPS_TOKEN?: string;
 }
