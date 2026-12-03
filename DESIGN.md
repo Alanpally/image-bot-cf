@@ -2007,6 +2007,15 @@ export function createLog(base: Partial<LogFields>): {
 | `pr_limit` | 不进 PR 传参 | 只计数（延后，下轮再处理） |
 | `container_channel` | 不进 PR 传参 | 不披露（执行路径，不是结论） |
 
+**两个稀有码的实测边界（2026-12-03）**
+
+- `unsupported` 在正常管道**理论上不可达**：扫描期只放行 `png/jpe?g/gif/svg`，而
+  `detectFormat()` 对这四个扩展名全部有映射。它保留为防御代码（例如将来放宽扫描正则）。
+- `decode_failed` 依赖 codec 抛错或候选校验失败。完全无效的输入**不一定**进这个码：
+  实测 2048 字节垃圾字节流 + `.jpg` 扩展名，JPEG codec 返回空候选而不是抛错，
+  于是落到 `not_smaller`。语义上这是噪声（"无法解码"被记成"已经最优"），
+  但不影响行为——图仍被跳过并写负向缓存。
+
 新增码时做三件事：在 `src/log.ts` 的枚举注释登记；判断它属于 `SkipReason`、`DeliverySkipReason`
 还是两者都不进；在上表补一行。
 
