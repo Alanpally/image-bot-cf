@@ -75,11 +75,14 @@ async function getRun(env: Env, runId: string): Promise<Response> {
       .slice()
       .reverse();
 
+    // 只回**本条 run 相关**的 PR（契约：确认"这轮有没有开 PR"）。仓内历史 PR 属
+    // 仪表盘 stats 的职责，放这里会把 skipped 的 run 也凑出 20 条噪音。
     const pulls = await env.DB.prepare(
       "SELECT * FROM pulls WHERE installation_id = ?1 AND repo = ?2 " +
+        "AND (pr_number = ?3 OR opened_at >= ?4) " +
         `ORDER BY pr_number DESC LIMIT ${PULL_LIMIT}`,
     )
-      .bind(run.installation_id, run.repo)
+      .bind(run.installation_id, run.repo, run.pr_number ?? -1, run.created_at)
       .all<PullRow>();
 
     return jsonResponse({

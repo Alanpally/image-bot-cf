@@ -72,9 +72,15 @@ class FakeD1 {
     }
 
     if (norm.startsWith("SELECT * FROM pulls WHERE installation_id")) {
+      const [installation, repo, prNumber, openedAt] = args;
       return this.pulls
         .filter(
-          (row) => row.installation_id === args[0] && row.repo === args[1],
+          (row) =>
+            row.installation_id === installation &&
+            row.repo === repo &&
+            (Number(row.pr_number) === Number(prNumber) ||
+              (row.opened_at != null &&
+                String(row.opened_at) >= String(openedAt))),
         )
         .sort((a, b) => Number(b.pr_number) - Number(a.pr_number))
         .slice(0, limit);
@@ -216,6 +222,7 @@ describe("/ops/run/:id", () => {
         repo: "acme/site",
         state: "done",
         error: null,
+        pr_number: 9,
         created_at: iso(-2 * HOUR),
       },
     ],
@@ -229,24 +236,27 @@ describe("/ops/run/:id", () => {
         installation_id: 42,
         repo: "acme/site",
         pr_number: 5,
-        state: "open",
+        state: "closed",
+        opened_at: iso(-3 * HOUR),
       },
       {
         installation_id: 42,
         repo: "acme/site",
         pr_number: 9,
         state: "open",
+        opened_at: iso(-1 * HOUR),
       },
       {
         installation_id: 42,
         repo: "acme/other",
         pr_number: 99,
         state: "open",
+        opened_at: iso(-1 * HOUR),
       },
     ],
   });
 
-  it("返回 run + events（ts 升序）+ pulls（pr_number 倒序）", async () => {
+  it("返回 run + events（ts 升序）+ 只回本条 run 的 pull", async () => {
     const res = await handleOps(
       opsRequest("/ops/run/run-1"),
       envWith(new FakeD1(seed())),
@@ -267,7 +277,8 @@ describe("/ops/run/:id", () => {
     expect(body.run.run_id).toBe("run-1");
     expect(body.run.error).toBeNull();
     expect(body.events.map((event) => event.id)).toEqual(["e1", "e2", "e3"]);
-    expect(body.pulls.map((pull) => pull.pr_number)).toEqual([9, 5]);
+    // 5 是 run 之前开的旧 PR（且不是本 run 的 pr_number），99 属别的仓：都不该出现。
+    expect(body.pulls.map((pull) => pull.pr_number)).toEqual([9]);
     expect(body.truncated).toBe(false);
   });
 
