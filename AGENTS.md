@@ -37,6 +37,8 @@ node scripts/chaos-webhook.mjs   # CHAOS_REPO / CHAOS_INSTALLATION_ID 可覆盖�
 | run 终态                      | `wrangler d1 execute image-bot-db --remote --command "SELECT state, images_optimized, pr_number, error FROM runs ORDER BY created_at DESC LIMIT 1"` |
 | 步级输出（跳过原因/优化明细） | `wrangler workflows instances describe optimize-run <run_id>`（JSON 为转义串，grep 用 `reason[^,}]*` 之类宽容模式）                                 |
 | 文案/徽章                     | PR body 与 commit 的 `verification` 字段（REST 提交无徽章属正常——见 §4.3，徽章走 GraphQL 通道）                                                     |
+| 单次 run 全时间线             | `curl -s -H "Authorization: Bearer $(cat ~/.config/imgbot/ops-token)" https://imgbot.alanpally.com/ops/run/<run_id>`（run + events + pulls 一次拿全）                                    |
+| 卡死 / DLQ / 最近 run         | `curl -s -H "Authorization: Bearer $(cat ~/.config/imgbot/ops-token)" https://imgbot.alanpally.com/ops/health` |
 
 **清理仪式（2026-12-02 踩过，代价是 20 个 PR）**
 
