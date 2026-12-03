@@ -252,13 +252,16 @@ export async function handleDeadLetterBatch(
 }
 
 /**
- * §15.6 业务自检：每 30 分钟巡检后跑一次，只判「D1 才知道」的两件事——卡死的 run 与
- * DLQ 积压。**条件为零时什么都不发**：Grafana 规则因此可以只写 `count > 0 in 15m`，
- * 且不会每 30 分钟往日志里塞两条"一切正常"。
+ * §15.6 业务自检：每 30 分钟巡检后跑一次，判「D1 才知道」的三件事——卡死的 run、
+ * DLQ 积压、以及短时间内的 PR 开闸量。**条件为零时什么都不发**：Grafana 规则因此
+ * 可以只写 `count > 0 in 15m`，且不会每 30 分钟往日志里塞"一切正常"。
  *
  * 与 `/ops/health` 同口径（同一个 30 分钟窗口）；区别只是这里推日志、那边按需查。
  */
 export const STUCK_RUN_MS = 30 * 60 * 1000;
+/** PR 开闸告警：1 小时内新开的 PR 数达到一次 run 的片数硬顶（20）。 */
+export const PR_BURST_WINDOW_MS = 60 * 60 * 1000;
+export const PR_BURST_THRESHOLD = 20;
 
 export async function reportHealth(
   env: Env,
@@ -289,6 +292,24 @@ export async function reportHealth(
         msg: "dead letters pending",
         count: dlq?.n ?? 0,
         oldest: dlq?.oldest ?? null,
+      });
+    }
+
+    // 2026-12-02 清理事故：一次 scoped 配置恢复一口气开了 20 个 PR。20 正好是
+    // MAX_PR_SHARDS（一次 run 的片数硬顶），到线就提示人工确认是"满片波次"还是事故。
+    const burstSince = new Date(nowMs - PR_BURST_WINDOW_MS).toISOString();
+    const burst = await env.DB.prepare(
+      "SELECT COUNT(*) AS n FROM pulls WHERE opened_at >= ?1",
+    )
+      .bind(burstSince)
+      .first<{ n: number }>();
+    if ((burst?.n ?? 0) >= PR_BURST_THRESHOLD) {
+      log.warn({
+        event: "health.pr_burst",
+        msg: "too many PRs opened in the last hour",
+        count: burst?.n ?? 0,
+        threshold: PR_BURST_THRESHOLD,
+        window_ms: PR_BURST_WINDOW_MS,
       });
     }
   } catch (err) {

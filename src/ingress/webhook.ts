@@ -45,12 +45,22 @@ export async function handleWebhook(
     const rawBody = await request.arrayBuffer();
 
     // ② HMAC
+    const signature = request.headers.get(SIGNATURE_HEADER);
     const verified = await verifyWebhookSignature(
       env.GITHUB_WEBHOOK_SECRET,
       rawBody,
-      request.headers.get(SIGNATURE_HEADER),
+      signature,
     );
     if (!verified) {
+      // 只记原因与 GitHub 的关联头，不记 body / 签名 / secret。扫描器也会打这个
+      // 端点，所以 Grafana 规则按"15 分钟突增"而不是 count>0 判。
+      log.warn({
+        event: "webhook.rejected",
+        reason: signature ? "invalid_signature" : "missing_signature",
+        delivery_id: request.headers.get("x-github-delivery") ?? undefined,
+        github_event: request.headers.get("x-github-event") ?? undefined,
+        msg: "webhook signature rejected",
+      });
       return json({ ok: false, error: "unauthorized" }, 401);
     }
 

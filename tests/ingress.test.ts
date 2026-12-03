@@ -463,7 +463,8 @@ describe("handleWebhook", () => {
     { added: ["img/logo.png"], modified: [], removed: [] },
   ]);
 
-  it("坏签名 → 401 且不入队", async () => {
+  it("坏签名 → 401、不入队，并记 webhook.rejected", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     const { env, sent } = createHarness();
     const response = await handleWebhook(
       await hookRequest(pushEvent, {
@@ -476,9 +477,21 @@ describe("handleWebhook", () => {
 
     expect(response.status).toBe(401);
     expect(sent).toHaveLength(0);
+
+    const rejected = warn.mock.calls
+      .map((call) => call[0] as Record<string, unknown>)
+      .find((record) => record.event === "webhook.rejected");
+    expect(rejected).toMatchObject({
+      reason: "invalid_signature",
+      delivery_id: "d-1",
+      github_event: "push",
+      level: "warn",
+    });
+    warn.mockRestore();
   });
 
-  it("缺签名头 → 401", async () => {
+  it("缺签名头 → 401，并记 webhook.rejected/missing_signature", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     const { env, sent } = createHarness();
     const response = await handleWebhook(
       await hookRequest(pushEvent, {
@@ -490,6 +503,17 @@ describe("handleWebhook", () => {
     );
     expect(response.status).toBe(401);
     expect(sent).toHaveLength(0);
+
+    const rejected = warn.mock.calls
+      .map((call) => call[0] as Record<string, unknown>)
+      .find((record) => record.event === "webhook.rejected");
+    expect(rejected).toMatchObject({
+      reason: "missing_signature",
+      delivery_id: "d-missing",
+      github_event: "push",
+      level: "warn",
+    });
+    warn.mockRestore();
   });
 
   it("合法 push → 202 且恰好 send 1 次（json 内容类型）", async () => {

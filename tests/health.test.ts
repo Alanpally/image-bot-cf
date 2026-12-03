@@ -6,7 +6,12 @@
  */
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { STUCK_RUN_MS, reportHealth } from "../src/maintenance";
+import {
+  PR_BURST_THRESHOLD,
+  PR_BURST_WINDOW_MS,
+  STUCK_RUN_MS,
+  reportHealth,
+} from "../src/maintenance";
 import type { Env } from "../src/types";
 
 const NOW = Date.parse("2026-12-03T08:00:00Z");
@@ -14,7 +19,9 @@ const NOW = Date.parse("2026-12-03T08:00:00Z");
 interface Seed {
   stuck: number;
   dlq: { n: number; oldest: string | null };
-  failOn?: "stuck" | "dlq";
+  /** 1 小时内新开的 PR 数；缺省 0。 */
+  prs?: number;
+  failOn?: "stuck" | "dlq" | "prs";
 }
 
 class FakeD1 {
@@ -32,12 +39,15 @@ class FakeD1 {
         ? "dlq"
         : norm.includes("state = 'running'")
           ? "stuck"
-          : null;
+          : norm.includes("FROM pulls WHERE opened_at")
+            ? "prs"
+            : null;
       if (self.seed.failOn && self.seed.failOn === kind) {
         throw new Error("boom");
       }
       if (kind === "stuck") return { n: self.seed.stuck };
       if (kind === "dlq") return self.seed.dlq;
+      if (kind === "prs") return { n: self.seed.prs ?? 0 };
       return null;
     };
 
@@ -65,12 +75,18 @@ afterEach(() => {
 });
 
 describe("reportHealth", () => {
-  it("卡死与积压都为零时，一条日志都不发", async () => {
+  it("卡死、积压、PR 都未到阈值时，一条日志都不发", async () => {
     const error = vi.spyOn(console, "error").mockImplementation(() => {});
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
 
     await reportHealth(
-      envWith(new FakeD1({ stuck: 0, dlq: { n: 0, oldest: null } })),
+      envWith(
+        new FakeD1({
+          stuck: 0,
+          dlq: { n: 0, oldest: null },
+          prs: PR_BURST_THRESHOLD - 1,
+        }),
+      ),
       NOW,
     );
 
@@ -114,6 +130,30 @@ describe("reportHealth", () => {
     expect(record.event).toBe("health.dlq_backlog");
     expect(record.count).toBe(3);
     expect(record.oldest).toBe("2026-12-02T00:00:00.000Z");
+  });
+
+  it("1 小时内新开 PR 达到片数硬顶时发 health.pr_burst", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const db = new FakeD1({
+      stuck: 0,
+      dlq: { n: 0, oldest: null },
+      prs: PR_BURST_THRESHOLD,
+    });
+
+    await reportHealth(envWith(db), NOW);
+
+    const query = db.seen.find((entry) =>
+      entry.sql.includes("FROM pulls WHERE opened_at"),
+    );
+    expect(query?.args).toEqual([
+      new Date(NOW - PR_BURST_WINDOW_MS).toISOString(),
+    ]);
+
+    const [record] = records(warn);
+    expect(record.event).toBe("health.pr_burst");
+    expect(record.count).toBe(PR_BURST_THRESHOLD);
+    expect(record.threshold).toBe(PR_BURST_THRESHOLD);
+    expect(record.level).toBe("warn");
   });
 
   it("自检自身报错时退成一条 warn，不抛出", async () => {
