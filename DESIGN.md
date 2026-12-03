@@ -1977,11 +1977,33 @@ export function createLog(base: Partial<LogFields>): {
 | `too_large` | 每图 | 内联不可处理（>8MP / >15MB）且容器未救回 |
 | `decode_failed` | 每图 | 解码失败，或容器产物结构校验不过 |
 | `product_too_large` | 每图 | 产物 >20MB，超过签名提交通道。与 `too_large` 不是一回事：一个卡在**输入/算力**，一个卡在**交付通道**，补救手段也不同 |
-| `memory_wall` | 每图 | 128MB 内存墙丢弃 |
+| `out_of_memory` | 每图 | 128MB 内存墙丢弃（与 `DeliverySkipReason.out_of_memory` 同名，一套词汇） |
 | `container_channel` | 每图 | 实际发出容器请求（含未被救回），`payload.rescued` 区分结果 |
 | `cache_hit` | **每轮一行** | 扫描期 `image_cache` 命中，`payload` 带 replayed / own_artifact / negative 拆分 |
 | `ignored` | **每轮一行** | 扫描期 `ignoredFiles` 过滤 |
 | `pr_limit` | **每轮一行** | 分片上限（D19 `maxFilesPerPr` + `MAX_PR_SHARDS = 20`）导致新图延后 |
+
+**两套词汇的映射（`decision.reason` ↔ `DeliverySkipReason` ↔ PR 披露）**
+
+`decision.reason` 是**事件维度**（8+ 个码，进 `run_events` 与日志）；`DeliverySkipReason`
+（`src/types.ts`）是**交付文案维度**，只覆盖"交付期跳过"，PR body 的 `skipReasonCopy()`
+按它渲染英文。两者不是同一个枚举，靠下表对齐：
+
+| `decision.reason` | `DeliverySkipReason` | PR body 披露（D20） |
+| --- | --- | --- |
+| `not_smaller` | — | 只计数，不逐条 |
+| `too_large` | — | 逐条（异常项） |
+| `out_of_memory` | `out_of_memory` | 逐条（异常项） |
+| `product_too_large` | `product_too_large` | 逐条（异常项） |
+| `decode_failed` | — | 逐条（异常项） |
+| `unsupported` | — | 逐条（异常项） |
+| `ignored` | — | 不披露（由配置决定） |
+| `cache_hit` | — | 不披露 |
+| `pr_limit` | — | 只计数（延后，下轮再处理） |
+| `container_channel` | — | 不披露（执行路径，不是结论） |
+
+新增码时两件事都要做：在 `src/log.ts` 的枚举注释里登记，并在上面的表里指明它属于
+"事件维度"还是也进"交付文案维度"。
 
 聚合码（`cache_hit` / `ignored` / `pr_limit`）刻意不逐张落行：一轮 1153 张图逐行写会淹没时间线，
 也会吃掉 500 行的图级封顶。`unsupported` 只经通用分支写入，尚未单独验证。

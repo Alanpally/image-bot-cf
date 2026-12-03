@@ -2085,7 +2085,7 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
                 msg: `${entry.path}: 128MB memory wall on a single image; skipping (out_of_memory)`,
                 path: entry.path,
                 size_bytes: entry.size,
-                reason: "memory_wall",
+                reason: "out_of_memory",
               });
               memorySkipped.push({ path: entry.path, sizeBytes: entry.size });
               events.add({
@@ -2093,7 +2093,7 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
                 event: "decision",
                 level: "info",
                 image_path: entry.path,
-                reason: "memory_wall",
+                reason: "out_of_memory",
                 payload: { size_bytes: entry.size },
               });
             }

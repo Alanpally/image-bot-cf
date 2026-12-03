@@ -32,7 +32,7 @@ export interface LogFields {
   run_id?: string;
   repo?: string;
   phase?: Phase;
-  /** 仅 `decision`：not_smaller|memory_wall|too_large|unsupported|cache_hit|ignored|container_channel|pr_limit */
+  /** 仅 `decision`：not_smaller|out_of_memory|too_large|unsupported|cache_hit|ignored|container_channel|pr_limit */
   reason?: string;
   /** 仅 `*.end`。 */
   duration_ms?: number;
