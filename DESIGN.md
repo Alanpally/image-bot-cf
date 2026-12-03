@@ -2012,9 +2012,13 @@ export function createLog(base: Partial<LogFields>): {
 - `unsupported` 在正常管道**理论上不可达**：扫描期只放行 `png/jpe?g/gif/svg`，而
   `detectFormat()` 对这四个扩展名全部有映射。它保留为防御代码（例如将来放宽扫描正则）。
 - `decode_failed` 依赖 codec 抛错或候选校验失败。完全无效的输入**不一定**进这个码：
-  实测 2048 字节垃圾字节流 + `.jpg` 扩展名，JPEG codec 返回空候选而不是抛错，
-  于是落到 `not_smaller`。语义上这是噪声（"无法解码"被记成"已经最优"），
-  但不影响行为——图仍被跳过并写负向缓存。
+  实测 2048 字节垃圾字节流 + `.jpg`，机制是 `stripMetadata()` 原样返回、`reoptimizeHuffman()`
+  返回 null，于是**唯一候选就是输入本身**，`candidate.length < originalSize` 不成立 →
+  落到 `not_smaller`。后果不只是措辞不准：`not_smaller` 不在 D20 的披露清单里，
+  所以损坏的资源既不会被维护者看到，又会被写进负向缓存、永不重试——这是个**诊断盲点**。
+  判定信号其实已有：`readDeclaredHeader()` 对这类输入返回 null，可作为"无法解析"的代理。
+  但该解析器只覆盖 png/jpeg/gif，若把它直接当成解码判据，可能把"解析器不认识的合法图"
+  误判成 `decode_failed` 而不再优化——所以目前**不改判据**，只记录该盲点。
 
 新增码时做三件事：在 `src/log.ts` 的枚举注释登记；判断它属于 `SkipReason`、`DeliverySkipReason`
 还是两者都不进；在上表补一行。
