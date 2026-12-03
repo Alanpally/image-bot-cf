@@ -1,6 +1,6 @@
 # 待办与当前状态
 
-> **最后核对：2026-12-02（UTC）**。依据：线上部署列表、远程 D1 查询、GitHub API 只读查询。
+> **最后核对：2026-12-03（UTC）**。依据：线上部署列表、远程 D1 查询、GitHub API 只读查询。
 > 维护方式：每次核对更新本文件与上面的日期；做完的条目直接删掉（历史在 git 与 `DESIGN.md`）。
 > 表里的行数、版本号都是快照 —— 复核用文末的命令重新取值。
 
@@ -8,14 +8,14 @@
 
 | 项                     | 值                                                                                            |
 | ---------------------- | --------------------------------------------------------------------------------------------- |
-| 线上版本               | `71ee3cea`（2026-12-02，含可观测性：logpush/logs/traces/issues + OTLP destinations） |
-| 单测                   | `npm test` → 41 files / **725 tests** 全绿                                                    |
+| 线上版本               | `1c5987d3`（代码 = `3dd767c`，PR #78 已合并；其后 main 只有文档改动） |
+| 单测                   | `npm test` → 44 files / **745 tests** 全绿 |
 | `/healthz`             | 200                                                                                           |
 | R2 `image-bot-staging` | 规则：multipart abort 7d + `staging-expire-1d`                                                |
-| 可观测性               | Logpush→R2 有当日批次；OTLP→Grafana `grafana-logs`/`grafana-traces` 均有 `last_complete`；CF 面板 logs/traces 可见 |
+| 可观测性               | Logpush→R2 与 OTLP→Grafana 均持续投递；`run_events` 485 行（90 天）；`/ops/run`、`/ops/health` 已上线；Grafana 两条邮件规则（stuck_run / dlq_backlog）与 CF Issues 在位 |
 | `sessions`             | 2 行，均带 refresh token（AES-GCM `v1:`）                                                     |
 | 测试仓                 | `org-notes` enabled=1、`wallpapers` enabled=1、`pictures` enabled=0、`image-bot-cf` enabled=0 |
-| 残留                   | 0 个 open PR、0 个 open `pulls` 行、0 条 `dead_letters`、`image_cache` 555 行                 |
+| 残留                   | 0 个 open PR、0 个 open `pulls` 行、0 条 `dead_letters`、`image_cache` 506 行 |
 
 ## A. 挂在外面的 / 需要外部动作
 
