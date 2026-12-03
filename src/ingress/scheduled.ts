@@ -30,10 +30,12 @@ import {
   parseInstallationRepos,
   stalePullNumbers,
   prOverridesFromConfig,
+  resolvePullState,
   scheduleGate,
   selectSweepTargets,
   shouldRebuildPr,
   type CommitAuthorLike,
+  type PullDetailState,
   type SweepRepoRow,
   type SweepRunRow,
   type SweepTarget,
@@ -531,6 +533,30 @@ interface TipCommit {
   committedAt: string | null;
 }
 
+/**
+ * D23：取单个 PR 的终态。open 列表只能证明"已不在 open 里"，合并/关闭要再问一次详情。
+ * 404 → null（PR/仓库不可见，调用方按 closed 兜底）；其它错误由调用方决定是否重试。
+ */
+async function fetchPullDetail(
+  token: string,
+  owner: string,
+  repo: string,
+  prNumber: number,
+): Promise<PullDetailState | null> {
+  const res = await requestOrNull(
+    token,
+    repoPath(owner, repo, `/pulls/${prNumber}`),
+  );
+  if (!res) return null;
+  const body = res.body as Record<string, unknown> | null;
+  if (body === null || typeof body !== "object") return null;
+  return {
+    state: typeof body.state === "string" ? body.state : null,
+    mergedAt: typeof body.merged_at === "string" ? body.merged_at : null,
+    closedAt: typeof body.closed_at === "string" ? body.closed_at : null,
+  };
+}
+
 async function fetchTipCommit(
   token: string,
   owner: string,
@@ -574,10 +600,12 @@ async function fetchTipCommit(
 }
 
 /**
- * D23：把 `pulls` 里"数据库说开着、GitHub 上已不在 open 列表"的行标成 `closed`。
+ * D23：把 `pulls` 里"数据库说开着、GitHub 上已不在 open 列表"的行回写成终态。
  *
  * 每轮每仓最多一次 `GET /pulls?state=open`（只在有 open 行时才发）。分片上限是 20 PR/run，
  * 一页 100 足够；真超过一页说明状态早就脏了，截断处理、下一轮再收。
+ * 对差集里的每个 PR 再取一次详情，用 `merged_at` 区分 merged / closed；详情读取失败
+ * 时保留 open，下一轮重试，避免把合并记录永久写成 closed。
  */
 async function reconcilePullStates(
   env: Env,
@@ -611,21 +639,73 @@ async function reconcilePullStates(
   if (stale.length === 0) return;
 
   const now = new Date().toISOString();
+  let merged = 0;
+  let closed = 0;
+  let unreadable = 0;
+
   for (const prNumber of stale) {
-    await env.DB.prepare(
-      "UPDATE pulls SET state = 'closed', closed_at = ? " +
-        "WHERE installation_id = ? AND repo = ? AND pr_number = ?",
+    let detail: PullDetailState | null;
+    try {
+      detail = await fetchPullDetail(token, owner, repo, prNumber);
+    } catch (error) {
+      // 5xx / 网络：保留 open，下一轮再试。不能为了收敛速度丢掉 merged 判别。
+      unreadable += 1;
+      log.warn({
+        event: "sweep.pull_state_failed",
+        sweep: "pr_poison",
+        repo: repoFullName,
+        pr_number: prNumber,
+        msg: "failed to read pull detail; leaving row open",
+        err: error,
+      });
+      continue;
+    }
+
+    if (!detail) {
+      // 404：PR/仓库已不可见，沿用旧口径按 closed 收敛，避免每轮重复请求。
+      log.warn({
+        event: "sweep.pull_state_missing",
+        sweep: "pr_poison",
+        repo: repoFullName,
+        pr_number: prNumber,
+        msg: "pull detail not found; marking row closed",
+      });
+    }
+
+    const resolved = detail
+      ? resolvePullState(detail, now)
+      : { state: "closed" as const, closedAt: now };
+    if (!resolved) continue;
+
+    const result = await env.DB.prepare(
+      "UPDATE pulls SET state = ?, closed_at = ? " +
+        "WHERE installation_id = ? AND repo = ? AND pr_number = ? AND state = 'open'",
     )
-      .bind(now, installationId, repoFullName, prNumber)
+      .bind(
+        resolved.state,
+        resolved.closedAt,
+        installationId,
+        repoFullName,
+        prNumber,
+      )
       .run();
+    if ((result.meta?.changes ?? 0) === 0) continue;
+    if (resolved.state === "merged") merged += 1;
+    else closed += 1;
   }
-  log.info({
-    event: "sweep.pull_rows_closed",
-    sweep: "pr_poison",
-    repo: repoFullName,
-    count: stale.length,
-    msg: "marked pull row(s) closed (no longer open on GitHub)",
-  });
+
+  if (merged + closed > 0) {
+    log.info({
+      event: "sweep.pull_rows_reconciled",
+      sweep: "pr_poison",
+      repo: repoFullName,
+      count: merged + closed,
+      merged,
+      closed,
+      ...(unreadable > 0 ? { unreadable } : {}),
+      msg: "reconciled pull row(s) with GitHub state",
+    });
+  }
 }
 
 async function recoverRepoPr(

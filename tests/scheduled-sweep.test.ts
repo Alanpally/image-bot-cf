@@ -66,6 +66,10 @@ interface BranchState {
 function fakeGithub(opts: {
   branches: string[];
   branchState?: Record<string, BranchState>;
+  pullDetails?: Record<
+    number,
+    { state?: string; merged_at?: string | null; closed_at?: string | null }
+  >;
 }) {
   const calls: Call[] = [];
   const state = opts.branchState ?? {};
@@ -140,6 +144,19 @@ function fakeGithub(opts: {
       return json([]);
     }
 
+    // D23：单个 PR 详情（merged/closed 判别）。
+    const pullDetail = /\/pulls\/(\d+)$/.exec(path);
+    if (method === "GET" && pullDetail) {
+      const number = Number(pullDetail[1]);
+      return json({
+        number,
+        state: "closed",
+        merged_at: null,
+        closed_at: null,
+        ...opts.pullDetails?.[number],
+      });
+    }
+
     // 根树：没有 .imgbotconfig → 用内置模板。
     if (method === "GET" && /\/git\/trees\//.test(path)) {
       return json({ tree: [{ path: "README.md", type: "blob", sha: "abc" }] });
@@ -155,14 +172,32 @@ function fakeGithub(opts: {
   return { calls, fetchImpl };
 }
 
+interface DbUpdate {
+  sql: string;
+  args: unknown[];
+}
+
 /** 只提供巡检需要的 D1：repos 表里有一个有历史的仓库。 */
-function sweepEnv(): Env {
+function sweepEnv(
+  opts: {
+    openPulls?: Array<{ pr_number: number }>;
+    updates?: DbUpdate[];
+  } = {},
+): Env {
   const db = {
     prepare(sql: string) {
       return {
-        bind: () => ({
+        bind: (...args: unknown[]) => ({
           first: async () => null,
-          all: async () => ({ results: [] }),
+          all: async () => ({
+            results: sql.includes("SELECT pr_number FROM pulls")
+              ? (opts.openPulls ?? [])
+              : [],
+          }),
+          run: async () => {
+            opts.updates?.push({ sql, args });
+            return { meta: { changes: 1 } };
+          },
         }),
         first: async () => null,
         all: async () => ({
@@ -266,5 +301,68 @@ describe("runPrPoisonSweep：多分片补 PR", () => {
     expect(
       fake.calls.filter((call) => call.url.pathname.endsWith("/pulls")),
     ).toHaveLength(0);
+  });
+});
+
+describe("runPrPoisonSweep：D23 merged 回写", () => {
+  it("按 merged_at 区分 merged/closed，并用 GitHub 的关闭时间", async () => {
+    const updates: DbUpdate[] = [];
+    const fake = fakeGithub({
+      branches: [],
+      pullDetails: {
+        7: {
+          merged_at: "2026-11-16T10:00:00Z",
+          closed_at: "2026-11-16T10:00:01Z",
+        },
+        8: { merged_at: null, closed_at: "2026-11-17T01:00:00Z" },
+      },
+    });
+    vi.stubGlobal("fetch", fake.fetchImpl);
+
+    await runPrPoisonSweep(
+      sweepEnv({ openPulls: [{ pr_number: 7 }, { pr_number: 8 }], updates }),
+      NOW,
+    );
+
+    expect(updates).toHaveLength(2);
+    expect(updates[0].sql).toContain("SET state = ?");
+    expect(updates[0].sql).toContain("AND state = 'open'");
+    expect(updates[0].args).toEqual([
+      "merged",
+      "2026-11-16T10:00:00Z",
+      1,
+      REPO_FULL,
+      7,
+    ]);
+    expect(updates[1].args).toEqual([
+      "closed",
+      "2026-11-17T01:00:00Z",
+      1,
+      REPO_FULL,
+      8,
+    ]);
+  });
+
+  it("详情读取失败 → 保留 open，不写库（下一轮重试）", async () => {
+    const updates: DbUpdate[] = [];
+    const fake = fakeGithub({ branches: [] });
+    const base = fake.fetchImpl;
+    vi.stubGlobal(
+      "fetch",
+      async (input: string | URL | Request, init?: RequestInit) => {
+        const url = new URL(typeof input === "string" ? input : String(input));
+        if (/\/pulls\/7$/.test(url.pathname)) {
+          return new Response("boom", { status: 500 });
+        }
+        return base(input, init);
+      },
+    );
+
+    await runPrPoisonSweep(
+      sweepEnv({ openPulls: [{ pr_number: 7 }], updates }),
+      NOW,
+    );
+
+    expect(updates).toHaveLength(0);
   });
 });

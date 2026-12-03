@@ -141,8 +141,8 @@ export function shouldRebuildPr(input: PrPoisonInput): boolean {
  * - 仪表盘 stats 里那些 PR 看起来一直开着；
  * - `pulls` 的保留策略只裁 `closed|merged`（PR #54），这些行因此永远不被裁。
  *
- * 以 GitHub 的 open 列表为准做差集：数据库说开着、GitHub 说没有 → 置 `closed`。
- * 不区分 merged 还是 closed（那需要逐个 PR 再查一次，而两者对保留/展示的语义相同）。
+ * 以 GitHub 的 open 列表为准做差集：数据库说开着、GitHub 说没有 → 需要回写。
+ * 具体是 merged 还是 closed 由 `resolvePullState` 判别（每个 stale PR 多一次详情请求）。
  */
 export function stalePullNumbers(
   databaseOpen: readonly number[],
@@ -150,6 +150,38 @@ export function stalePullNumbers(
 ): number[] {
   const open = new Set(githubOpen);
   return databaseOpen.filter((number) => !open.has(number));
+}
+
+/** `GET /pulls/{n}` 里与状态判定相关的字段。 */
+export interface PullDetailState {
+  /** GitHub 的 `state`：`open` / `closed`。 */
+  state: string | null;
+  mergedAt: string | null;
+  closedAt: string | null;
+}
+
+/** 对账后要写回 `pulls` 的终态。 */
+export interface ResolvedPullState {
+  state: "merged" | "closed";
+  closedAt: string;
+}
+
+/**
+ * 把单个 PR 的详情折成 `pulls.state`（D23）。
+ *
+ * `merged_at` 是 merged/closed 的唯一判别式；`state === "open"` 说明 open 列表快照
+ * 已经过期（两次请求之间被重新打开），返回 null 让调用方跳过，下一轮再收。
+ * 关闭时间优先用 GitHub 的时间戳，缺失才回退到本轮 now。
+ */
+export function resolvePullState(
+  detail: PullDetailState,
+  nowIso: string,
+): ResolvedPullState | null {
+  if (detail.state === "open") return null;
+  if (detail.mergedAt) {
+    return { state: "merged", closedAt: detail.mergedAt };
+  }
+  return { state: "closed", closedAt: detail.closedAt ?? nowIso };
 }
 
 /** 巡检重建的 PR 内容。 */

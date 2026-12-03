@@ -1065,8 +1065,10 @@ function renderPulls(repo, pulls) {
     item.append(summary);
     const dates = node("div", "pull-dates");
     dates.append(node("span", "", `Opened ${formatDate(pull.openedAt)}`));
-    if (pull.closedAt)
-      dates.append(node("span", "", `Closed ${formatDate(pull.closedAt)}`));
+    if (pull.closedAt) {
+      const label = pull.state === "merged" ? "Merged" : "Closed";
+      dates.append(node("span", "", `${label} ${formatDate(pull.closedAt)}`));
+    }
     item.append(dates);
     list.append(item);
   });
