@@ -1959,6 +1959,11 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
                 outcome.skipped.push(...one.skipped);
               }
 
+              // 缓冲必须在**本回调内**落库：step 回调与编排层不在同一 isolate，
+              // 回调里 `events.add` 的行若留到 runPhase.finally 再 flush 就是丢
+              // （2026-12-03 真仓验收：1153 张图、1100+ 次跳过，run_events 里 0 行 decision）。
+              await events.flush();
+
               return outcome;
             },
           ));
@@ -2003,7 +2008,9 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
                   await this.heartbeat(runId, installationId, params.repo);
                   const { client } = await githubContext(env, installationId);
                   const codecs = await getCodecSet();
-                  return optimizeOne(entry, client, codecs);
+                  const single = await optimizeOne(entry, client, codecs);
+                  await events.flush();
+                  return single;
                 },
               ));
               batchResults.push(single);
