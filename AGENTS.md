@@ -63,6 +63,11 @@ node scripts/chaos-webhook.mjs   # CHAOS_REPO / CHAOS_INSTALLATION_ID 可覆盖�
 - 收尾别只删分支：`pulls` 里对应的行也要一起收（`UPDATE pulls SET state='closed' … WHERE state='open'`），
   否则要等下一轮 30 分钟巡检才对齐；`image_cache` 里为该仓新写入的行也要删。
 - 用 `ignoredFiles` 缩范围时，**缩的是"扫什么"，不是"跑不跑"**：任何 push 都会产出一个完整 run。
+- digest issue（D21）在**异常项出现时会自动重开**：收尾要一并关闭，并复位
+  `repos.report_issue_state` / `report_fingerprint`（注意列名是 `report_fingerprint`）。
+- `.imgbotconfig` 的 `ignoredFiles` 是**原始正则**（`new RegExp`），可以用负向前瞻
+  `^(?!dir/(A|B))` 把真仓验收精确收窄到几个文件——2026-12-03 用它把 pictures 的
+  验收压到 2 张图、约 2 分钟，避免又跑一轮全仓 20 个 PR。
 - 仓库已开启 **Automatically delete head branches**（2026-12-02）：合并 PR 后不再积累 `imgbot*`/feature 分支；
   之前积下的 36 条已清空。
 
@@ -91,7 +96,33 @@ node scripts/chaos-webhook.mjs   # CHAOS_REPO / CHAOS_INSTALLATION_ID 可覆盖�
   `heads/imgbot-staging-<runId>`（**按 run 唯一**，2026-11-17 修掉并发 run 互踩；commit 步用完即删），
   再一次性 force 落 `imgbot`。
 - **REST Git Data API 不服务 `.wiki` 仓**（判别实验见 DESIGN §11）——wiki 走 `wiki-git.ts`（isomorphic-git，需 `nodejs_compat`）。
+- **大请求体会被 401**：`POST /git/blobs` 的 JSON 载荷 8MB 正常、约 14MB 起返回
+  `Bad credentials`（与 token、`Expect`、HTTP 版本都无关）。所以 >20MB 的二进制进不了仓，
+  2026-12-03 验证 `product_too_large` 时就卡在这里。
 - GitHub App 的 webhook 里 `installation`/`installation_repositories` 无订阅选项（自动投递）；Recent Deliveries 不显示 = webhook 未激活。
+
+### 可观测性（DESIGN §15，每条都踩过）
+
+- **Logpush 有第二道闸**：只建 job 不投递，Worker 配置里必须有 `"logpush": true`（面板等价物
+  Settings → Observability → Enable）。缺它时 job 仍是 `enabled: true`、`last_complete: null`、
+  `last_error: null`，**不报错**。
+- **`last_complete` 不能当健康信号**：投递成功后它可能长期为 `null`；判活看 R2 里有没有当日对象。
+- **OTLP destination 的 `authorization` 读取恒为 `null`**（脱敏），不代表没配；判错只看 `jobStatus.last_error`。
+- **容器 stdout 没有 Logpush 数据集**（Containers FAQ 说可以导出，账号级数据集清单里没有）。
+  能查的是镜像进 Worker 日志的 `optimize.container_ran`（`tool` / `runtime` / `input_mb` / `output_mb`）。
+- **`run_events` 的 `decision` 必须在 `step.do` 回调内 flush**：回调与编排层不在同一 isolate，
+  留到 `runPhase.finally` 会整批丢失（2026-12-03 真仓：1153 张图、0 行 decision）。
+- **Grafana 邮件告警**：email contact point 只能发给**组织成员**，邀请必须在
+  `grafana.com/orgs/<org>/members`（stack 内会报 `Cannot invite external user when login is disabled`）；
+  新 App Platform 的 `receivers/…/test` 端点对 email 集成报 `unknown integration type`，
+  自检只能建一条 `vector(1)` 临时规则等它 firing。
+
+### cf CLI
+
+- `cf logpush account-jobs create` 有 `--kind` 默认值校验 bug，任何 dataset 都建不了 job（2026-12 版）；
+  只能在面板建。
+- `cf r2 objects delete` 在非交互环境下需要 `--force`，否则直接 abort。
+- `cf r2 objects list --per-page` 单页实际上限 1000。
 
 ### 编码器选型（详见 DESIGN §6）
 
