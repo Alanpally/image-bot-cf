@@ -8,10 +8,11 @@
 
 | 项                     | 值                                                                                            |
 | ---------------------- | --------------------------------------------------------------------------------------------- |
-| 线上版本               | `d1d28de8`（= main `842edaa`，含 #74/#75）                                                    |
+| 线上版本               | `71ee3cea`（2026-12-02，含可观测性：logpush/logs/traces/issues + OTLP destinations） |
 | 单测                   | `npm test` → 41 files / **725 tests** 全绿                                                    |
 | `/healthz`             | 200                                                                                           |
 | R2 `image-bot-staging` | 规则：multipart abort 7d + `staging-expire-1d`                                                |
+| 可观测性               | Logpush→R2 有当日批次；OTLP→Grafana `grafana-logs`/`grafana-traces` 均有 `last_complete`；CF 面板 logs/traces 可见 |
 | `sessions`             | 2 行，均带 refresh token（AES-GCM `v1:`）                                                     |
 | 测试仓                 | `org-notes` enabled=1、`wallpapers` enabled=1、`pictures` enabled=0、`image-bot-cf` enabled=0 |
 | 残留                   | 0 个 open PR、0 个 open `pulls` 行、0 条 `dead_letters`、`image_cache` 555 行                 |
@@ -42,6 +43,9 @@
 | 仪表盘「节省量」= 所有 run 的 `before−after` 累计 | 已关闭未合并的 PR 也计入、重压会再计一次；文案已改为 **Proposed**                              | D13 ②                   |
 | `installations` 存量不回填                        | 现有安装的行会在下次安装事件补上；当前线上 1 行                                                | §7.1                    |
 | 每日 schedule 全仓巡检                            | 低频、留观（30 分钟巡检已改为只扫 D1 有史仓）                                                  | D12 ④                   |
+| CF 面板日志保留 **7 天**、Grafana 免费档 **14 天** | 超过窗口只能查 D1（`runs` 365 天、`run_events` 90 天）或翻 R2 归档 | §15.4 |
+| Workflow **step 不是 trace span**                  | step 时间线与重试次数仍只能 `wrangler workflows instances describe`（31 天） | §15.8 |
+| Workers traces 是 **open beta**                    | span 名/属性名不作契约；出问题删 `observability.traces` 重新部署即回退 | §9-R11 |
 
 ## C. 已评估、**明确不做**（含理由，避免反复讨论）
 
@@ -67,8 +71,33 @@
 3. **线上核对脚本纳入月度清单**
    - `npm run verify:sessions`（会话密文真行断言）与 `npm run verify:listing`（listing 文案对账）都要求
      `gh`/`wrangler` 登录态，没进 CI，适合挂人工月检。
+5. **Sentry 窄口径接入（2026-12-03 评估后暂缓）**
+   - 评估依据（R2 归档，窗口 2026-12-02 → 12-03，约 1.5 天）：395 条 invocation 记录、
+     **0 个未捕获异常**、1 条 error 级日志，且那条是部署时容器版本滚动导致的退出
+     （`Runtime signalled the container to exit due to a new version rollout`），不是故障。
+   - 结论：Sentry 现在没有可接的东西；它覆盖的是异常堆栈与分组，覆盖不了 `run_events`
+     的裁决语义（§15.3）与 90 天业务时间线——那部分不能换（ADR-0002）。
+   - **触发条件（任一满足再做）**：① CF Issues 出现无法用 `err.name/message/stack(前 4 行)`
+     定位的异常；② 一个月内未捕获异常 ≥5 次；③ 确实需要 Worker → Queue → DO → Workflow 的
+     span 树（目前靠 `phase.*` 日志 + `run_events` 已够）。
+   - 届时形态：`@sentry/cloudflare` 只捕获未捕获异常与显式上报，`run_id` 作 tag；
+     不动日志、不动 `run_events`、不接 trace。
+   - 另：归档 2026-12-02 才开始写，攒满 30 天后应复核一次再下结论。
+
 4. **30 天保留策略的首次真观察**
    - `deliveries` 最老 2026-11-16（16 天），还没到窗口；满 30 天后可查 `MIN(received_at)` 是否前移。
+
+## D2. 已闭环（2026-12-03，留档说明做法）
+
+- **容器日志的查询路径**：容器 stdout 没有 Logpush 数据集可导出（FAQ 的说法与数据集清单不符），
+  所以把容器侧事实镜像进 Worker 日志：`optimize.container_ran` 带 `tool` / `runtime` / `input_mb` / `output_mb`，
+  与其它日志同链路。原始 stdout 只在面板 containers 数据集保留 7 天。
+- **`/ops/health` 活体验证**（2026-12-03）：注入一条 `state='running'`、`created_at` 40 分钟前的
+  run → `stuck[]` 命中 → 删除。判定口径（30 分钟窗口）在线上成立。
+- **`not_smaller` 的 decision 落库**（2026-12-03）：推一张已用 `jpegtran -optimize` 压到极限的 JPEG
+  → `run_events` 出现 1 条 `decision`，`reason='not_smaller'`。与 `too_large` 一起构成两类 skip 证据。
+- **日志体积/成本**（2026-12-03，当日 99 个归档对象）：总计约 50 KB，单批最大 4.8 KB，36 个对象
+  只有 cron 的几条记录。按此外推月增量约 1–2 MB，R2 365 天与 Grafana 免费档都远未触及。
 
 ## E. 复核用的只读命令
 
@@ -93,3 +122,8 @@ done
 gh api graphql -f query='query { marketplaceListing(slug:"image-bot-cf") { isDraft isPublic } }'
 npm run verify:listing
 ```
+
+# 可观测性（DESIGN §15）
+cf logpush account-jobs list | jq -r '.[] | [.dataset,.last_complete,.last_error] | @tsv'
+cf o11y destinations list | jq -r '.[] | [.slug,.configuration.jobStatus.last_complete,.configuration.jobStatus.last_error] | @tsv'
+cf r2 objects list --bucket-name image-bot-logs --prefix logs/workers/$(date -u +%Y%m%d) --per-page 5

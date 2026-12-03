@@ -137,3 +137,20 @@ CREATE TABLE IF NOT EXISTS dead_letters (
   error TEXT,
   received_at TEXT NOT NULL
 );
+
+-- §15.3：可观测性事件（"为什么"，不是日志副本）
+-- DESIGN §7.1 原文无 IF NOT EXISTS；本文件要求可重复执行，故补上（列定义逐字一致）。
+CREATE TABLE IF NOT EXISTS run_events (
+  id          TEXT PRIMARY KEY,          -- crypto.randomUUID()（并发写不依赖计数器）
+  run_id      TEXT NOT NULL,             -- = runs.run_id（Workflow instance id）
+  ts          TEXT NOT NULL,             -- toISOString()，字典序 = 时间序
+  phase       TEXT NOT NULL,             -- ingress|queue|lock|config|scan|optimize|commit|pr|report|finish
+  event       TEXT NOT NULL,             -- <phase>.start|<phase>.end|<phase>.error|decision|health.*
+  level       TEXT NOT NULL DEFAULT 'info',  -- info|warn|error（decision 恒为 info）
+  reason      TEXT,                      -- decision 的 reason code（§15.2）
+  image_path  TEXT,                      -- 仅图级 decision
+  duration_ms INTEGER,
+  payload     TEXT                       -- 附加 JSON，写入前截断到 2KB
+);
+CREATE INDEX IF NOT EXISTS idx_run_events_run ON run_events(run_id, ts);
+CREATE INDEX IF NOT EXISTS idx_run_events_event ON run_events(event, ts DESC);

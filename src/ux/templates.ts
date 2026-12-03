@@ -537,6 +537,11 @@ export interface PrBodyOptions {
    * D20：本轮"没优化成"的结论。缺省/null = 不展开折叠段（无跳过的正文与上游逐字一致）。
    */
   skips?: SkipSummary | null;
+  /**
+   * 本轮 run_id。给了就在 body 末尾追加一行隐藏标记
+   * `<!-- imgbot-run: <runId> -->`；缺省则输出与旧版逐字节一致。
+   */
+  runId?: string;
 }
 
 /**
@@ -561,7 +566,11 @@ export function createPrBody(
     body = settings.prBody;
   }
 
-  return replacePrMagicTags(imageStats, body, options?.skips);
+  const rendered = replacePrMagicTags(imageStats, body, options?.skips);
+  if (options?.runId) {
+    return `${rendered}\n<!-- imgbot-run: ${options.runId} -->\n`;
+  }
+  return rendered;
 }
 
 /* -------------------------------------------------------------------------- */

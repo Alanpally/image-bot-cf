@@ -143,6 +143,8 @@ Details
   无跳过时替换为空串，正文与上游模板逐字一致。自定义 `prBody` 不写这个标签就不展示。
 - **D21**：同样的内容另有一条**每仓 digest issue**（§14.17）——PR 是审阅现场，issue 是常驻状态；
   无 PR / 休眠仓只能靠后者被看见。
+- **D24（可观测性）**：body 末尾追加一行 `<!-- imgbot-run: <run_id> -->`，Markdown 渲染不可见，
+  **不改变可视内容**；`createPrBody` 不传 `runId` 时（如巡检重建）输出与上游逐字节一致。
 - 页脚四链接 + Optimole 落款按 D7 换为本项目身份，**排版结构不变**。实测落点：
   `📝 docs` = `${PUBLIC_BASE_URL}/docs/`（D13 的自托管文档页，与仪表盘 "Documentation" 同址；
   未配 `PUBLIC_BASE_URL` 时回落本项目 README）；`repo` / `issues` = 本项目仓库；
@@ -504,12 +506,28 @@ CREATE TABLE settings (                  -- 仪表盘/手动覆盖项（分支�
   value           TEXT,
   PRIMARY KEY (installation_id, repo, key)
 );
+
+CREATE TABLE run_events (                -- §15.3：可观测性事件（"为什么"，不是日志副本）
+  id          TEXT PRIMARY KEY,          -- crypto.randomUUID()（并发写不依赖计数器）
+  run_id      TEXT NOT NULL,             -- = runs.run_id（Workflow instance id）
+  ts          TEXT NOT NULL,             -- toISOString()，字典序 = 时间序
+  phase       TEXT NOT NULL,             -- ingress|queue|lock|config|scan|optimize|commit|pr|report|finish
+  event       TEXT NOT NULL,             -- <phase>.start|<phase>.end|<phase>.error|decision|health.*
+  level       TEXT NOT NULL DEFAULT 'info',  -- info|warn|error（decision 恒为 info）
+  reason      TEXT,                      -- decision 的 reason code（§15.2）
+  image_path  TEXT,                      -- 仅图级 decision
+  duration_ms INTEGER,
+  payload     TEXT                       -- 附加 JSON，写入前截断到 2KB
+);
+CREATE INDEX idx_run_events_run ON run_events(run_id, ts);
+CREATE INDEX idx_run_events_event ON run_events(event, ts DESC);
 ```
 
 ### 7.2 R2
 
 | key 模式                   | 内容                                 | 生命周期                                      |
 | -------------------------- | ------------------------------------ | --------------------------------------------- |
+| `logs/workers/{DATE}/`（桶 `image-bot-logs`）     | Logpush `workers_trace_events` 的 NDJSON.gz（§15.4） | 30 天后转 IA，**365 天删除**（冷归档，不提供在线查询）；**不放 `image-bot-staging`**：该桶 `staging-expire-1d` 是全前缀 1 天过期，归档放进去次日即被删光 |
 | `staging/{run_id}/{path}`  | 待优化/已优化字节                    | TTL 1 天（`cleanup` 步主动删 + 生命周期兜底）。**2026-12-01 核对：兜底规则此前并不存在**——桶上只有 multipart abort，`cleanup` 没跑完的对象会永久留下；已补 `staging-expire-1d`（expire 1 天，全前缀） |
 | `payloads/{delivery_id}`   | 原始 webhook payload（可选，回放用） | TTL 7 天                                      |
 | `oversize/{run_id}/{path}` | 走 Containers 的大图中转             | TTL 1 天                                      |
@@ -557,6 +575,7 @@ CREATE TABLE settings (                  -- 仪表盘/手动覆盖项（分支�
 | R8  | `ignoredFiles` glob→regex 等价性                                                                                                                                                                          | 配置行为不一致           | 用原版 `Test/` 夹具移植测试向量                                            | 单测对拍                                                                                                                                                                        |
 | R9  | webhook 投递重复/乱序                                                                                                                                                                                     | 重复 PR                  | `deliveries` 去重 + run 幂等 + DO 锁                                       | 三方实测（2026-11-28，`scripts/chaos-webhook.mjs`）：双投递 202/`duplicate:true`；伪造签名 401；乱序（base 落后 head）→ `skipped_guard`/`stale_base`，不建 imgbot 分支、不开 PR |
 | R10 | 巨型 mono-repo tree `truncated`                                                                                                                                                                           | 扫描不全                 | 检测 truncated → 分目录递归                                                | 夹具仓模拟                                                                                                                                                                      |
+| R11 | 可观测性依赖两处 beta/未验（2026-12-02）：Workers traces 是 open beta（span 名与属性名「不作稳定接口」）、容器日志经 Logpush 导出未实测 | 排查缺一段，不是功能缺失 | 仪表盘与告警只绑 `run_id` 字段，不绑 span 名；`traces.enabled` 一行可回退；容器段回退为 CF 面板 7 天 + `x-run-id` 关联 | P0 验收：面板里能看到容器日志与 trace 树（§15.7） |
 
 ---
 
@@ -894,9 +913,9 @@ A 的“够用”没有依据）；② 接受 `imgbot-2` 这类分支与多个 P
 
 | 阶段 | 内容                                                                                                                                                                                                                                                 | DoD                                                                                                                                                                                                                                                                                                                                                                                  |
 | ---- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| P1   | 分片计算：按（≤`maxFilesPerPr` 图 且 正文 ≤60k 字符）切分 `optimized + plannedReplays`，路径序稳定                                                                                                                                                   | 单测覆盖长路径提前切片、恰好边界、单片小仓行为不变（✅ 2026-11-28）                                                                                                                                                                                                                                                                                                                  |
+| P1   | `src/log.ts` + 68 处收口 + `x-run-id` + PR 隐藏标记 | **已完成（2026-12-02）**：67 处 `console.*` 全部收口（`src/log.ts` 之内除外），`createPrBody(..., { runId })` 追加 `<!-- imgbot-run: … -->`（不传则逐字节不变，有单测）。`x-run-id` **推迟**：容器 `server.mjs` 目前不读该头，且镜像重建被镜像源阻。**落地实证（2026-12-03，版本 `3aa7f1c5`）**：R2 批次里出现 `{"event":"auth.installation_token_fetch","installation_id":…,"cache_reason":"cold","level":"info"}`，即结构化字段原样进了 archive。**真仓验收（2026-12-03，PR #36，run `9cc105ee`）**：PR body 末尾确有隐藏标记；按 `run_id` 从 archive 只捞到 **1 行**（`commit.sticky_plan`）——67 处收口只转换了**已有的** error/skip 分支，happy path 没有 phase 边界，所以「全链路」要等 §15.3 的 `run_events` 或补 `phase.start/end` 日志。**phase 边界已补（2026-12-03）**：13 处 `step.do` 外层包 `timed(log, phase, …)`（进 `phase.start`、出 `phase.end` + `duration_ms`、抛 `phase.error` 后重抛），另有 `ingress.queued` 与 `queue.dispatched` 两个跳转事件；注意 Workflow 重放时这些日志会重复出现一次。**phase 边界落地后实测（2026-12-03，run `274fdf18`，版本 `0ac05a2b`）**：同一流程产出 15 条带 `run_id` 的时序事件，`ingress.queued → queue.dispatched → lock.start/end(183ms) → config.start/end(1599ms) → scan.start/end(654ms) → commit.start/end(513ms) → report.start/end(163ms) → finish.start/end(657ms)` |
 | P2   | commit/open-pr 循环：每片 `base + 单 commit`，分支 `imgbot`/`imgbot-2`…，重放从各片 tip 树合并查找                                                                                                                                                   | ✅ 单测 + 接线断言；真仓 60 图 / 2 片 + 合并后收敛已验证（2026-11-28，§14.11）；**「800 图 / 4 片」不再单独跑**——同等规模已被 `pictures` 真仓覆盖：843 张 → 5 片（200×4 + 40），合并首片后跨片重放重打包成 4 片、640 个文件逐字节核对（§14.12）；1153 张全仓放开后按波次交付（≤20 片/波，D1 记录 11 轮 `pr_open`，19–44 张/轮），含 16.6MB 分片全 GraphQL Verified（§14.14、§14.19） |
-| P3   | 对账（方案 A）：每轮列 `imgbot*` 分支与本轮计划比对，计划外即清（连开着的 PR 一起关，否则会出现内容重叠的两个 PR）；计划在 `skipped_nochange` 时也权威——重放计入计划，待合并的 PR 因此不会被误删；webhook 不再盲删；巡检按 `imgbot(-n)?` 逐分支补 PR | ✅ 单测 4 条 + 接线断言；真仓：合并第一片后 `imgbot-2` 被关闭并删分支，合并完零残留（2026-11-28）；巡检多分片补 PR 的接线测试 4 条（2026-11-30，`tests/scheduled-sweep.test.ts`：逐分支补 PR / open PR 跳过 / 人类 tip 不碰 / 无分支零调用）                                                                                                                                         |
+| P3   | 对账（方案 A）：每轮列 `imgbot*` 分支与本轮计划比对，计划外即清（连开着的 PR 一起关，否则会出现内容重叠的两个 PR）；计划在 `skipped_nochange` 时也权威——重放计入计划，待合并的 PR 因此不会被误删；webhook 不再盲删；巡检按 `imgbot(-n)?` 逐分支补 PR | ✅ 单测 4 条 + 接线断言；真仓：合并第一片后 `imgbot-2` 被关闭并删分支，合并完零残留（2026-11-28）；巡检多分片补 PR 的接线测试 4 条（2026-11-30，`tests/scheduled-sweep.test.ts`：逐分支补 PR / open PR 跳过 / 人类 tip 不碰 / 无分支零调用）。**已完成（2026-12-03）**：`reportHealth` 随 `*/30` 巡检执行；两条 Grafana 规则已建并验证投递（临时 `vector(1)` 规则 firing → 收到邮件 → 已删） |
 | P4   | 文案：`/docs/`、README、listing（“可能开多个 PR”）                                                                                                                                                                                                   | ✅ README + `/docs/`（2026-11-28，含 `maxFilesPerPr` 字段与“每片只报本片”）；**Marketplace listing 文案已入库并人工应用到线上**（2026-11-30 用户确认完成，GraphQL 复核三段逐字一致；`isDraft: false`/`isPublic: false` = 审核中，剩公开发布）                                                                                                                                        |
 
 **P3 之后的收尾语义**：合并不再触发“盲删 imgbot”；改由下一轮 run 在 cleanup 里对账——
@@ -1888,3 +1907,245 @@ RGBA 那一行是**真实 `optimizeImage` 在 Node 里的实测**（含候选再
 
 **残留**：4 通道 + 3–4MP 的 Worker 行为没测——闸门已把 >2.66MP 转容器，属于"先改上限才
 需要验"的范围；真要动上限，用真仓夹具复测，不要拿 Node 数当预算。
+
+---
+
+## 15. 可观测性（2026-12-02 定案）
+
+**改动前的现状**（2026-12-02 盘点）：~68 处裸 `console.*`（`src/workflow/optimize-run.ts` 占 31 处），
+无 logger 模块；日志前缀是 `[OptimizeRun] owner/repo`，**只有 2 处**真的插了 `run_id`；D1 只有
+`runs` 终态 + 一句 `error`，无步级耗时；Workflow step 时间线只存在于
+`wrangler workflows instances describe`（保留 31 天）；容器请求不带任何关联键；无告警、无归档、
+无 operator 视图。
+
+**目标序**：① 知道为什么错（诊断）→ ② 知道它坏了（告警）→ ③ 看时延与构成（形状）。
+形状最贵、也最容易做成摆设，前两项落地后基本免费。
+
+### 15.1 决策
+
+| #   | 决策                                                                                                                                               | 理由                                                                                                           |
+| --- | -------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------- |
+| D24 | **不自建 operator UI**：一次 run 的时间线 = 结构化日志按 `run_id` 过滤 + 一个只读 JSON 端点 `/ops/run/:id`（`docs/adr/0001`）                      | 唯一读者是 operator；客户可见的摘要已由 PR body 与 digest issue 承担。加页面会拖进模板、分页、鉴权角色三套东西 |
+| D25 | **`run_id` 是唯一关联键**，埋点字段与 trace 属性都不锚定任何厂商 schema（`docs/adr/0002`）                                                         | 链路跨 4 个执行上下文，CF 的自动注入不覆盖 Workflow step 与自定义 span；换目的地只改配置                       |
+| D26 | **三个落点分工**：CF 面板（7 天，随手看）/ Grafana（14 天，跨组件查询 + **唯一告警台**）/ R2（365 天，冷归档）/ D1 `run_events`（90 天，裁决语义） | 每层答一个不同问题，`run_id` 是唯一的胶水（术语见 `GLOSSARY.md`）                                              |
+
+**明确不做**：CF Monitors（被 Grafana 取代，少一套 SQL 规则与静默逻辑）、Sentry（Workflows 支持
+要在 `step.do` 里写 SDK，代码量大于开关）、在 Worker 内存 CF Analytics token（`workflowsAdaptive`
+继续走 CLI，不为"重试次数"引入一个可读全账户分析数据的长期凭证）、自建发信（Grafana 内置 SMTP）。
+
+### 15.2 事件模型与 logger
+
+字段（日志与 `run_events` 同名，snake_case；**trace span attribute 用 `run.id`**，OTel 惯例）：
+
+| 字段                                      | 说明                                                                                                                                    |
+| ----------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------- |
+| `event`                                   | `<phase>.start` / `<phase>.end` / `<phase>.error` / `decision` / `health.*`                                                             |
+| `phase`                                   | `ingress` / `queue` / `lock` / `config` / `scan` / `optimize` / `commit` / `pr` / `report` / `finish`                                   |
+| `run_id`                                  | 关联键；`health.*` 可缺省                                                                                                               |
+| `reason`                                  | 仅 `decision`。八个码与生产者见下方对照表 |
+| `level`                                   | `info` / `warn` / `error`；**`decision` 恒为 `info`**                                                                                   |
+| `duration_ms`                             | 仅 `*.end`                                                                                                                              |
+| `repo` / `image_path` / `msg` / `payload` | 上下文；`payload` 写入前截断到 2KB                                                                                                      |
+| `skip_reason` | 仅当原因不在 `reason` 枚举内时用（如 `product_too_large`、`decode_failed`）；保留 `reason` 只装 8 个稳定裁决码 |
+
+```ts
+// src/log.ts（新增）：唯一写日志入口，禁止再出现裸 console.*
+export function createLog(base: Partial<LogFields>): {
+  debug(f: LogFields): void;
+  info(f: LogFields): void;
+  warn(f: LogFields): void;
+  error(f: LogFields): void;
+};
+```
+
+**实现约束**：
+
+1. 必须 `console.log({ ... })` **传对象**（Workers Logs 才会把 key 建索引，变成可 Group By 的字段）；
+   传 `JSON.stringify` 只剩全文检索。单条上限 256KB，超出被截断并标 `$cloudflare.truncated`。
+2. `decision` 的 `rejected|skipped` 是**正常路径**（`level=info`），只有 `*.error` 是 `error`。
+   这条直接对应"内存墙跳过只能靠 `runs.error` 猜"（§14.21 残留）。
+3. 容器请求必须带 `x-run-id`（`src/optimize/oversize-client.ts` 目前只发 `content-type`），
+   否则容器 stdout 落在 `containers` dataset 里也认不出是哪次 run。
+4. commit message / PR body 末尾加 `<!-- imgbot-run: <run_id> -->`（渲染不可见，不破坏 §2 的
+   UX 对等），让"用户反馈的那张 PR"能直接跳到 `/ops/run/<id>`。
+
+**reason 码与生产者（2026-12-03 对齐实现）**
+
+| 码 | 粒度 | 生产者 |
+| --- | --- | --- |
+| `not_smaller` | 每图 | `optimizeOne` 通用跳过分支（`optimizeImage` 返回无收益） |
+| `too_large` | 每图 | 内联不可处理（>8MP / >15MB）且容器未救回 |
+| `decode_failed` | 每图 | 解码失败，或容器产物结构校验不过 |
+| `product_too_large` | 每图 | 产物 >20MB，超过签名提交通道。与 `too_large` 不是一回事：一个卡在**输入/算力**，一个卡在**交付通道**，补救手段也不同 |
+| `out_of_memory` | 每图 | 128MB 内存墙丢弃（与 `DeliverySkipReason.out_of_memory` 同名，一套词汇） |
+| `container_channel` | 每图 | 实际发出容器请求（含未被救回），`payload.rescued` 区分结果 |
+| `cache_hit` | **每轮一行** | 扫描期 `image_cache` 命中，`payload` 带 replayed / own_artifact / negative 拆分 |
+| `ignored` | **每轮一行** | 扫描期 `ignoredFiles` 过滤 |
+| `pr_limit` | **每轮一行** | 分片上限（D19 `maxFilesPerPr` + `MAX_PR_SHARDS = 20`）导致新图延后 |
+
+**三套词汇的映射（`decision.reason` ↔ `SkipReason` / `DeliverySkipReason` ↔ PR 披露）**
+
+代码里有三个并行概念，别把它们当成同一个枚举：
+
+- `SkipReason`（`src/types.ts`）：codec/扫描的结论 —— `not_smaller` / `too_large` / `decode_failed` /
+  `unsupported` / `ignored`。
+- `DeliverySkipReason`：**交付约束**造成的跳过，编排层判定 —— `out_of_memory` / `product_too_large`。
+- `SkippedImageInfo.reason = SkipReason | DeliverySkipReason`：PR body 与 digest issue 实际接收的并集。
+
+`decision.reason` 是**事件维度**（进 `run_events` 与日志），与上述类型的对应关系：
+
+| `decision.reason` | 若进 PR，走哪个类型 | PR body 披露（D20） |
+| --- | --- | --- |
+| `not_smaller` | `SkipReason` | 只计数，不逐条 |
+| `too_large` | `SkipReason` | 逐条（异常项） |
+| `decode_failed` | `SkipReason` | 逐条（异常项） |
+| `unsupported` | `SkipReason` | 逐条（异常项） |
+| `ignored` | `SkipReason` | 不披露（由配置决定） |
+| `out_of_memory` | `DeliverySkipReason` | 逐条（异常项） |
+| `product_too_large` | `DeliverySkipReason` | 逐条（异常项） |
+| `cache_hit` | 不进 PR 传参 | 不披露 |
+| `pr_limit` | 不进 PR 传参 | 只计数（延后，下轮再处理） |
+| `container_channel` | 不进 PR 传参 | 不披露（执行路径，不是结论） |
+
+**两个稀有码的实测边界（2026-12-03，含同日修正）**
+
+- `unsupported` 在正常管道**理论上不可达**：扫描期只放行 `png/jpe?g/gif/svg`，而
+  `detectFormat()` 对这四个扩展名全部有映射。它保留为防御代码（例如将来放宽扫描正则）。
+- `decode_failed` **曾经被 `not_smaller` 吞掉**：完全无效的输入不会让 codec 抛错——`stripMetadata()`
+  原样返回、`reoptimizeHuffman()` 返回 null，唯一候选就是输入本身，于是记成 `not_smaller`
+  （"已经最优"）。后果不只是措辞：`not_smaller` 不在 D20 披露清单里，损坏资源既不被维护者看到，
+  又被写进负向缓存、永不重试。
+  **已修**：`optimizeImage` 在"无更小候选"时追加判据——`format !== "svg"` 且
+  `readDeclaredHeader()` 返回 null（png/jpeg/gif 的标准头都解析不出）→ 记 `decode_failed`，
+  于是进 D20 披露。**行为不变**（两种都跳过），只改标签与披露口径。
+  仍不覆盖的情况：解析器认得头、但解码器解不动的文件（这类还是 `not_smaller`）。
+
+**难触发码的真仓实测（2026-12-03，`AlanVane/pictures`）**
+
+| 码 | 结果 | 依据 |
+| --- | --- | --- |
+| `too_large` | ✅ 命中 | `OiaVillage…UHD.jpg` 26,826,758 B 超过 24MB 容器输入上限 → 跳过并记 `too_large` |
+| `product_too_large` | ✅ 命中（临时阈值） | 真阈值下本仓没有可用样本（两张 20MB 图分别省 17%/无收益，窗口 (20,24]MB 且收益 <1.7%）。把 `skipOverSignedCeiling` 的判据临时降到 10MB 后，`CausewayStones…UHD.jpg` 的产物 21,329,992 B 被正确记为 `product_too_large`；同轮 `CPMall` 因容器返回 not_smaller（无产物）仍记 `too_large`，说明两条路径确实不同。判据已还原为 `GRAPHQL_PRODUCT_CEILING` 并重新部署 |
+| `out_of_memory` | ❌ 未命中 | 被自家守卫挡住：36 B/px 估算 + >8MP/>15MB 转容器 + GIF `MAX_DECODE_PIXELS = 8e6`；故意触发等于绕过防线 |
+
+结论：`too_large` 与 `product_too_large` 的线上行为均已确认（后者靠临时阈值，判据已还原）；
+`out_of_memory` **不做**伪造验证——它被自有守卫挡着（36 B/px + 转容器 + GIF 帧数上限），
+强行触发等于先拆防线，验证价值为负。它保留为防御性分支。
+
+新增码时做三件事：在 `src/log.ts` 的枚举注释登记；判断它属于 `SkipReason`、`DeliverySkipReason`
+还是两者都不进；在上表补一行。
+
+聚合码（`cache_hit` / `ignored` / `pr_limit`）刻意不逐张落行：一轮 1153 张图逐行写会淹没时间线，
+也会吃掉 500 行的图级封顶。`unsupported` 只经通用分支写入，尚未单独验证。
+
+### 15.3 `run_events`（表结构见 §7.1）
+
+**粒度**：每 run ~10–15 行 `phase.*`，加上**仅"非默认结果"**的图级 `decision`（跳过/失败/变大/
+契约拒绝/走容器通道）。成功优化的图只进 `runs.images_optimized` 聚合，不落行。
+按 50 run/天估 ≈ 750 行/天，90 天 ≈ 6.8 万行——D1 无压力。
+
+**写入纪律（2026-12-03 定案）**：`src/events.ts` 的 `createEventRecorder` 缓冲行、**每个 phase 结束 flush 一次**
+（`runPhase` 的 `finally`），每批 `env.DB.batch()` 分块 ≤50 条；**任何写入失败都不得中断 run**——只 `log.warn
+({ event: "events.persist_failed" })` 并丢弃这批。图级 `decision` 每 run 封顶 **500 行**，超出只累加计数，
+flush 时补一条 `decision_omitted`（`payload: {count}`）。保留期 `RETENTION_DAYS.runEvents = 90`，复用
+`*/30`/`0 3` 的 `pruneExpired`（`src/maintenance.ts`）。
+
+### 15.4 三个落点与保留
+
+| 落点                                            | 数据                                          | 保留       | 角色                                    | 配置                                                                                                 |
+| ----------------------------------------------- | --------------------------------------------- | ---------- | --------------------------------------- | ---------------------------------------------------------------------------------------------------- |
+| CF 面板（Workers Logs + Traces + `containers`） | 原始 console 输出、invocation、trace 树       | **7 天**   | 随手看"刚才发生了什么"                  | `observability.enabled`（已有）+ `traces.enabled`，`head_sampling_rate = 1`，`persist` 保持默认 true |
+| Grafana Cloud（免费档）                         | 同一批日志 + trace（OTLP）                    | **14 天**  | 跨组件查询、**唯一告警台**              | 面板建 OTLP destination → `observability.logs.destinations` / `.traces.destinations`                 |
+| R2 `logs/workers/{DATE}/`（桶 `image-bot-logs`）                       | Logpush `workers_trace_events`，NDJSON（对象名 `.gz`，gzip 只是传输编码，本体是明文） | **365 天** | 冷归档，翻旧账时离线读（duckdb/rclone） | Logpush job + 生命周期（30 天转 IA）；**不放 `image-bot-staging`**：该桶 `staging-expire-1d` 是全前缀 1 天过期，归档放进去次日即被删光 ；**另需 wrangler 顶层 `logpush: true`**（Worker 侧 opt-in：只建 job 不会投递） |
+| D1 `run_events`                                 | 裁决语义（CF 侧不存在的事实）                 | **90 天**  | 答"为什么这张图没动"                    | §15.3                                                                                                |
+
+**Logpush 的两道闸（2026-12-02 实测踩穿）**：① 建 job（`dataset=workers_trace_events` + `r2://…?account-id&access-key-id&secret-access-key`）；② **Worker 侧 opt-in**——wrangler 顶层 `logpush: true`，等价于面板 Worker → Settings → Observability → Logpush → Enable，且该开关只在 job 已存在时出现。只有 ① 时现象是 `enabled: true` + `last_complete: null` + `last_error: null`（CF 根本不投递，且不报错），极易被误判成凭据或桶权限问题。
+**2026-12-02 端到端验收**：打开 ② 后首个批次 ~1 分钟落地，键形如 `logs/workers/20261202/20261202T153044Z_20261202T153118Z_<hex>.log.gz`；单行 NDJSON 含 `ScriptName=image-bot-cf`、`EventType`（`fetch` / `scheduled` / `queue` 皆有）、`Outcome`、`CPUTimeMs`、`Logs[]`。**判别健康不要看 `last_complete`**——投递成功后它仍可能长期为 `null`（实测 `last_complete` 在已落盘两种批次后依旧 null），可靠信号是 `cf r2 objects list --bucket-name image-bot-logs --prefix logs/workers/<YYYYMMDD>`。
+
+**容器段的查询路径（2026-12-03）**：容器 stdout 没有可导出的 Logpush 数据集，能查的是 Worker 侧镜像：
+`{service_name="image-bot-cf"} | json | event = "optimize.container_ran"`，字段 `tool` / `runtime` / `input_mb` / `output_mb`；
+归档里同样可按 `event` 过滤。要看容器原始 stdout（崩溃/启动）只能进面板的 containers 数据集。
+
+OTLP 侧的验收信号是 `cf o11y destinations get <slug>` → `configuration.jobStatus.last_complete`（2026-12-02 实测：`grafana-logs` 15:42:32Z、`grafana-traces` 15:42:37Z，`last_error` 为空）。注意同一接口里 `configuration.headers.authorization` **读取时恒为 `null`（脱敏）**，不代表没配；判错请只看 `last_error`。
+
+事实依据（2026-12-01/02 核对，见 `docs/todo.md` 的核对命令）：Workers Logs 保留上限 7 天且
+30/90/365 天档"已宣布未上线"；Grafana 免费档 14 天、内置 SMTP 与邮件 contact point、
+**Tempo 告警在 Cloud 上不可用**（所以告警只建在日志上）；Logpush `workers_trace_events`
+需 Workers Paid，10M req/月含内，超出 $0.05/M。
+
+### 15.5 `/ops` 契约
+
+```
+GET /ops/run/:id      → { run, events[], pulls[] }        // id 不存在或 token 错 → 404
+GET /ops/health       → { stuck[], dlq{count,oldest}, lastRun{run_id,ageMs}, generatedAt }
+```
+
+- 鉴权：`Authorization: Bearer ${OPS_TOKEN}`（`wrangler secret put`），定长比较；**token 不进 URL**
+  （会落进 CF 访问日志）。不接入 GitHub session，运维面不绑死产品身份。
+- `health` 判定口径：`stuck` = `runs.state='running'` 且 `created_at < now-30min`（与 `*/30`
+  卡死 PR 巡检同口径）；`dlq.count` = `dead_letters` 行数，`oldest` = 最早一行时间；
+  `lastRun` = 最近一行 `runs`。
+- 路由：`wrangler.jsonc` 的 `assets.run_worker_first` 必须加 `/ops/*`，否则被 SPA 兜底吃掉
+  （与 2026-11-18 `/api/*` 那次 500 同类坑）。
+- 返回体只含 `run` / `events` / `pulls` 三块：`run` 带 `error` 原文与终态，`events` 按 `ts` 升序
+  （默认全量，>500 行时只回最后 500 行并标 `truncated:true`），`pulls` 用于确认"这轮有没有开 PR"。
+
+### 15.6 告警
+
+| 信号                                    | 位置                                    | 规则                       |
+| --------------------------------------- | --------------------------------------- | -------------------------- |
+| `event = <phase>.error`                 | Grafana（Loki）                         | 15 分钟内 count > 0 → 邮件 |
+| `event = health.stuck_run`              | Grafana（Loki）                         | 15 分钟内 count > 0 → 邮件 |
+| 运行时异常（uncaught / CPU 超限 / 5xx） | **CF Issues**（免费 open beta，零配置） | 自动分组，可选 webhook     |
+
+`*/30` 的 cron 分支（`src/index.ts`）在巡检之后并列跑 `reportHealth`（`src/maintenance.ts`）：
+只判 D1 才知道的两件事——不早于 30 分钟仍 `running` 的 run（与 `/ops/health` 同窗口）、
+`dead_letters` 是否有行。**条件为零时一条日志都不发**（否则每 30 分钟两条"一切正常"），
+所以 Grafana 规则可以只写 `count > 0`。事件名：`health.stuck_run` / `health.dlq_backlog`
+（带 `count`，后者带 `oldest`）；自检自身失败退成 `health.check_failed` warn，不连坐巡检。
+`health.no_recent_run` **不做**：安静的仓库没有 run 是正常状态，不是故障。
+**只发日志，不自己发邮件**，发信统一由 Grafana 承担。
+
+**Grafana 侧落地记录（2026-12-03，stack `alanpally`）**
+
+- **email contact point 只允许发给"组织成员"**。免费档共享 SMTP 会校验收件地址，非成员报
+  `one or many email addresses ... are not members of this organization`。
+- 邀请必须去 **grafana.com 的组织成员页**（`https://grafana.com/orgs/<org>/members`）；
+  在 stack 内调 `POST /api/org/invites` 会报 `Cannot invite external user when login is disabled`
+  （该 stack 走外部 IdP、关了本地登录表单）。接受邀请后该地址会出现在 stack 的成员列表里。
+- **新 App Platform 的 receiver test 端点不能用来自检**：
+  `POST /apis/notifications.alerting.grafana.app/v1beta1/namespaces/<ns>/receivers/<uid>/test`
+  对本 stack 的 email 集成恒报 `unknown integration type: ''`（UI 建的也一样）。
+  可靠自检 = 建一条 `expr: vector(1)` 的临时规则让它 `firing`，确认收到信后删掉（实测 2 分钟内到达）。
+- 规则落点：folder `imgbot`、rule group `imgbot-health`、`receiver: imgbot-email`、
+  `for: 0s`、`noDataState: OK`（配合"零值时根本不发日志"，没有数据不误报）、评估间隔 1m。
+  两条规则 uid：`ag65aroig01kwb`（stuck_run）、`eg65arztcglc0b`（dlq_backlog）。
+
+### 15.7 实施分期
+
+| 阶段 | 内容                                                                 | DoD                                                                     |
+| ---- | -------------------------------------------------------------------- | ----------------------------------------------------------------------- |
+| P0   | 只配置：`traces.enabled`、OTLP destination、Logpush job、R2 生命周期 | **已完成（2026-12-02）**：R2 出现当日 NDJSON 批次、`grafana-logs`/`grafana-traces` 的 `jobStatus.last_complete` 均有值。额外踩穿两道闸：`logpush: true` 必须写在 Worker 配置里，只建 job 不投递（§15.4） |
+| P1   | `src/log.ts` + 68 处收口 + `x-run-id` + PR 隐藏标记                  | `npm run typecheck && npm test` 零错；真 run 后按 `run_id` 能捞出全链路 |
+| P2   | `run_events` DDL + 裁决写入 + `/ops` + prune                         | `curl /ops/run/<id>` 返回完整时间线；90 天 prune 有单测                 |
+| P3   | cron 自检事件 + 两条 Grafana 规则 + 开 CF Issues                     | 手工注入一条 `health.stuck_run` 能收到邮件                              |
+| P4   | `DESIGN.md`（本节）+ `AGENTS.md` 观察点表换成 `/ops` 命令            | 文档与实现一致                                                          |
+
+**需要人工在后台执行（一次性，不属于代码）**：① 建 Grafana OTLP destination 并填 API key；
+② 建 R2 桶 `image-bot-logs` + 生命周期（30 天 IA / 365 天删）+ Logpush job 指向它；③ 建两条 Grafana 告警规则与邮件 contact point；
+④ 在 CF 面板打开 Workers Issues；⑤ `wrangler secret put OPS_TOKEN`。
+
+### 15.8 已知限制
+
+1. **traces 仍是 open beta**（R11）：span 名与属性名"不作稳定接口"，本方案只绑 `run_id`，
+   出问题 `traces.enabled=false` 一行回退。
+2. **Workflow step 不是 span**（`faas.trigger` 无 `workflow`）→ step 时间线与重试次数仍走
+   `wrangler workflows instances describe`（31 天）。
+3. **7/14 天之后只能查 D1**：`runs`（365 天）与 `run_events`（90 天）是长期历史，原始日志在
+   R2 冷归档里需离线读。
+4. **容器日志没有 Logpush 数据集**（2026-12-03 定案）：Containers FAQ 说可以导出，但账号级
+   Logpush 数据集清单与 `cf logpush account-jobs create --dataset` 的枚举里都没有 containers，
+   所以容器 stdout 只能看 CF 面板 7 天。**可查的容器事实因此改为镜像进 Worker 日志**：
+   `optimize.container_ran` 现在带 `tool` / `runtime`（容器回传的 Node 版本）/ `input_mb` / `output_mb`，
+   与其它 Worker 日志同链路（Grafana + R2 归档），不再依赖容器自己的 stdout。
+5. **无自适应采样**：`head_sampling_rate = 1`；CF 只支持头部采样，没有"只采错误/慢请求"。

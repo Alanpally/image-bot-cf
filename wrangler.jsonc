@@ -5,12 +5,38 @@
   "compatibility_date": "2026-11-01",
   // isomorphic-git 全局 Buffer 依赖（wiki 模式，§2.3 compressWiki）
   "compatibility_flags": ["nodejs_compat"],
+  // Logpush 开关：**只建 job 不够**，Worker 必须显式打开 logpush，否则 job 永远
+  // enabled=true / last_complete=null（2026-12-02 实测，文档 workers/observability/logs/logpush）。
+  // 面板等价物：Worker → Settings → Observability → Logpush → Enable。
+  "logpush": true,
   // Workflow/Queue 步级 CPU 上限（付费档最大 5min；§5.3 optimize-batch 依赖此值）
   "limits": {
     "cpu_ms": 300000
   },
+  // 可观测性（DESIGN.md §15）：logs 一直开着；issues = 错误分组（open beta 免费，
+  // 只处理开启之后的流量）。**issues 必须写在配置里**——在面板手开、配置里没有，
+  // 下一次 deploy 会把它关掉（官方文档 2026-10-12 明确警告）。
   "observability": {
-    "enabled": true
+    "enabled": true,
+    // logs 显式声明：`enabled: true` 是旧式简写，和下面这些子块并存时不保证等价于
+    // 「logs 存储开启」。Logpush 的 workers_trace_events 只搬运**已存储**的事件，
+    // 所以这里必须把 logs 写死（2026-12-02 排查：job 建好后 50 分钟无任何批次）。
+    "logs": {
+      "enabled": true,
+      "head_sampling_rate": 1,
+      "destinations": ["grafana-logs"]
+    },
+    "issues": {
+      "enabled": true
+    },
+    // traces：CF 原生 Automatic Tracing（open beta，2026-11-12 文档）。不需要 destination
+    // 就能在面板 Traces 页看 trace 树；Grafana 的 destinations 等 OTLP 目的地建好后按名字补。
+    // span 名/属性名不作契约（DESIGN.md §9-R11），出问题删掉这一段即可回退。
+    "traces": {
+      "enabled": true,
+      "head_sampling_rate": 1,
+      "destinations": ["grafana-traces"]
+    }
   },
   // wrangler d1 create image-bot-db（APAC）2026-11-17
   "d1_databases": [
@@ -109,7 +135,7 @@
     "directory": "./public",
     "binding": "ASSETS",
     "not_found_handling": "single-page-application",
-    "run_worker_first": ["/api/*", "/healthz"]
+    "run_worker_first": ["/api/*", "/healthz", "/ops/*"]
   },
   "routes": [
     { "pattern": "imgbot.alanpally.com", "custom_domain": true }

@@ -358,7 +358,14 @@ export async function optimizeImage(
     )
     .sort((a, b) => a.length - b.length);
 
-  if (smaller.length === 0) return skip("not_smaller");
+  if (smaller.length === 0) {
+    // 没有更小的候选有两种可能：确实已经最优，或**解析器根本不认识这个文件**。
+    // 后者用空 header 判定（`readDeclaredHeader` 只服务解码预算，但对 png/jpeg/gif
+    // 都是标准头解析，解析不出就等于不是这类图；svg 无像素头，排除）。
+    // 行为不变（两种都跳过），差别只在 reason 与 D20 的披露口径。
+    if (format !== "svg" && declared === null) return skip("decode_failed");
+    return skip("not_smaller");
+  }
 
   for (const candidate of smaller) {
     if (await validateCandidate(format, candidate, codecs)) {

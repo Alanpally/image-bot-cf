@@ -394,6 +394,9 @@ function sendBytes(res, status, bytes, tool) {
     "content-type": "application/octet-stream",
     "content-length": bytes.length,
     "x-imgbot-tool": sanitizeToolHeader(tool),
+    // 容器实际运行的 Node 版本：容器 stdout 没有 Logpush 数据集可导出，
+    // 只能随响应回传给 Worker，由 Worker 日志带进可查链路（DESIGN §15.4）。
+    "x-imgbot-runtime": process.version,
   });
   res.end(bytes);
 }
@@ -411,6 +414,11 @@ export function createOptimizeHandler(options = {}) {
       : MAX_RAW_BODY_BYTES;
 
   return async function handler(req, res) {
+    // 关联键（DESIGN §15.2）：Worker 侧带 `x-run-id`，这里原样回写进日志，
+    // 这样容器 stdout 落到 `containers` dataset 后能按 run 归并。
+    const runId = String(req.headers?.["x-run-id"] ?? "") || null;
+    const startedAt = Date.now();
+    let requestPath = "";
     try {
       const url = new URL(req.url ?? "/", "http://container.local");
 
@@ -476,6 +484,7 @@ export function createOptimizeHandler(options = {}) {
       // 上限在**读体之前**用 Content-Length 拦（readBody 内部首行即判）。
       const input = await readBody(req, maxRawBodyBytes);
       const path = url.searchParams.get("path") ?? "";
+      requestPath = path;
       const aggressive =
         url.searchParams.get("aggressive") === "1" ||
         url.searchParams.get("aggressive") === "true";
@@ -496,6 +505,18 @@ export function createOptimizeHandler(options = {}) {
         { path, bytes: input, aggressive },
         deps,
       );
+      console.log(
+        JSON.stringify({
+          event: "container.request",
+          run_id: runId,
+          path,
+          in_bytes: input.length,
+          out_bytes: result.bytes.length,
+          tool: result.tool,
+          duration_ms: Date.now() - startedAt,
+          ok: true,
+        }),
+      );
       sendBytes(res, 200, result.bytes, result.tool);
     } catch (error) {
       // 协议层失败：体积超限给 413（Worker 侧映射成跳过），其余仍是错误码，由 Worker 回退跳过。
@@ -504,6 +525,16 @@ export function createOptimizeHandler(options = {}) {
         return;
       }
       const reason = errorReason(error);
+      console.log(
+        JSON.stringify({
+          event: "container.request",
+          run_id: runId,
+          path: requestPath,
+          duration_ms: Date.now() - startedAt,
+          ok: false,
+          error: reason,
+        }),
+      );
       sendJson(res, 500, { error: reason });
     }
   };
@@ -522,7 +553,15 @@ if (isMain) {
   const port = Number(process.env.PORT) || DEFAULT_PORT;
   const server = createOptimizeServer();
   server.listen(port, "0.0.0.0", () => {
-    console.log(`imgbot-oversize container listening on 0.0.0.0:${port}`);
+    // 一行结构化启动日志：顺带把 Node 版本钉在日志里，换基础镜像后可直接核对。
+    console.log(
+      JSON.stringify({
+        event: "container.start",
+        node: process.version,
+        port,
+        pid: process.pid,
+      }),
+    );
   });
   for (const signal of ["SIGTERM", "SIGINT"]) {
     process.on(signal, () => {

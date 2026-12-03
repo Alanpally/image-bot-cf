@@ -44,6 +44,8 @@ import {
   cloneWiki,
   pushWikiChanges,
 } from "../github/wiki-git";
+import { createEventRecorder } from "../events";
+import { createLog, timed, type Phase } from "../log";
 import { optimizeViaContainer } from "../container/oversize-client";
 import { MAX_CONTAINER_INPUT_BYTES } from "../container/limits";
 import {
@@ -247,10 +249,7 @@ interface LoadConfigResult {
 }
 
 /** 本轮不进入扫描的终态原因（load-config 判定，run() 映射成 `skipped_disabled`）。 */
-type SkipSignalReason =
-  | "repo_disabled"
-  | "private_quota_exceeded"
-  | "schedule";
+type SkipSignalReason = "repo_disabled" | "private_quota_exceeded" | "schedule";
 
 /**
  * load-config 结果用判别式返回：终态原因必须随 step 结果一起重放，
@@ -605,6 +604,10 @@ async function deliverShardViaRest(args: {
   replays: readonly (ReplayStat & { blobSha: string })[];
   stats: readonly CompressionResult[];
 }): Promise<{ commitSha: string; included: ReplayStat[] }> {
+  const log = createLog({
+    run_id: args.runId,
+    repo: `${args.owner}/${args.repo}`,
+  });
   const entries: Array<{ path: string; sha: string }> = [];
   for (const image of args.images) {
     const staged = await args.env.STAGING.get(
@@ -651,10 +654,13 @@ async function deliverShardViaRest(args: {
       force: true,
     });
   }
-  console.log(
-    `[OptimizeRun] ${args.repo}: shard ${args.branch} delivered via REST ` +
-      `(${args.images.length} new + ${args.replays.length} replays, unsigned commit)`,
-  );
+  log.info({
+    event: "commit.shard_rest_delivered",
+    msg: `shard ${args.branch} delivered via REST (${args.images.length} new + ${args.replays.length} replays, unsigned commit)`,
+    branch: args.branch,
+    new_images: args.images.length,
+    replays: args.replays.length,
+  });
   return { commitSha, included: [...args.replays] };
 }
 
@@ -678,6 +684,7 @@ async function commitOnBranchWithRetry(
   repo: string,
   input: CommitOnBranchInput,
 ): Promise<string> {
+  const log = createLog({ repo: `${owner}/${repo}` });
   try {
     return await client.createCommitOnBranch(owner, repo, input);
   } catch (err) {
@@ -687,10 +694,12 @@ async function commitOnBranchWithRetry(
     ) {
       throw err;
     }
-    console.warn(
-      `[OptimizeRun] ${repo}: graphql commit failed (${err.status}), ` +
-        `retrying once: ${err.message.slice(0, 120)}`,
-    );
+    log.warn({
+      event: "commit.graphql_retry",
+      msg: "graphql commit failed, retrying once",
+      status: err.status,
+      err,
+    });
     return await client.createCommitOnBranch(owner, repo, input);
   }
 }
@@ -804,6 +813,7 @@ async function deliverShard(input: {
     index,
     shard,
   } = input;
+  const log = createLog({ run_id: runId, repo: repoFullName });
   const { client } = await githubContext(env, installationId);
   const images = shard.images;
   const replays = shard.replays;
@@ -811,10 +821,7 @@ async function deliverShard(input: {
   const plannedBytes =
     images.reduce((sum, image) => sum + image.afterBytes, 0) +
     replays.reduce((sum, r) => sum + r.afterBytes, 0);
-  let route = deliveryRoute(
-    images.length + replays.length,
-    plannedBytes,
-  );
+  let route = deliveryRoute(images.length + replays.length, plannedBytes);
 
   const shardStats: CompressionResult[] = [
     ...replays.map((r) => ({
@@ -858,14 +865,21 @@ async function deliverShard(input: {
     const bytes =
       images.reduce((sum, image) => sum + image.afterBytes, 0) +
       replays.reduce((sum, r) => sum + r.afterBytes, 0);
-    const maxRecorded = [...images.map((i) => i.afterBytes), ...replays.map((r) => r.afterBytes)]
-      .reduce((max, n) => Math.max(max, n), 0);
+    const maxRecorded = [
+      ...images.map((i) => i.afterBytes),
+      ...replays.map((r) => r.afterBytes),
+    ].reduce((max, n) => Math.max(max, n), 0);
     for (const r of replays) included.push(r);
-    console.log(
-      `[OptimizeRun] ${repoFullName}: shard ${shard.branch} payload ` +
-        `${Math.round(bytes / 1048576)}MB over ${additions.length} files ` +
-        `(max ${Math.round(maxRecorded / 1048576)}MB, streamed)`,
-    );
+    log.info({
+      event: "commit.shard_payload",
+      msg:
+        `shard ${shard.branch} payload ${Math.round(bytes / 1048576)}MB over ` +
+        `${additions.length} files (max ${Math.round(maxRecorded / 1048576)}MB, streamed)`,
+      branch: shard.branch,
+      payload_mb: Math.round(bytes / 1048576),
+      files: additions.length,
+      max_file_mb: Math.round(maxRecorded / 1048576),
+    });
     // 记录的 result_size 与实际 blob 可能略有出入（陈旧行）：真超了就改走 REST，
     // 不把整轮判死（§14.14：大图必须能被交付）。
     if (
@@ -876,10 +890,12 @@ async function deliverShard(input: {
         GRAPHQL_PRODUCT_CEILING,
       )
     ) {
-      console.warn(
-        `[OptimizeRun] ${repoFullName}: shard ${shard.branch} payload ` +
-          `${bytes} bytes > budget, falling back to the REST path`,
-      );
+      log.warn({
+        event: "commit.shard_budget_fallback",
+        msg: `shard ${shard.branch} payload ${bytes} bytes > budget, falling back to the REST path`,
+        branch: shard.branch,
+        payload_bytes: bytes,
+      });
       route = "rest";
     } else {
       const { headline, body } = splitCommitMessage(
@@ -891,18 +907,13 @@ async function deliverShard(input: {
         force: true,
       });
       try {
-        newSha = await commitOnBranchWithRetry(
-          client,
-          owner,
-          repo,
-          {
-            branchName: staging,
-            headline,
-            body,
-            additions,
-            expectedHeadOid: baseSha,
-          },
-        );
+        newSha = await commitOnBranchWithRetry(client, owner, repo, {
+          branchName: staging,
+          headline,
+          body,
+          additions,
+          expectedHeadOid: baseSha,
+        });
       } catch (err) {
         // §14.19 fail-open：通道问题（payload/边缘/5xx）重试后仍失败就换 REST，
         // 不能让一次边缘抖动把整轮判成 failed。
@@ -912,11 +923,14 @@ async function deliverShard(input: {
         ) {
           throw err;
         }
-        console.warn(
-          `[OptimizeRun] ${repoFullName}: shard ${shard.branch} graphql ` +
-            `commit failed (${err.status}), falling back to REST: ` +
-            err.message.slice(0, 120),
-        );
+        log.warn({
+          event: "commit.rest_fallback",
+          msg: `shard ${shard.branch} graphql commit failed, falling back to REST`,
+          scope: "shard",
+          branch: shard.branch,
+          status: err.status,
+          err,
+        });
         route = "rest";
       }
       await client.deleteRef(owner, repo, staging).catch(() => {});
@@ -943,12 +957,7 @@ async function deliverShard(input: {
   // 新分支要 CREATE，已存在的才 PATCH —— PATCH 不存在的 ref 会 422
   // （实测：`Reference does not exist`）。
   const branchRef = `heads/${shard.branch}`;
-  const createdRef = await client.ensureRef(
-    owner,
-    repo,
-    branchRef,
-    newSha!,
-  );
+  const createdRef = await client.ensureRef(owner, repo, branchRef, newSha!);
   if (!createdRef.created) {
     await client.updateRef(owner, repo, branchRef, newSha!, {
       force: true,
@@ -988,6 +997,7 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
     const slash = params.repo.indexOf("/");
     const owner = params.repo.slice(0, slash);
     const wikiRepo = params.repo.slice(slash + 1);
+    const log = createLog({ run_id: runId, repo: params.repo });
 
     let terminalState: RunState = "done";
     let failure: unknown = null;
@@ -995,7 +1005,7 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
     let optimizedCount = 0;
 
     try {
-      await step.do("wiki-init", STEP_CONFIG.initRun, async () => {
+      await timed(log, "scan", () => step.do("wiki-init", STEP_CONFIG.initRun, async () => {
         await this.heartbeat(runId, installationId, params.repo);
         await env.DB.prepare(
           "INSERT OR IGNORE INTO runs " +
@@ -1011,9 +1021,9 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
             new Date().toISOString(),
           )
           .run();
-      });
+      }));
 
-      const outcome = await step.do<WikiPassOutcome>(
+      const outcome = await timed(log, "optimize", () => step.do<WikiPassOutcome>(
         "wiki-optimize-commit",
         STEP_CONFIG.optimizeBatch,
         async () => {
@@ -1165,7 +1175,7 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
             optimizedCount: results.length,
           };
         },
-      );
+      ));
 
       imagesTotal = outcome.imagesTotal;
       optimizedCount = outcome.optimizedCount;
@@ -1176,7 +1186,7 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
     }
 
     try {
-      await step.do("cleanup", STEP_CONFIG.cleanup, async () => {
+      await timed(log, "finish", () => step.do("cleanup", STEP_CONFIG.cleanup, async () => {
         await this.heartbeat(runId, installationId, params.repo);
         const patch: RunPatch = {
           state: terminalState,
@@ -1187,13 +1197,14 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
         if (failure) patch.error = errorText(failure);
         await patchRun(env, runId, patch);
         await this.repoLock(installationId, params.repo).finish(runId);
-      });
+      }));
     } catch (cleanupErr) {
       if (!failure) throw cleanupErr;
-      console.error(
-        `[OptimizeRun] wiki cleanup failed for ${runId}`,
-        cleanupErr,
-      );
+      log.error({
+        event: "cleanup.wiki_failed",
+        msg: `wiki cleanup failed for ${runId}`,
+        err: cleanupErr,
+      });
     }
 
     if (failure) throw failure;
@@ -1208,12 +1219,40 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
     const runId = params.run_id;
     const installationId = params.installation_id;
     const { owner, repo } = splitOwnerRepo(params.repo);
+    const log = createLog({ run_id: runId, repo: params.repo });
 
     // §2.3 compressWiki：wiki 仓走独立通道（REST Git Data API 不服务 `.wiki` 仓——
     // 判别实验见 §11-2；走 git 协议 isomorphic-git，直接推 wiki 默认分支，无 PR 无阈值门）
     if (params.repo.endsWith(".wiki")) {
       return this.wikiPass(event, step);
     }
+
+    const events = createEventRecorder(env, {
+      run_id: runId,
+      repo: params.repo,
+    });
+    /**
+     * `timed` 的薄包装：phase.start 也落 `run_events`，end 带外层测得的
+     * duration_ms；每步结束（含抛错）都 flush，失败只 warn 不影响 run。
+     */
+    const runPhase = async <T>(
+      phase: Phase,
+      fn: () => Promise<T>,
+    ): Promise<T> => {
+      const startedAt = Date.now();
+      events.add({ phase, event: `${phase}.start` });
+      try {
+        const result = await timed(log, phase, fn);
+        events.add({
+          phase,
+          event: `${phase}.end`,
+          duration_ms: Date.now() - startedAt,
+        });
+        return result;
+      } finally {
+        await events.flush();
+      }
+    };
 
     let terminalState: RunState = "done";
     let failure: unknown = null;
@@ -1239,7 +1278,7 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
       /* §5.4：锁在入口漏斗 `RepoLock.submit()` 里已经抢到（Workflow 实例   */
       /* 由它创建），所以这一步只做记账 + 首次续租。                         */
       /* ---------------------------------------------------------------- */
-      await step.do("init-run", STEP_CONFIG.initRun, async () => {
+      await runPhase("lock", () => step.do("init-run", STEP_CONFIG.initRun, async () => {
         await this.heartbeat(runId, installationId, params.repo);
         await env.DB.prepare(
           "INSERT OR IGNORE INTO runs " +
@@ -1257,12 +1296,12 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
           )
           .run();
         return { runId };
-      });
+      }));
 
       /* ---------------------------------------------------------------- */
       /* ② load-config：默认分支 + 根树 + `.imgbotconfig`                  */
       /* ---------------------------------------------------------------- */
-      const loadedConfig = await step.do<LoadConfigOutcome>(
+      const loadedConfig = await runPhase("config", () => step.do<LoadConfigOutcome>(
         "load-config",
         STEP_CONFIG.loadConfig,
         async () => {
@@ -1305,10 +1344,12 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
             params.private,
           );
           if (quota.skip) {
-            console.warn(
-              `[OptimizeRun] ${params.repo}: private quota exceeded ` +
-                `(${quota.count}/${quota.cap}), skipping run`,
-            );
+            log.warn({
+              event: "config.private_quota_exceeded",
+              msg: `private quota exceeded (${quota.count}/${quota.cap}), skipping run`,
+              count: quota.count,
+              cap: quota.cap,
+            });
             await patchRun(env, runId, {
               state: "skipped_disabled",
               error: "private_quota_exceeded",
@@ -1367,10 +1408,12 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
                 lastRow?.last_run_at ?? null,
               )
             ) {
-              console.log(
-                `[OptimizeRun] ${params.repo}: schedule ${config.schedule} ` +
-                  `not due yet (last run ${lastRow?.last_run_at ?? "never"}), skipping`,
-              );
+              log.info({
+                event: "config.schedule_not_due",
+                msg: `schedule ${config.schedule} not due yet (last run ${lastRow?.last_run_at ?? "never"}), skipping`,
+                schedule: config.schedule,
+                last_run_at: lastRow?.last_run_at ?? null,
+              });
               await patchRun(env, runId, {
                 state: "skipped_schedule",
                 error: `outside_schedule: ${config.schedule}`,
@@ -1393,20 +1436,22 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
             imageEntries.length - MAX_SCAN_ENTRIES,
           );
           if (imageEntries.length > MAX_SCAN_ENTRIES) {
-            console.warn(
-              `[OptimizeRun] ${params.repo}: ${imageEntries.length} images, ` +
-                `truncating scan to ${MAX_SCAN_ENTRIES} (P2: paginate scan-tree)`,
-            );
+            log.warn({
+              event: "scan.truncated",
+              msg: `${imageEntries.length} images, truncating scan to ${MAX_SCAN_ENTRIES} (P2: paginate scan-tree)`,
+              images: imageEntries.length,
+              cap: MAX_SCAN_ENTRIES,
+            });
             scanNotes.push(
               `scan_truncated: ${MAX_SCAN_ENTRIES} entries; ` +
                 `${imageEntries.length - MAX_SCAN_ENTRIES} images beyond the cap were skipped`,
             );
           }
           if (truncated) {
-            console.warn(
-              `[OptimizeRun] ${params.repo}: git tree is truncated by GitHub ` +
-                "(§9-R10); P2 falls back to per-directory recursion",
-            );
+            log.warn({
+              event: "scan.tree_truncated",
+              msg: "git tree is truncated by GitHub (§9-R10); P2 falls back to per-directory recursion",
+            });
             scanNotes.push(
               "tree_truncated: GitHub tree listing was truncated; " +
                 "files beyond the cap were not scanned",
@@ -1435,7 +1480,7 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
             },
           };
         },
-      );
+      ));
 
       // 停用/超配额仓库：在 step 外结束本轮（不进重试），由 catch 映射为 skipped_disabled。
       if (loadedConfig.kind === "skipped") {
@@ -1446,7 +1491,7 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
       /* ---------------------------------------------------------------- */
       /* ③ scan-tree：忽略规则 + image_cache 比对 → 分块                   */
       /* ---------------------------------------------------------------- */
-      const scan = await step.do<ScanResult>(
+      const scan = await runPhase("scan", () => step.do<ScanResult>(
         "scan-tree",
         STEP_CONFIG.scanTree,
         async () => {
@@ -1547,16 +1592,63 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
                   maxFilesPerPr: loaded.config.maxFilesPerPr,
                 }).slice(freshPlan.shards.length).length;
           if (freshPlan.deferredFresh > 0) {
-            console.log(
-              `[OptimizeRun] ${params.repo}: wave 1 — ${freshPlan.deferredFresh} new images ` +
-                `(${deferredShards} shards) deferred to a later run`,
-            );
+            // §15.2 裁决码 pr_limit：分片上限（D19 maxFilesPerPr + MAX_PR_SHARDS）导致
+            // 这批新图本轮排不进来。聚合一行，回答"这轮为什么少优化了 N 张"。
+            events.add({
+              phase: "scan",
+              event: "decision",
+              level: "info",
+              reason: "pr_limit",
+              payload: {
+                count: freshPlan.deferredFresh,
+                shards: deferredShards,
+                max_files_per_pr: loaded.config.maxFilesPerPr,
+                shards_in_use: branchesInUse.length,
+              },
+            });
+            log.info({
+              event: "scan.wave_deferred",
+              msg: `wave 1 — ${freshPlan.deferredFresh} new images (${deferredShards} shards) deferred to a later run`,
+              images: freshPlan.deferredFresh,
+              shards: deferredShards,
+            });
+          }
+
+          // §15.2 聚合裁决：缓存命中与 ignoredFiles 都是"正常没动"，逐张落行会把时间线淹掉，
+          // 所以每轮各一行；它们回答的是"这轮为什么只有这么几张在动"。
+          const cachedSkipped = candidates.length - pending.length;
+          if (cachedSkipped > 0) {
+            events.add({
+              phase: "scan",
+              event: "decision",
+              level: "info",
+              reason: "cache_hit",
+              payload: {
+                count: cachedSkipped,
+                replayed: replayed.length,
+                own_artifact: ownArtifactsSkipped,
+                negative: negativeCached,
+              },
+            });
+          }
+          const ignoredCount = loaded.entries.length - candidates.length;
+          if (ignoredCount > 0) {
+            events.add({
+              phase: "scan",
+              event: "decision",
+              level: "info",
+              reason: "ignored",
+              payload: { count: ignoredCount },
+            });
           }
 
           await patchRun(env, runId, {
             state: "optimizing",
             images_total: candidates.length,
           });
+
+          // 与 optimize 回调同理：step 回调与编排层不在同一 isolate，必须就地落库。
+          await events.flush();
 
           return {
             batches,
@@ -1572,7 +1664,7 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
             branchesInUse,
           };
         },
-      );
+      ));
       imagesTotal = scan.imagesTotal;
 
       /* ---------------------------------------------------------------- */
@@ -1609,14 +1701,26 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
           sourceBytes: number,
         ): Promise<boolean> => {
           if (productBytes <= GRAPHQL_PRODUCT_CEILING) return false;
-          console.warn(
-            `[OptimizeRun] ${entry.path}: ${productBytes} bytes exceeds the ` +
-              `signed-commit ceiling (${GRAPHQL_PRODUCT_CEILING}); skipping (product_too_large)`,
-          );
+          log.warn({
+            event: "optimize.product_too_large",
+            msg: `${entry.path}: ${productBytes} bytes exceeds the signed-commit ceiling (${GRAPHQL_PRODUCT_CEILING}); skipping (product_too_large)`,
+            path: entry.path,
+            product_bytes: productBytes,
+            ceiling_bytes: GRAPHQL_PRODUCT_CEILING,
+            skip_reason: "product_too_large",
+          });
           outcome.skipped.push({
             path: entry.path,
             reason: "product_too_large",
             sizeBytes: sourceBytes,
+          });
+          events.add({
+            phase: "optimize",
+            event: "decision",
+            level: "info",
+            image_path: entry.path,
+            reason: "product_too_large",
+            payload: { size_bytes: sourceBytes },
           });
           await env.DB.prepare(IMAGE_CACHE_UPSERT)
             .bind(
@@ -1661,35 +1765,74 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
                   entry.path,
                   original,
                   loaded.config.aggressiveCompression,
+                  runId,
                 );
                 rescued = over.optimized;
                 containerTool = over.tool;
                 // §14.25：容器是稀有路径（每仓几张），每张一行，OOM 复盘时能对上号。
-                console.log(
-                  `[OptimizeRun] ${entry.path}: container ${over.tool} ` +
+                log.info({
+                  event: "optimize.container_ran",
+                  msg:
+                    `${entry.path}: container ${over.tool} ` +
                     `${Math.round(original.length / 1048576)}MB → ` +
                     `${rescued ? Math.round(rescued.length / 1048576) : 0}MB`,
-                );
+                  path: entry.path,
+                  tool: over.tool,
+                  runtime: over.runtime ?? null,
+                  input_mb: Math.round(original.length / 1048576),
+                  output_mb: rescued ? Math.round(rescued.length / 1048576) : 0,
+                });
+                // §15.2 裁决码 container_channel：这张图走了容器通道（含未被救回的情况）。
+                // 与上面的日志互补——日志 14 天，这条进 D1 90 天且能和 runs/pulls join。
+                events.add({
+                  phase: "optimize",
+                  event: "decision",
+                  level: "info",
+                  image_path: entry.path,
+                  reason: "container_channel",
+                  payload: {
+                    tool: over.tool,
+                    runtime: over.runtime ?? null,
+                    input_bytes: original.length,
+                    output_bytes: rescued ? rescued.length : null,
+                    rescued: rescued !== null,
+                  },
+                });
               } else {
-                console.warn(
-                  `[OptimizeRun] ${entry.path}: ${original.length} bytes exceeds ` +
-                    `container input cap (${MAX_CONTAINER_INPUT_BYTES}); skipping (too_large)`,
-                );
+                log.warn({
+                  event: "optimize.container_input_too_large",
+                  msg: `${entry.path}: ${original.length} bytes exceeds container input cap (${MAX_CONTAINER_INPUT_BYTES}); skipping (too_large)`,
+                  path: entry.path,
+                  size_bytes: original.length,
+                  cap_bytes: MAX_CONTAINER_INPUT_BYTES,
+                  reason: "too_large",
+                });
               }
             }
             if (rescued) {
               // §6.4 容器侧口径：不做全量解码（它们正是"解码会撞墙"才被送进容器的），
               // 但结构必须自洽——截断/损坏的产物一样会毁仓库，宁可少优化。
               if (!validateContainerOutput(entry.path, rescued)) {
-                console.warn(
-                  `[OptimizeRun] ${entry.path}: container output failed structural ` +
-                    "validation; discarding (decode_failed)",
-                );
+                log.warn({
+                  event: "optimize.container_invalid_output",
+                  msg: `${entry.path}: container output failed structural validation; discarding (decode_failed)`,
+                  path: entry.path,
+                  tool: containerTool,
+                  skip_reason: "decode_failed",
+                });
                 outcome.skipped.push({
                   path: entry.path,
                   reason: "decode_failed",
                   tool: containerTool,
                   sizeBytes: original.length,
+                });
+                events.add({
+                  phase: "optimize",
+                  event: "decision",
+                  level: "info",
+                  image_path: entry.path,
+                  reason: "decode_failed",
+                  payload: { size_bytes: original.length },
                 });
                 return outcome;
               }
@@ -1718,6 +1861,14 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
               reason,
               tool: containerTool,
               sizeBytes: original.length,
+            });
+            events.add({
+              phase: "optimize",
+              event: "decision",
+              level: "info",
+              image_path: entry.path,
+              reason,
+              payload: { size_bytes: original.length },
             });
             // 负向缓存（§7.3）：确定性"不会更小"结论入库，免得每轮重试。
             // 注意：`too_large` 若是容器给出的 `error:not_smaller`，同样是确定性结论——
@@ -1774,13 +1925,25 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
             err instanceof GithubApiError &&
             (err.status === 404 || err.status === 422)
           ) {
-            console.warn(
-              `[OptimizeRun] ${entry.path}: GitHub ${err.status}, skipping`,
-            );
+            log.warn({
+              event: "optimize.blob_unavailable",
+              msg: `${entry.path}: GitHub ${err.status}, skipping`,
+              path: entry.path,
+              status: err.status,
+              err,
+            });
             outcome.skipped.push({
               path: entry.path,
               reason: "decode_failed",
               sizeBytes: entry.size,
+            });
+            events.add({
+              phase: "optimize",
+              event: "decision",
+              level: "info",
+              image_path: entry.path,
+              reason: "decode_failed",
+              payload: { size_bytes: entry.size },
             });
             return outcome;
           }
@@ -1815,7 +1978,7 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
         const task = batchQueue.shift()!;
         const { index } = task;
         try {
-          const result = await step.do<BatchStepResult>(
+          const result = await runPhase("optimize", () => step.do<BatchStepResult>(
             task.name,
             STEP_CONFIG.optimizeBatch,
             async () => {
@@ -1858,9 +2021,14 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
                 outcome.skipped.push(...one.skipped);
               }
 
+              // 缓冲必须在**本回调内**落库：step 回调与编排层不在同一 isolate，
+              // 回调里 `events.add` 的行若留到 runPhase.finally 再 flush 就是丢
+              // （2026-12-03 真仓验收：1153 张图、1100+ 次跳过，run_events 里 0 行 decision）。
+              await events.flush();
+
               return outcome;
             },
-          );
+          ));
           batchResults.push(result);
           if (result.leftovers.length > 0) {
             const k = followupCounts[index] ?? 0;
@@ -1879,10 +2047,13 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
           if (err instanceof GithubApiError && err.retryable) throw err;
           // 整块失败：块内 try/catch 拦不到 OOM（isolate 已死）。按单图独立步骤重跑，
           // 让"一张图打满内存"只损失这一张，其它图照常进 PR（§14.16）。
-          console.warn(
-            `[OptimizeRun] ${params.repo}: ${task.name} failed ` +
-              `(${errorText(err)}); retrying ${task.entries.length} image(s) one by one`,
-          );
+          log.warn({
+            event: "optimize.batch_failed",
+            msg: `${task.name} failed; retrying ${task.entries.length} image(s) one by one`,
+            batch: task.name,
+            images: task.entries.length,
+            err,
+          });
           for (let j = 0; j < task.entries.length; j++) {
             const entry = task.entries[j];
             // 原批次保持旧命名 `optimize-image-{i}-{j}`；后续步骤带上轮次后缀，
@@ -1892,26 +2063,39 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
                 ? `optimize-image-${index}-${j}`
                 : `optimize-image-${index}-r${task.followup}-${j}`;
             try {
-              const single = await step.do<BatchResult>(
+              const single = await runPhase("optimize", () => step.do<BatchResult>(
                 singleName,
                 STEP_CONFIG.optimizeSingle,
                 async () => {
                   await this.heartbeat(runId, installationId, params.repo);
                   const { client } = await githubContext(env, installationId);
                   const codecs = await getCodecSet();
-                  return optimizeOne(entry, client, codecs);
+                  const single = await optimizeOne(entry, client, codecs);
+                  await events.flush();
+                  return single;
                 },
-              );
+              ));
               batchResults.push(single);
             } catch (err2) {
               // 单图仍然炸：只有确认是内存墙才降级为"跳过这张"。
               // 其它错误（GitHub 故障 / R2 写失败）原样抛——run 该失败就失败。
               if (!isMemoryLimitError(err2)) throw err2;
-              console.warn(
-                `[OptimizeRun] ${params.repo}: ${entry.path}: ` +
-                  "128MB memory wall on a single image; skipping (out_of_memory)",
-              );
+              log.warn({
+                event: "optimize.memory_skipped",
+                msg: `${entry.path}: 128MB memory wall on a single image; skipping (out_of_memory)`,
+                path: entry.path,
+                size_bytes: entry.size,
+                reason: "out_of_memory",
+              });
               memorySkipped.push({ path: entry.path, sizeBytes: entry.size });
+              events.add({
+                phase: "optimize",
+                event: "decision",
+                level: "info",
+                image_path: entry.path,
+                reason: "out_of_memory",
+                payload: { size_bytes: entry.size },
+              });
             }
           }
         }
@@ -1922,7 +2106,7 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
       /* ---------------------------------------------------------------- */
       /* ⑤ commit：阈值门 → 树（sha 引用）→ commit → 重建 imgbot 分支      */
       /* ---------------------------------------------------------------- */
-      const planned = await step.do<CommitPlanOutcome>(
+      const planned = await runPhase("commit", () => step.do<CommitPlanOutcome>(
         "commit",
         STEP_CONFIG.commit,
         async () => {
@@ -2049,7 +2233,11 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
             )
           ) {
             const note = `truncated_tree_lost_replays: ${droppedReplays} files`;
-            console.warn(`[OptimizeRun] ${params.repo}: ${note}, aborting run`);
+            log.warn({
+              event: "commit.truncated_replays_aborted",
+              msg: `${note}, aborting run`,
+              dropped_replays: droppedReplays,
+            });
             await patchRun(env, runId, { state: "failed", error: note });
             return { status: "failed" as const };
           }
@@ -2064,9 +2252,11 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
               .run();
           }
           if (staleReplays.length > 0) {
-            console.log(
-              `[OptimizeRun] ${params.repo}: dropped ${staleReplays.length} stale cache rows for re-optimization`,
-            );
+            log.info({
+              event: "commit.stale_cache_dropped",
+              msg: `dropped ${staleReplays.length} stale cache rows for re-optimization`,
+              rows: staleReplays.length,
+            });
           }
 
           // D18：多片路径。按 `maxFilesPerPr` 切片；单片仓继续走下面的旧路径（零变化）。
@@ -2122,9 +2312,10 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
             const legacy = legacyPlan();
             shardPlan = legacy.shards;
             deferredFresh = legacy.deferred.length;
-            console.log(
-              `[OptimizeRun] ${params.repo}: truncated shard tips; falling back to full repack`,
-            );
+            log.info({
+              event: "commit.truncated_tips_fallback",
+              msg: "truncated shard tips; falling back to full repack",
+            });
           } else {
             const sticky = assembleStickyShards({
               replays: replayItems,
@@ -2143,18 +2334,27 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
               items: [...shard.replays, ...shard.fresh],
             }));
             deferredFresh = sticky.deferredFresh;
-            console.log(
-              `[OptimizeRun] ${params.repo}: sticky plan — ${shardPlan.length} shards ` +
+            log.info({
+              event: "commit.sticky_plan",
+              msg:
+                `sticky plan — ${shardPlan.length} shards ` +
                 `(${replayItems.length} replays, ${freshItems.length} fresh, ` +
                 `${deferredFresh} fresh deferred)`,
-            );
+              shards: shardPlan.length,
+              replays: replayItems.length,
+              fresh: freshItems.length,
+              deferred_fresh: deferredFresh,
+            });
           }
           // 扫描阶段已按轮预算切过，这里再超限只可能是重放占位变化 → 把尾部新图延后
           if (deferredFresh > 0) {
-            console.log(
-              `[OptimizeRun] ${params.repo}: commit deferred ${deferredFresh} ` +
-                "fresh results past the shard cap (they will be re-optimized next run)",
-            );
+            log.info({
+              event: "commit.deferred_fresh",
+              msg:
+                `commit deferred ${deferredFresh} fresh results past the shard cap ` +
+                "(they will be re-optimized next run)",
+              count: deferredFresh,
+            });
           }
           // 对账的权威依据：本轮计划里应该存在哪些分支
           plannedBranches = shardPlan.map((plan) => plan.branch);
@@ -2220,10 +2420,12 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
                 });
               if (unchanged && tip) {
                 unchangedShards += 1;
-                console.log(
-                  `[OptimizeRun] ${params.repo}: shard ${plan.branch} content ` +
-                    `already at tip (${replays.length} replays), skipping upload`,
-                );
+                log.info({
+                  event: "commit.shard_unchanged",
+                  msg: `shard ${plan.branch} content already at tip (${replays.length} replays), skipping upload`,
+                  branch: plan.branch,
+                  replays: replays.length,
+                });
               }
               plannedShards.push({
                 branch: plan.branch,
@@ -2360,11 +2562,13 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
             ) {
               // §14.19 fail-open：GitHub 侧通道问题（payload 超限 / 边缘 499 / 504）不该
               // 判死整轮 —— 换 REST 通道交付，代价只是这个 commit 没有 Verified 徽章。
-              console.warn(
-                `[OptimizeRun] ${params.repo}: graphql commit failed ` +
-                  `(${err.status}), falling back to REST: ` +
-                  err.message.slice(0, 120),
-              );
+              log.warn({
+                event: "commit.rest_fallback",
+                msg: "graphql commit failed, falling back to REST",
+                scope: "single",
+                status: err.status,
+                err,
+              });
               await client.deleteRef(owner, repo, stagingRef).catch(() => {});
               const delivered = await deliverShardViaRest({
                 client,
@@ -2446,7 +2650,7 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
             debug,
           };
         },
-      );
+      ));
 
       // §14.25：`commit` 步只算计划；分片投递逐片独立成步，每片拿一个全新 isolate。
       let committed: CommitResult;
@@ -2467,7 +2671,7 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
             });
             continue;
           }
-          const result = await step.do<ShardDelivery>(
+          const result = await runPhase("commit", () => step.do<ShardDelivery>(
             `commit-shard-${index}`,
             STEP_CONFIG.commitShard,
             async () =>
@@ -2482,7 +2686,7 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
                 index,
                 shard,
               }),
-          );
+          ));
           delivered.push({
             branch: result.branch,
             commitSha: result.commitSha,
@@ -2538,7 +2742,7 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
       /* ⑥ open-pr：建/更新 PR（模板逐字复刻）→ D1 pulls 记账              */
       /* ---------------------------------------------------------------- */
       if (committed.status === "committed") {
-        await step.do("open-pr", STEP_CONFIG.openPr, async () => {
+        await runPhase("pr", () => step.do("open-pr", STEP_CONFIG.openPr, async () => {
           await this.heartbeat(runId, installationId, params.repo);
 
           // 与 `Stats.ParseStats(commitMessage)` 等价：`[0]` = Total（§2.2）
@@ -2551,6 +2755,7 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
             // D13：页脚 docs 指向自托管 `/docs/`（同一部署域名）；未配 base 时回落 README。
             docsUrl: docsUrlFromBase(env.PUBLIC_BASE_URL),
             skips: skipSummary,
+            runId,
           };
 
           // D18：每片一个 PR（各自只统计本片文件）；单片仓/单 `imgbot` 片仍走旧路径，零变化。
@@ -2646,7 +2851,7 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
 
           await patchRun(env, runId, { state: "pr_open", pr_number: prNumber });
           return { prNumber };
-        });
+        }));
 
         // §5.1：PR 开启后 run 就停在 `pr_open` —— 合并本身**不推进**任何 run 状态
         //（没有 `merged_cleanup` 这个终态：分支/PR 记录由下一轮 run 的分片对账回收，D18 P3/D23）。
@@ -2666,7 +2871,7 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
       /* 无新 commit"的仓库内渠道。结论没变就一个 API 调用都不发。          */
       /* ---------------------------------------------------------------- */
       if (committed.status !== "failed") {
-        await step.do("report-skips", STEP_CONFIG.report, async () => {
+        await runPhase("report", () => step.do("report-skips", STEP_CONFIG.report, async () => {
           // 上报只是可见性，绝不能让 run 变 failed。
           try {
             const exceptional = hasExceptionalSkips(skipSummary);
@@ -2800,18 +3005,19 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
               }).catch(() => {
                 /* 记账失败不该影响 run */
               });
-              console.warn(
-                `[OptimizeRun] ${params.repo}: issues are disabled on this ` +
-                  "repository (410); digest issue marked disabled",
-              );
+              log.warn({
+                event: "report.issue_disabled",
+                msg: "issues are disabled on this repository (410); digest issue marked disabled",
+              });
               return;
             }
-            console.warn(
-              `[OptimizeRun] ${params.repo}: skip report failed (non-fatal)`,
+            log.warn({
+              event: "report.issue_failed",
+              msg: "skip report failed (non-fatal)",
               err,
-            );
+            });
           }
-        });
+        }));
       }
     } catch (err) {
       if (err instanceof RepoDisabledSignal) {
@@ -2829,7 +3035,7 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
     /* ⑦ cleanup：清暂存 + 终态 + 释放锁（成功/跳过/失败都执行）            */
     /* ------------------------------------------------------------------ */
     try {
-      await step.do("cleanup", STEP_CONFIG.cleanup, async () => {
+      await runPhase("finish", () => step.do("cleanup", STEP_CONFIG.cleanup, async () => {
         await this.heartbeat(runId, installationId, params.repo);
         await deleteStagingPrefix(env, runId);
 
@@ -2880,15 +3086,18 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
                 .catch(() => {});
             }
             if (reconcile.remove.length > 0) {
-              console.log(
-                `[OptimizeRun] ${params.repo}: reconciled away ${reconcile.remove.join(", ")}`,
-              );
+              log.info({
+                event: "cleanup.reconciled",
+                msg: `reconciled away ${reconcile.remove.join(", ")}`,
+                branches: reconcile.remove,
+              });
             }
           } catch (error) {
-            console.warn(
-              `[OptimizeRun] ${params.repo}: shard reconcile failed`,
-              error,
-            );
+            log.warn({
+              event: "cleanup.reconcile_failed",
+              msg: "shard reconcile failed",
+              err: error,
+            });
           }
         }
 
@@ -2930,14 +3139,18 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
         // 释锁并把 pending（若有）转正；陈旧调用是幂等的（§5.4）
         await this.repoLock(installationId, params.repo).finish(runId);
         return { state: terminalState };
-      });
+      }));
     } catch (cleanupErr) {
       if (!failure) throw cleanupErr;
-      console.error(
-        `[OptimizeRun] cleanup failed for ${runId} after: ${errorText(failure)}`,
-        cleanupErr,
-      );
+      log.error({
+        event: "cleanup.failed",
+        msg: `cleanup failed for ${runId} after: ${errorText(failure)}`,
+        failure: errorText(failure),
+        err: cleanupErr,
+      });
     }
+
+    await events.flush();
 
     if (failure) throw failure;
   }
@@ -2956,13 +3169,15 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
     installationId: number,
     repo: string,
   ): Promise<void> {
+    const log = createLog({ run_id: runId, repo });
     try {
       await this.repoLock(installationId, repo).heartbeat(runId);
     } catch (err) {
-      console.warn(
-        `[OptimizeRun] heartbeat failed for ${runId} (lease may expire)`,
+      log.warn({
+        event: "lock.heartbeat_failed",
+        msg: `heartbeat failed for ${runId} (lease may expire)`,
         err,
-      );
+      });
     }
   }
 }

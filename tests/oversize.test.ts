@@ -557,11 +557,41 @@ describe("裸字节协议（§14.25：Worker ↔ 容器不再走 base64/JSON）"
       "dir/with space/img.png",
       new Uint8Array(input),
       true,
+      "run-test",
     );
     // aggressive=1 走 sharp-png：顺带证明 query 里的两段元数据都到位了
     expect(result.tool).toBe("sharp-png");
     expect(result.optimized).not.toBeNull();
     expect(Buffer.from(result.optimized!)).toEqual(Buffer.from([42, 42, 42]));
+  });
+
+  it("请求带 x-run-id，供容器日志按 run 归并（DESIGN §15.2）", async () => {
+    let seen: Record<string, string> | undefined;
+    container.stub = {
+      startAndWaitForPorts: async () => {},
+      fetch: async (_input: string, init?: RequestInit) => {
+        seen = init?.headers as Record<string, string>;
+        return new Response(new Uint8Array([7]), {
+          status: 200,
+          headers: {
+            "content-type": "application/octet-stream",
+            "x-imgbot-tool": "sharp-png",
+            "x-imgbot-runtime": "v26.14.0",
+          },
+        });
+      },
+    };
+    const result = await optimizeViaContainer(
+      { IMAGE_CONTAINER: {} } as never,
+      "a.png",
+      new Uint8Array([1, 2, 3]),
+      false,
+      "run-abc",
+    );
+    expect(seen?.["x-run-id"]).toBe("run-abc");
+    expect(result.tool).toBe("sharp-png");
+    // 容器日志没有可导出的数据集，Node 版本只能随响应回传进 Worker 日志
+    expect(result.runtime).toBe("v26.14.0");
   });
 
   it("容器原样回输入（无收益）→ null，且客户端不读整份 body", async () => {
@@ -572,6 +602,7 @@ describe("裸字节协议（§14.25：Worker ↔ 容器不再走 base64/JSON）"
       "weird.tiff",
       input,
       false,
+      "run-test",
     );
     expect(result.optimized).toBeNull();
     expect(result.tool).toBe("passthrough");
@@ -590,6 +621,7 @@ describe("裸字节协议（§14.25：Worker ↔ 容器不再走 base64/JSON）"
         "img/huge.png",
         new Uint8Array(4096),
         false,
+        "run-test",
       );
       expect(result.optimized).toBeNull();
       expect(result.tool).toBe("error:http_413");
@@ -613,6 +645,7 @@ describe("裸字节协议（§14.25：Worker ↔ 容器不再走 base64/JSON）"
       "img/a.png",
       new Uint8Array([1, 2, 3]),
       false,
+      "run-test",
     );
     expect(result.optimized).toBeNull();
     expect(result.tool).toBe("error:http_400");
@@ -638,6 +671,7 @@ describe("容器输入硬上限（§6.3：24MB 天花板，§14.25）", () => {
       "img/huge.png",
       oversized,
       false,
+      "run-test",
     );
     expect(result.optimized).toBeNull();
     expect(result.tool).toBe("error:input_too_large");
@@ -653,6 +687,7 @@ describe("容器输入硬上限（§6.3：24MB 天花板，§14.25）", () => {
       "img/edge.png",
       atCap,
       false,
+      "run-test",
     );
     expect(result.optimized).toBeNull();
     expect(result.tool).toBe("error:no_binding");

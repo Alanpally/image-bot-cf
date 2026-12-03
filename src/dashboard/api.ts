@@ -30,12 +30,15 @@ import {
 import type { Env, RunDescriptor } from "../types";
 import { generateAppJwt } from "../github/auth";
 import { effectivePrivateCap, isMarketplaceBilling } from "../quota";
+import { createLog } from "../log";
 import {
   clearSession,
   requireUser,
   sessionIdFromRequest,
   type SessionUser,
 } from "./auth";
+
+const log = createLog();
 
 /* -------------------------------------------------------------------------- */
 /* 类型与常量                                                                  */
@@ -235,13 +238,20 @@ export async function handleApiRoute(
         await dropSession(env, request);
         return jsonResponse({ error: "unauthorized" }, 401);
       }
-      console.error(
-        `dashboard api: GitHub ${error.detail} failed`,
-        error.status,
-      );
+      log.error({
+        event: "dashboard.github_failed",
+        status: error.status,
+        detail: error.detail,
+        msg: "GitHub request failed",
+        err: error,
+      });
       return jsonResponse({ error: "github_error" }, 502);
     }
-    console.error("dashboard api: unexpected failure", error);
+    log.error({
+      event: "dashboard.unexpected_failure",
+      msg: "unexpected failure",
+      err: error,
+    });
     return jsonResponse({ error: "internal_error" }, 500);
   }
 }
@@ -253,7 +263,11 @@ async function dropSession(env: Env, request: Request): Promise<void> {
   try {
     await clearSession(env, sessionId);
   } catch (error) {
-    console.error("dashboard api: failed to drop stale session", error);
+    log.error({
+      event: "dashboard.session_drop_failed",
+      msg: "failed to drop stale session",
+      err: error,
+    });
   }
 }
 
@@ -743,9 +757,13 @@ async function optimizeRepo(
     fullName,
   );
   if (cooldown > 0) {
-    return jsonResponse({ error: "cooldown", retryAfterSeconds: cooldown }, 429, {
-      "retry-after": String(cooldown),
-    });
+    return jsonResponse(
+      { error: "cooldown", retryAfterSeconds: cooldown },
+      429,
+      {
+        "retry-after": String(cooldown),
+      },
+    );
   }
 
   const desc: RunDescriptor = {

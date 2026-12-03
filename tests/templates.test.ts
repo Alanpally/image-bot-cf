@@ -270,9 +270,9 @@ describe("PR body", () => {
     expect(body).toContain(`[🏪 marketplace](${MARKETPLACE_URL})`);
 
     // 空串 = 回落 README（本地开发/未配 PUBLIC_BASE_URL 的部署）
-    expect(
-      createPrBody(stats, undefined, { docsUrl: "" }),
-    ).toContain(`[📝 docs](${DOCS_URL})`);
+    expect(createPrBody(stats, undefined, { docsUrl: "" })).toContain(
+      `[📝 docs](${DOCS_URL})`,
+    );
   });
 
   // D13：`/docs/` 由部署域名推导，自托管跟随自己的 PUBLIC_BASE_URL。
@@ -363,6 +363,17 @@ describe("PR body", () => {
   it("无统计：兜底文案 + 两个换行", () => {
     expect(createPrBody([])).toBe(`${EMPTY_BODY_MESSAGE}\n\n`);
     expect(createPrBody(null)).toBe(`${EMPTY_BODY_MESSAGE}\n\n`);
+  });
+
+  it("runId：只在给了 runId 时追加隐藏标记，且不改动其余字节", () => {
+    const stats: ImageStat[] = [
+      { name: "a.png", before: "10.00kb", after: "5.00kb", percent: 50 },
+    ];
+    const plain = createPrBody(stats);
+    expect(plain).not.toContain("imgbot-run");
+
+    const marked = createPrBody(stats, undefined, { runId: "run-abc" });
+    expect(marked).toBe(`${plain}\n<!-- imgbot-run: run-abc -->\n`);
   });
 
   it("prBody 覆盖：整体替换但仍替换 magic tags", () => {

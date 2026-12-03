@@ -14,6 +14,9 @@
 
 import { GithubApiError, GITHUB_API_BASE, GITHUB_API_VERSION } from "./gitdata";
 import type { FetchLike } from "./gitdata";
+import { createLog } from "../log";
+
+const log = createLog();
 
 export const JWT_TTL_SEC = 600;
 export const JWT_IAT_SKEW_SEC = 60;
@@ -253,9 +256,12 @@ export async function getInstallationToken(
       fetchReason = "cold";
     }
   }
-  console.log(
-    `auth: installation token fetch (cache ${fetchReason}) installation=${opts.installationId}`,
-  );
+  log.info({
+    event: "auth.installation_token_fetch",
+    installation_id: opts.installationId,
+    cache_reason: fetchReason,
+    msg: "installation token fetch",
+  });
 
   const jwt = await generateAppJwt(opts.appId, opts.privateKeyPem, nowMs);
   const apiBase = (opts.apiBase ?? GITHUB_API_BASE).replace(/\/+$/, "");

@@ -32,6 +32,8 @@ export interface OversizeResult {
   optimized: Uint8Array | null;
   /** 实际使用的工具，或 `error:<原因>` / `passthrough`。仅用于日志与统计。 */
   tool: string;
+  /** 容器回传的 Node 版本（`x-imgbot-runtime`）；容器日志无法 Logpush 导出，靠它进可查链路。 */
+  runtime?: string;
 }
 
 /** 单次容器调用墙钟上限。超大图 + 冷启动都在预算内（Workflow 步 10min）。 */
@@ -45,6 +47,12 @@ export const OVERSIZE_CONTAINER_INSTANCES = 2;
 
 /** 容器侧读取 `x-imgbot-tool` 响应头的键（协议的一部分）。 */
 export const CONTAINER_TOOL_HEADER = "x-imgbot-tool";
+
+/** 容器日志的关联键请求头（DESIGN §15.2，只用于日志归并，不参与优化语义）。 */
+export const CONTAINER_RUN_ID_HEADER = "x-run-id";
+
+/** 容器回传自身 Node 版本的响应头（容器日志无 Logpush 数据集，只能随响应回传）。 */
+export const CONTAINER_RUNTIME_HEADER = "x-imgbot-runtime";
 
 const CONTAINER_URL = "http://image-container/optimize";
 
@@ -69,6 +77,7 @@ export async function optimizeViaContainer(
   path: string,
   bytes: Uint8Array,
   aggressive: boolean,
+  runId: string,
 ): Promise<OversizeResult> {
   // 硬上限在**碰绑定之前**判：超限的图不值得转输与容器内存，调用方按 too_large 跳过。
   if (bytes.length > MAX_CONTAINER_INPUT_BYTES) {
@@ -96,7 +105,12 @@ export async function optimizeViaContainer(
     try {
       const response = await stub.fetch(url, {
         method: "POST",
-        headers: { "content-type": "application/octet-stream" },
+        headers: {
+          "content-type": "application/octet-stream",
+          // 关联键（DESIGN §15.2）：容器把它写进自己的结构化日志，
+          // 容器 stdout 因此能按 run 归并，不再是一次盲盒调用。
+          [CONTAINER_RUN_ID_HEADER]: runId,
+        },
         body: bytes,
         signal: AbortSignal.timeout(OVERSIZE_TIMEOUT_MS),
       });
@@ -108,6 +122,7 @@ export async function optimizeViaContainer(
       }
 
       const tool = response.headers.get(CONTAINER_TOOL_HEADER) || "unknown";
+      const runtime = response.headers.get(CONTAINER_RUNTIME_HEADER) ?? undefined;
       // 容器"无收益/失败"时原样回输入：体积一定 ≥ 输入，没必要把整份字节读进内存。
       const declared = Number(response.headers.get("content-length"));
       if (
@@ -115,15 +130,15 @@ export async function optimizeViaContainer(
         (declared === 0 || declared >= bytes.length)
       ) {
         await response.body?.cancel().catch(() => {});
-        return { optimized: null, tool };
+        return { optimized: null, tool, runtime };
       }
 
       // 客户端再守一道：非空且严格更小（容器已保证，双保险不额外花钱）。
       const candidate = new Uint8Array(await response.arrayBuffer());
       if (candidate.length === 0 || candidate.length >= bytes.length) {
-        return { optimized: null, tool };
+        return { optimized: null, tool, runtime };
       }
-      return { optimized: candidate, tool };
+      return { optimized: candidate, tool, runtime };
     } catch (error) {
       if (attempt === 0 && !isTimeout(error)) continue;
       return {

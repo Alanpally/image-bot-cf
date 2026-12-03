@@ -15,7 +15,10 @@
  * 表与列的来源：`db/schema.sql`。image_cache 的 `optimized_at` 是 TEXT（可空），
  * 因此只按它判定陈旧；NULL 行不动（无法判定年龄，且它们本就是无害的候选缓存）。
  */
+import { createLog } from "./log";
 import type { Env } from "./types";
+
+const log = createLog();
 
 /* -------------------------------------------------------------------------- */
 /* 常量                                                                        */
@@ -31,6 +34,12 @@ export const RETENTION_DAYS = {
   imageCache: 180,
   /** `pulls` 与 `runs` 同窗：PRIVACY.md 把"run 历史 + PR 元数据"写作同一条保留期。 */
   pulls: 365,
+  /**
+   * §15.3：裁决语义的长期历史。90 天介于 `runs` 的 365 天与原始日志之间——
+   * CF Workers Logs 7 天、Grafana 14 天都只能看"刚才发生了什么"，
+   * 更早的"为什么这张图没动"只能查 `run_events`（DESIGN §15.4）。
+   */
+  runEvents: 90,
 } as const;
 
 /** DLQ 队列名（wrangler.jsonc `queues.consumers[].dead_letter_queue`）。 */
@@ -51,6 +60,7 @@ export interface PruneCounts {
   deadLetters: number;
   imageCache: number;
   pulls: number;
+  runEvents: number;
 }
 
 interface PruneSpec {
@@ -78,6 +88,7 @@ export async function pruneExpired(
     deadLetters: 0,
     imageCache: 0,
     pulls: 0,
+    runEvents: 0,
   };
 
   const specs: PruneSpec[] = [
@@ -118,6 +129,12 @@ export async function pruneExpired(
         "AND COALESCE(closed_at, opened_at) < ?",
       args: [cutoff(nowMs, RETENTION_DAYS.pulls)],
     },
+    {
+      // §15.3：`ts` 是 toISOString()，字典序 = 时间序（与 runs/deliveries 同口径）。
+      key: "runEvents",
+      sql: "DELETE FROM run_events WHERE ts < ?",
+      args: [cutoff(nowMs, RETENTION_DAYS.runEvents)],
+    },
   ];
 
   for (const spec of specs) {
@@ -127,7 +144,12 @@ export async function pruneExpired(
         .run();
       counts[spec.key] = result?.meta?.changes ?? 0;
     } catch (error) {
-      console.error(`maintenance: prune ${spec.key} failed`, error);
+      log.error({
+        event: "maintenance.prune_table_failed",
+        table: spec.key,
+        msg: "prune failed",
+        err: error,
+      });
     }
   }
 
@@ -211,14 +233,67 @@ export async function handleDeadLetterBatch(
         nowMs,
       );
     } catch (error) {
-      console.error("dlq: failed to persist dead letter", error);
+      log.error({
+        event: "queue.dlq_persist_failed",
+        queue: batch.queue,
+        msg: "failed to persist dead letter",
+        err: error,
+      });
     }
-    console.error(
-      `dlq: ${batch.queue} message exhausted retries (attempts=${
-        msg.attempts ?? "?"
-      }): ${body.slice(0, 500)}`,
-    );
+    log.error({
+      event: "queue.dlq_exhausted",
+      queue: batch.queue,
+      attempts: msg.attempts ?? null,
+      body: body.slice(0, 500),
+      msg: "message exhausted retries",
+    });
     msg.ack();
+  }
+}
+
+/**
+ * §15.6 业务自检：每 30 分钟巡检后跑一次，只判「D1 才知道」的两件事——卡死的 run 与
+ * DLQ 积压。**条件为零时什么都不发**：Grafana 规则因此可以只写 `count > 0 in 15m`，
+ * 且不会每 30 分钟往日志里塞两条"一切正常"。
+ *
+ * 与 `/ops/health` 同口径（同一个 30 分钟窗口）；区别只是这里推日志、那边按需查。
+ */
+export const STUCK_RUN_MS = 30 * 60 * 1000;
+
+export async function reportHealth(
+  env: Env,
+  nowMs = Date.now(),
+): Promise<void> {
+  try {
+    const stuckBefore = new Date(nowMs - STUCK_RUN_MS).toISOString();
+    const stuck = await env.DB.prepare(
+      "SELECT COUNT(*) AS n FROM runs WHERE state = 'running' AND created_at < ?1",
+    )
+      .bind(stuckBefore)
+      .first<{ n: number }>();
+    if ((stuck?.n ?? 0) > 0) {
+      log.error({
+        event: "health.stuck_run",
+        msg: "runs stuck in running",
+        count: stuck?.n ?? 0,
+        window_ms: STUCK_RUN_MS,
+      });
+    }
+
+    const dlq = await env.DB.prepare(
+      "SELECT COUNT(*) AS n, MIN(received_at) AS oldest FROM dead_letters",
+    ).first<{ n: number; oldest: string | null }>();
+    if ((dlq?.n ?? 0) > 0) {
+      log.error({
+        event: "health.dlq_backlog",
+        msg: "dead letters pending",
+        count: dlq?.n ?? 0,
+        oldest: dlq?.oldest ?? null,
+      });
+    }
+  } catch (err) {
+    // 自检自身失败不能连坐巡检：只留一条 warn。
+    log.warn({ event: "health.check_failed", err });
   }
 }
 

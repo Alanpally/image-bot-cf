@@ -18,6 +18,7 @@
 import { DurableObject } from "cloudflare:workers";
 
 import { quotaAllowsNewRun } from "../quota";
+import { createLog } from "../log";
 import type { Env, RunDescriptor } from "../types";
 
 /** §5.4 租约时长：60min（workflow 墙钟不限，靠 heartbeat 续）。 */
@@ -87,9 +88,13 @@ export class RepoLock extends DurableObject<Env> {
       // D10 配额：只拦"新启动"（coalesce/pending 转正属已接收的 run）。
       const quota = await quotaAllowsNewRun(this.env, desc.installation_id);
       if (!quota.allowed) {
-        console.warn(
-          `[RepoLock] quota exceeded for installation ${desc.installation_id}: ${quota.used}/${quota.limit} runs today`,
-        );
+        createLog({ run_id: desc.run_id, repo: desc.repo }).warn({
+          event: "do.quota_exceeded",
+          installation_id: desc.installation_id,
+          used: quota.used,
+          limit: quota.limit,
+          msg: "quota exceeded",
+        });
         return { started: false, coalesced: false, quotaExceeded: true };
       }
 
@@ -136,19 +141,21 @@ export class RepoLock extends DurableObject<Env> {
           await this.ctx.storage.setAlarm(leaseUntil);
           return;
         }
-        console.warn(
-          `[RepoLock] run ${current} lease expired after ${LEASE_MS / 60000}min without heartbeat; ` +
-            "treating as finished (hung run fallback)",
-        );
+        createLog({ run_id: current }).warn({
+          event: "do.lease_expired",
+          lease_min: LEASE_MS / 60000,
+          msg: "lease expired without heartbeat; treating as finished (hung run fallback)",
+        });
         await this.releaseAndStartPending();
         return;
       }
 
       const pending = await this.ctx.storage.get<RunDescriptor>(KEY_PENDING);
       if (pending) {
-        console.warn(
-          `[RepoLock] retrying pending run ${pending.run_id} after a failed start`,
-        );
+        createLog({ run_id: pending.run_id, repo: pending.repo }).warn({
+          event: "do.pending_retry",
+          msg: "retrying pending run after a failed start",
+        });
         await this.startPending(pending);
       }
     });
@@ -210,10 +217,12 @@ export class RepoLock extends DurableObject<Env> {
       await this.ctx.storage.put(KEY_PENDING, pending);
       await this.ctx.storage.delete([KEY_CURRENT, KEY_LEASE]);
       await this.ctx.storage.setAlarm(Date.now() + PENDING_RETRY_MS);
-      console.error(
-        `[RepoLock] failed to start pending run ${pending.run_id}; retrying in ${PENDING_RETRY_MS / 1000}s`,
+      createLog({ run_id: pending.run_id, repo: pending.repo }).error({
+        event: "do.pending_start_failed",
+        retry_seconds: PENDING_RETRY_MS / 1000,
+        msg: "failed to start pending run; retrying",
         err,
-      );
+      });
       return false;
     }
   }
