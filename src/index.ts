@@ -25,6 +25,7 @@ import {
   DEAD_LETTER_QUEUE,
   handleDeadLetterBatch,
   pruneExpired,
+  reapStaleRuns,
   reportHealth,
 } from "./maintenance";
 import { createLog } from "./log";
@@ -73,8 +74,8 @@ export default {
           });
         }),
       );
-      // §15.6 业务自检：与巡检并列，互不连坐（内部已 catch）。
-      ctx.waitUntil(reportHealth(env));
+      // §15.6 业务自检 + 卡死 run 自愈：先报后收，二者内部都 catch。
+      ctx.waitUntil(reportHealth(env).then(() => reapStaleRuns(env)));
       return;
     }
 

@@ -262,6 +262,9 @@ export const STUCK_RUN_MS = 30 * 60 * 1000;
 /** PR 开闸告警：1 小时内新开的 PR 数达到一次 run 的片数硬顶（20）。 */
 export const PR_BURST_WINDOW_MS = 60 * 60 * 1000;
 export const PR_BURST_THRESHOLD = 20;
+/** D1 的 running 超过 2 小时视为僵死；DO 的 60 分钟租约只放锁，不会收尾 runs 行。 */
+export const STALE_RUN_REAP_MS = 2 * 60 * 60 * 1000;
+export const STALE_REAP_LIMIT = 20;
 
 export async function reportHealth(
   env: Env,
@@ -315,6 +318,80 @@ export async function reportHealth(
   } catch (err) {
     // 自检自身失败不能连坐巡检：只留一条 warn。
     log.warn({ event: "health.check_failed", err });
+  }
+}
+
+/**
+ * 卡死 run 自愈：`running` 超过 2 小时的行标 `failed` 并释放 RepoLock。
+ *
+ * 为什么需要：`RepoLock` 的 60 分钟租约 alarm 只负责放锁/转正 pending，不会改
+ * `runs.state`；如果 Workflow 真的僵死，D1 会永远停在 `running`，`/ops/health`
+ * 与 `health.stuck_run` 每 30 分钟报一次，仪表盘也一直显示在跑。
+ *
+ * 只更新仍为 `running` 且仍早于 cutoff 的行（防止与刚收尾的 run 竞态）；DO
+ * `finish` 自身按 current run_id 幂等，陈旧调用不会误伤新 run。
+ */
+export async function reapStaleRuns(
+  env: Env,
+  nowMs = Date.now(),
+): Promise<void> {
+  const cutoff = new Date(nowMs - STALE_RUN_REAP_MS).toISOString();
+  const finishedAt = new Date(nowMs).toISOString();
+  try {
+    const rows = await env.DB.prepare(
+      "SELECT run_id, installation_id, repo, created_at FROM runs " +
+        "WHERE state = 'running' AND created_at < ?1 " +
+        "ORDER BY created_at ASC LIMIT ?2",
+    )
+      .bind(cutoff, STALE_REAP_LIMIT)
+      .all<{
+        run_id: string;
+        installation_id: number;
+        repo: string;
+        created_at: string;
+      }>();
+
+    for (const row of rows.results ?? []) {
+      const updated = await env.DB.prepare(
+        "UPDATE runs SET state = 'failed', error = 'stale_lock_reaped', " +
+          "finished_at = ?1 WHERE run_id = ?2 AND state = 'running' " +
+          "AND created_at < ?3",
+      )
+        .bind(finishedAt, row.run_id, cutoff)
+        .run();
+      if ((updated.meta?.changes ?? 0) === 0) continue;
+
+      let released = false;
+      try {
+        await env.REPO_LOCK.getByName(
+          `repo:${row.installation_id}/${row.repo}`,
+        ).finish(row.run_id);
+        released = true;
+      } catch (err) {
+        log.warn({
+          event: "health.stale_reap_finish_failed",
+          run_id: row.run_id,
+          repo: row.repo,
+          msg: "failed to release repo lock for stale run",
+          err,
+        });
+      }
+
+      const ageMin = Math.max(
+        0,
+        Math.round((nowMs - Date.parse(row.created_at)) / 60_000),
+      );
+      log.warn({
+        event: "health.stale_run_reaped",
+        run_id: row.run_id,
+        repo: row.repo,
+        age_min: ageMin,
+        released,
+        msg: "stale running run marked failed",
+      });
+    }
+  } catch (err) {
+    log.warn({ event: "health.stale_reap_failed", err });
   }
 }
 

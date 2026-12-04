@@ -117,6 +117,9 @@ node scripts/chaos-webhook.mjs   # CHAOS_REPO / CHAOS_INSTALLATION_ID 可覆盖�
 - **OTLP destination 的 `authorization` 读取恒为 `null`**（脱敏），不代表没配；判错只看 `jobStatus.last_error`。
 - **容器 stdout 没有 Logpush 数据集**（Containers FAQ 说可以导出，账号级数据集清单里没有）。
   能查的是镜像进 Worker 日志的 `optimize.container_ran`（`tool` / `runtime` / `input_mb` / `output_mb`）。
+- **卡死 run 自愈**：`*/30` 的 `reapStaleRuns` 对 `running` >2h 标 `failed` +
+  `error='stale_lock_reaped'`，再调 `RepoLock.finish`。DO 的 60min alarm 只放锁，不收 D1 行；
+  观测事件 `health.stale_run_reaped`，失败是 `health.stale_reap_failed` / `health.stale_reap_finish_failed`。
 - **`run_events` 的 `decision` 必须在 `step.do` 回调内 flush**：回调与编排层不在同一 isolate，
   留到 `runPhase.finally` 会整批丢失（2026-12-03 真仓：1153 张图、0 行 decision）。
 - **Grafana 邮件告警**：email contact point 只能发给**组织成员**，邀请必须在
