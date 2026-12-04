@@ -669,7 +669,7 @@ button:focus-visible, a:focus-visible, input:focus-visible {
 
 .overview-strip {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(5, minmax(0, 1fr));
   margin: 28px 0 43px;
   border: 1px solid var(--ink);
   background: var(--paper-light);
@@ -798,7 +798,7 @@ button:focus-visible, a:focus-visible, input:focus-visible {
 
 .repo-metrics {
   display: grid;
-  grid-template-columns: minmax(220px, 1.6fr) minmax(100px, 0.7fr) minmax(100px, 0.7fr);
+  grid-template-columns: minmax(200px, 1.5fr) minmax(100px, 0.75fr) minmax(100px, 0.75fr) minmax(95px, 0.7fr);
   padding: 13px 20px;
   border-top: 1px solid var(--line);
   border-bottom: 1px solid var(--line);
@@ -835,6 +835,8 @@ button:focus-visible, a:focus-visible, input:focus-visible {
 .date-value { overflow: hidden; color: var(--ink-soft); font-size: 11px; text-overflow: ellipsis; white-space: nowrap; }
 .muted { color: var(--muted); font-size: 11px; font-weight: 500; }
 .last-run-copy { overflow: hidden; color: var(--ink-soft); font-size: 12px; font-weight: 500; text-overflow: ellipsis; white-space: nowrap; }
+.last-run-detail { overflow: hidden; max-width: 100%; color: var(--muted); font-size: 11px; text-overflow: ellipsis; white-space: nowrap; }
+.last-run-error { overflow: hidden; max-width: 100%; color: var(--red-dark); font-size: 11px; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
 
 .repo-controls { display: flex; align-items: center; justify-content: flex-end; padding: 12px 20px 13px; }
 .branch-control { min-width: 0; }
@@ -902,6 +904,21 @@ button:focus-visible, a:focus-visible, input:focus-visible {
 .github-link { color: var(--red-dark); font-size: 11px; font-weight: 700; text-decoration: underline; text-decoration-color: transparent; text-underline-offset: 3px; }
 .github-link:hover { text-decoration-color: currentColor; }
 .history-empty { margin: 0; color: var(--muted); font-size: 12px; }
+
+/* "Why images were skipped" — compact reason block, scoped to the window */
+.reasons-heading { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
+.reasons-window { color: var(--muted); font-family: var(--label); font-size: 11px; letter-spacing: 0.02em; }
+.reason-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(215px, 1fr)); gap: 8px; margin: 10px 0 0; padding: 0; list-style: none; }
+.reason-item { display: flex; min-width: 0; align-items: baseline; gap: 10px; padding: 9px 11px; border: 1px solid var(--line); background: var(--paper-light); }
+.reason-count { flex: 0 0 auto; color: var(--ink); font-family: var(--serif); font-size: 15px; font-variant-numeric: tabular-nums; }
+.reason-label { overflow: hidden; color: var(--ink-soft); font-size: 12px; text-overflow: ellipsis; white-space: nowrap; }
+.reasons-note { margin: 9px 0 0; color: var(--muted); font-size: 11px; }
+.reasons-empty { margin: 10px 0 0; }
+
+/* Recent-run sub-notes: error detail under the state, duration under the date */
+.run-state { display: block; }
+.run-error { display: block; max-width: 190px; overflow: hidden; color: var(--red-dark); font-size: 10px; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
+.run-duration { display: block; margin-top: 2px; color: var(--muted); font-size: 10px; font-variant-numeric: tabular-nums; }
 .pull-list { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; margin: 0; padding: 0; list-style: none; }
 .pull-item { display: flex; min-width: 0; align-items: center; justify-content: space-between; gap: 10px; padding: 10px; border: 1px solid var(--line-strong); background: var(--paper-light); }
 .pull-summary { display: flex; align-items: center; gap: 8px; }
@@ -965,6 +982,13 @@ button:focus-visible, a:focus-visible, input:focus-visible {
   .intro-decoration { right: 3%; opacity: 0.85; }
   .dashboard-intro { padding-left: 40px; }
   .repo-actions { justify-content: flex-end; }
+  /* Five overview cells wrap to a 2-column register; the last (Images optimized)
+     spans the full width so no row is left half-empty. */
+  .overview-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .overview-cell { border-top: 1px solid var(--line); }
+  .overview-cell:nth-child(-n + 2) { border-top: 0; }
+  .overview-cell:nth-child(2n) { border-right: 0; }
+  .overview-cell:nth-child(5) { grid-column: 1 / -1; }
 }
 
 @media (max-width: 620px) {
@@ -1021,7 +1045,7 @@ button:focus-visible, a:focus-visible, input:focus-visible {
   .overview-strip { margin: 16px 0 32px; }
   .overview-cell { min-height: 105px; padding: 15px 9px 12px; }
   .overview-marker { top: 9px; right: 8px; font-size: 11px; }
-  .overview-label { min-height: 27px; max-width: 95px; margin-bottom: 5px; font-size: 11px; line-height: 1.35; letter-spacing: 0.06em; }
+  .overview-label { min-height: 27px; max-width: 180px; margin-bottom: 5px; font-size: 11px; line-height: 1.35; letter-spacing: 0.06em; }
   .overview-value { font-size: clamp(18px, 5vw, 24px); }
   .overview-note { display: none; }
   .installation-filters { gap: 11px; margin: -17px 0 27px; padding-top: 12px; }
@@ -1038,7 +1062,7 @@ button:focus-visible, a:focus-visible, input:focus-visible {
   .toggle-control { gap: 6px; }
   .toggle-track { width: 32px; height: 18px; }
   .toggle-input:checked + .toggle-track::after { transform: translateX(13px); }
-  .repo-metrics { grid-template-columns: minmax(0, 1.6fr) minmax(62px, 0.65fr) minmax(55px, 0.65fr); padding: 10px 12px; }
+  .repo-metrics { grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr); gap: 12px 14px; padding: 10px 12px; }
   .repo-metric { gap: 5px; padding-right: 6px; }
   .metric-label { font-size: 11px; letter-spacing: 0.07em; }
   .metric-value { gap: 4px; font-size: 11px; }
@@ -1068,7 +1092,7 @@ button:focus-visible, a:focus-visible, input:focus-visible {
   .account-login { max-width: 49px; }
   .app-header .documentation-link { margin-left: 8px; margin-right: 1px; font-size: 11px; }
   .repo-name { max-width: 180px; font-size: 11px; }
-  .repo-metrics { grid-template-columns: minmax(0, 1.45fr) minmax(56px, 0.65fr) minmax(48px, 0.6fr); padding-right: 9px; padding-left: 9px; }
+  .repo-metrics { padding-right: 9px; padding-left: 9px; }
   .metric-value { font-size: 11px; }
   .last-run-copy { font-size: 11px; }
   .status-pill { max-width: 77px; overflow: hidden; text-overflow: ellipsis; }

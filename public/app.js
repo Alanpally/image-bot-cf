@@ -639,6 +639,23 @@ function renderOverview() {
     (sum, repo) => sum + (Number(repo.totalSavedBytes) || 0),
     0,
   );
+  const mergedSaved = state.repos.reduce(
+    (sum, repo) => sum + (Number(repo.mergedSavedBytes) || 0),
+    0,
+  );
+  const mergedPulls = state.repos.reduce(
+    (sum, repo) => sum + (Number(repo.mergedPulls) || 0),
+    0,
+  );
+  const closedPulls = state.repos.reduce(
+    (sum, repo) => sum + (Number(repo.closedPulls) || 0),
+    0,
+  );
+  const decidedPulls = mergedPulls + closedPulls;
+  const imagesOptimized = state.repos.reduce(
+    (sum, repo) => sum + (Number(repo.imagesOptimized) || 0),
+    0,
+  );
   const strip = node("section", "overview-strip");
   strip.setAttribute("aria-label", "Repository overview");
   const cells = [
@@ -656,17 +673,34 @@ function renderOverview() {
     },
     {
       // 口径：**所有 run 的 before−after 累计**（"提出来的降幅"），不区分 PR 是否合并——
-      // 已关闭未合并的 PR 也计入。所以文案用 proposed，不写 "saved"。
+      // 已关闭未合并的 PR 也计入。所以文案用 proposed，绝不写 "saved"。
       label: "Size reduction proposed",
       value: formatBytes(saved),
-      note: "across all repositories and runs",
+      note: "in pull requests, merged or not",
       marker: "03",
+    },
+    {
+      // 诚实的数字：只有合并进默认分支的 PR 才真正"省下来"。高亮打在这里，
+      // 与左边的 proposed 并排，两个口径的差别一眼可辨。
+      label: "Merged savings",
+      value: formatBytes(mergedSaved),
+      note:
+        decidedPulls > 0
+          ? `${mergedPulls.toLocaleString()} of ${decidedPulls.toLocaleString()} pull requests accepted`
+          : "no accepted pull requests yet",
+      marker: "04",
+    },
+    {
+      label: "Images optimized",
+      value: String(imagesOptimized).padStart(2, "0"),
+      note: "unique images on record",
+      marker: "05",
     },
   ];
   cells.forEach((item, index) => {
     const cell = node(
       "div",
-      `overview-cell${index === 2 ? " overview-highlight" : ""}`,
+      `overview-cell${index === 3 ? " overview-highlight" : ""}`,
     );
     cell.append(node("span", "overview-marker", item.marker));
     cell.append(node("p", "overview-label", item.label));
@@ -796,6 +830,24 @@ function renderRepo(repo) {
     );
   }
   lastRun.append(lastRunValue);
+  // 上一轮 run 的实际产出：图片数与降幅（该降幅仍是 proposed——PR 没合并前不算省下）。
+  const lastRunImages = Number(repo.lastRunImages) || 0;
+  const lastRunSaved = Number(repo.lastRunSavedBytes) || 0;
+  if (repo.lastRunError) {
+    const detail = node("span", "last-run-error", repo.lastRunError);
+    detail.title = repo.lastRunError;
+    lastRun.append(detail);
+  } else if (lastRunImages > 0 || lastRunSaved > 0) {
+    const parts = [];
+    if (lastRunImages > 0)
+      parts.push(
+        `${lastRunImages.toLocaleString()} ${lastRunImages === 1 ? "image" : "images"}`,
+      );
+    if (lastRunSaved > 0) parts.push(formatBytes(lastRunSaved));
+    lastRun.append(
+      node("span", "last-run-detail", `Last run: ${parts.join(" · ")}`),
+    );
+  }
   const saved = node("div", "repo-metric");
   saved.append(node("span", "metric-label", "Proposed savings"));
   saved.append(
@@ -805,12 +857,39 @@ function renderRepo(repo) {
       formatBytes(repo.totalSavedBytes),
     ),
   );
+  // 卡片级也要有"真正省下"的口径，不能只藏在展开面板里。
+  const merged = node("div", "repo-metric");
+  merged.append(node("span", "metric-label", "Merged savings"));
+  merged.append(
+    node(
+      "strong",
+      "metric-value metric-number",
+      formatBytes(repo.mergedSavedBytes),
+    ),
+  );
+  const cardMergedPulls = Number(repo.mergedPulls) || 0;
+  const cardClosedPulls = Number(repo.closedPulls) || 0;
+  if (cardMergedPulls + cardClosedPulls > 0) {
+    const acceptance =
+      repo.pullAcceptancePct == null
+        ? Math.round(
+            (cardMergedPulls / (cardMergedPulls + cardClosedPulls)) * 100,
+          )
+        : repo.pullAcceptancePct;
+    merged.append(
+      node(
+        "span",
+        "metric-sub",
+        `${cardMergedPulls} of ${cardMergedPulls + cardClosedPulls} PRs accepted · ${acceptance}%`,
+      ),
+    );
+  }
   const pullRequests = node("div", "repo-metric");
   pullRequests.append(node("span", "metric-label", "Pull requests"));
   pullRequests.append(
     node("strong", "metric-value metric-number", String(repo.prCount ?? 0)),
   );
-  metrics.append(lastRun, saved, pullRequests);
+  metrics.append(lastRun, saved, merged, pullRequests);
   card.append(metrics);
 
   const controls = node("div", "repo-controls");
@@ -985,7 +1064,11 @@ function renderStats(repo, stats) {
         : "—",
       mergedSub,
     ],
-    ["Runs", String(data.totals?.runs ?? 0)],
+    [
+      "Runs",
+      String(data.totals?.runs ?? 0),
+      `${Number(data.totals?.imagesOptimized || 0).toLocaleString()} images optimized`,
+    ],
   ].forEach(([label, value, sub]) => {
     const item = node("div", "stats-total");
     item.append(node("span", "metric-label", label), node("strong", "", value));
@@ -993,9 +1076,87 @@ function renderStats(repo, stats) {
     totals.append(item);
   });
   panel.append(totals);
+  panel.append(renderReasons(data));
   panel.append(renderRecentRuns(repo, data.recentRuns || []));
   panel.append(renderPulls(repo, data.pulls || []));
   return panel;
+}
+
+/** §15.2 的 decision reason 码 → 一行人话。container_channel 是执行路径不是跳过，不进这个块。 */
+const REASON_LABELS = {
+  not_smaller: "Already optimized",
+  too_large: "Too large to process",
+  decode_failed: "Couldn’t decode",
+  product_too_large: "Result over 20 MB",
+  out_of_memory: "Out of memory",
+  unsupported: "Unsupported format",
+  cache_hit: "Used previous result",
+  ignored: "Excluded by config",
+  pr_limit: "Deferred to next run",
+};
+
+function renderReasons(data) {
+  const section = node("div", "history-section reasons-section");
+  const heading = node("div", "reasons-heading");
+  heading.append(node("h4", "", "Why images were skipped"));
+  const days = Number(data.reasonsWindowDays) || 30;
+  heading.append(node("span", "reasons-window", `Last ${days} days`));
+  section.append(heading);
+  const reasons = (Array.isArray(data.reasons) ? data.reasons : [])
+    .filter((item) => item && item.reason !== "container_channel")
+    .sort((a, b) => (Number(b.count) || 0) - (Number(a.count) || 0));
+  if (reasons.length === 0) {
+    section.append(
+      node(
+        "p",
+        "history-empty reasons-empty",
+        "Nothing was skipped in this window.",
+      ),
+    );
+    return section;
+  }
+  const list = node("ul", "reason-list");
+  reasons.forEach((item) => {
+    const count = Number(item.count) || 0;
+    const unit = item.granularity === "run" ? "runs" : "images";
+    // 粒度必须跟数走：图级码数的是"张"，run 级码数的是"轮"，混在一起会读错。
+    const countEl = node(
+      "span",
+      "reason-count",
+      `${count.toLocaleString()} ${count === 1 ? unit.slice(0, -1) : unit}`,
+    );
+    const row = node("li", "reason-item");
+    row.append(
+      countEl,
+      node(
+        "span",
+        "reason-label",
+        REASON_LABELS[item.reason] || formatState(item.reason),
+      ),
+    );
+    if (item.lastSeenAt) {
+      row.title = `Last seen ${formatDate(item.lastSeenAt)}`;
+    }
+    list.append(row);
+  });
+  section.append(list);
+  section.append(
+    node(
+      "p",
+      "reasons-note",
+      "Image counts and run counts measure different things.",
+    ),
+  );
+  return section;
+}
+
+function formatDuration(ms) {
+  const value = Number(ms);
+  if (!Number.isFinite(value) || value <= 0) return "";
+  if (value < 1000) return `${Math.round(value)} ms`;
+  const seconds = value / 1000;
+  if (seconds < 60) return `${seconds.toFixed(seconds < 10 ? 1 : 0)}s`;
+  return `${Math.floor(seconds / 60)}m ${Math.round(seconds % 60)}s`;
 }
 
 function githubLink(repoName, number) {
@@ -1028,7 +1189,14 @@ function renderRecentRuns(repo, runs) {
   const tbody = node("tbody");
   runs.forEach((run) => {
     const row = node("tr");
-    row.append(node("td", "", formatState(run.state)));
+    const stateCell = node("td");
+    stateCell.append(node("span", "run-state", formatState(run.state)));
+    if (run.error) {
+      const err = node("span", "run-error", run.error);
+      err.title = run.error;
+      stateCell.append(err);
+    }
+    row.append(stateCell);
     row.append(node("td", "muted", run.trigger || "—"));
     row.append(
       node(
@@ -1042,6 +1210,8 @@ function renderRecentRuns(repo, runs) {
     );
     const created = node("td");
     created.append(dateText(run.createdAt));
+    const duration = formatDuration(run.durationMs);
+    if (duration) created.append(node("span", "run-duration", duration));
     row.append(created);
     const pr = node("td");
     if (run.prNumber != null)

@@ -679,17 +679,24 @@ DoD：仪表盘操作与原版 `Web/` 行为对齐；多租户限额生效。
 
 ```
 GET  /api/me                            → {login, userId, installUrl}
-GET  /api/repos                         → ReposApiEntry[]（GitHub 可见仓 × D1 聚合）
+GET  /api/repos                         → ReposApiEntry[]（GitHub 可见仓 × D1 聚合；含
+                                          lastRunImages/lastRunSavedBytes/lastRunError、
+                                          mergedSavedBytes/mergedPulls/closedPulls/pullAcceptancePct、
+                                          imagesOptimized）
 POST /api/repos/{o}/{r}/optimize        → 202 {runId, started, coalesced, cooldownSeconds}   ← 手动触发入口
                                         → 429 {error:"cooldown", retryAfterSeconds} + Retry-After（距上次 manual 结束 <60s）
 POST /api/repos/{o}/{r}/settings        → {enabled?, defaultBranchOverride?}
-GET  /api/repos/{o}/{r}/stats           → {totals, recentRuns[], pulls[]}
+GET  /api/repos/{o}/{r}/stats           → {totals(+imagesOptimized), recentRuns[](+error,durationMs),
+                                           pulls[], reasons[], reasonsWindowDays}
 ```
 
 - 授权主体：**用户 token 判可见性**；写操作只投递 RunDescriptor，流水线用 installation token 执行——最小权限分离（§4.1）。
 - 触发 = `REPO_LOCK.submit()`，复用 DO 合并语义：并发返回 `coalesced:true`，前端如实呈现"已在进行中"。
 - 错误体统一 `{"error":"..."}`（401/403/400/502/500）。
-- 列表聚合：每 installation **5** 条 D1 查询（最近 run / 节省量 / pulls / repos.enabled / 分支覆盖 settings），与仓库数无关；GitHub 侧 `Link` 翻页（10 页 × 100）。
+- 列表聚合：每 installation **7** 条 D1 查询（最近 run / 节省量 / pulls 计数 / merged 节省量与接受率 / `image_cache` 图片数 / repos.enabled / 分支覆盖 settings），与仓库数无关；GitHub 侧 `Link` 翻页（10 页 × 100）。
+- 仪表盘的两个"节省"口径必须并排：`totalSavedBytes` 是所有 run 的 `before−after`（Proposed，含未合并/重压），`mergedSavedBytes` 只算 `pulls.state='merged'` 的行（Merged）。接受率 = `merged / (merged + closed)`，没有定论时 `pullAcceptancePct=null`。
+- `imagesOptimized` 是 `image_cache` 里 `result_hash IS NOT NULL` 的 `COUNT(DISTINCT path)`（受 `image_cache` 180 天保留期约束），不是把每轮 `runs.images_optimized` 相加（同一张图重压不会重复计）。
+- `/stats.reasons` 来自 `run_events` 的 `decision`，固定 30 天窗口、按次数倒序取前 12；`granularity` 区分图级与 run 级（run 级码：`cache_hit` / `ignored` / `pr_limit` / `container_channel`），前端必须按单位展示，不能把"张"和"轮"混成一个数。`run_events` 只有 90 天，所以该窗口不能超过 90。
 
 ### 13.4 前端架构（`public/`）
 
