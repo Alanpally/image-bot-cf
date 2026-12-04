@@ -41,15 +41,18 @@ describe("D27 merged savings 接线", () => {
   });
 
   it("api：/stats 聚合 merged 的字节与 PR 数", () => {
-    expect(api).toContain("SELECT COUNT(*) AS merged_pulls");
+    expect(api).toContain("AS merged_pulls");
+    expect(api).toContain("AS closed_pulls");
     expect(api).toContain("AS merged_saved_bytes");
     expect(api).toContain("mergedSavedKb:");
     expect(api).toContain("mergedPulls:");
+    expect(api).toContain("pullAcceptancePct:");
   });
 
   it("app：渲染 Merged 卡片", () => {
     expect(app).toContain('"Merged"');
     expect(app).toContain("mergedSavedKb");
     expect(app).toContain("mergedPulls");
+    expect(app).toContain("accepted");
   });
 });

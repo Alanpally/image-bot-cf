@@ -97,7 +97,8 @@
   → `run_events` 出现 1 条 `decision`，`reason='not_smaller'`。与 `too_large` 一起构成两类 skip 证据。
 - **日志体积/成本**（2026-12-03，当日 99 个归档对象）：总计约 50 KB，单批最大 4.8 KB，36 个对象
 - **Merged savings 记账**（2026-12-04）：`pulls` 加 `bytes_before/bytes_after/images`，
-  开/更新 PR 按片写入；历史 merged 行由 `npm run backfill:merged-savings` 回填。
+  开/更新 PR 按片写入；历史 merged 行由 `npm run backfill:merged-savings` 回填；
+  仪表盘 Merged 卡片同时显示 merged/(merged+closed) 接受率。
 - **GitHub 配额余量预警**（2026-12-04）：`githubRequest` 在 `remaining / limit <= 10%` 时发
   `github.rate_limit_low`（每 isolate 每分钟最多一条），Grafana 规则在 `imgbot-health`。
 - **卡死 run 自愈**（2026-12-04）：`*/30` 对 `running` >2h 标 `failed` +

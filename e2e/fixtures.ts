@@ -69,6 +69,8 @@ export const STATS = {
     savedKb: 2460,
     mergedSavedKb: 1800,
     mergedPulls: 3,
+    closedPulls: 5,
+    pullAcceptancePct: 37.5,
     runs: 12,
   },
   recentRuns: [

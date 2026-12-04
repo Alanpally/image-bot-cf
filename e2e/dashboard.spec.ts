@@ -149,6 +149,9 @@ test.describe("dashboard with mocked API", () => {
     await expect(panel.locator(".stats-total").nth(3)).toContainText(
       "1,800 KB",
     );
+    await expect(panel.locator(".stats-total").nth(3)).toContainText(
+      "3 PRs · 37.5% accepted",
+    );
     await expect(panel.locator(".stats-total").nth(4)).toContainText("12");
     // 节省量口径是"提出来的降幅"（不区分是否合并），文案用 Proposed
     await expect(panel.getByText("Proposed")).toBeVisible();

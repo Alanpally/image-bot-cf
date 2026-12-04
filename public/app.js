@@ -967,6 +967,13 @@ function renderStats(repo, stats) {
   const data = stats.data;
   const totals = node("div", "stats-totals");
   const mergedPulls = Number(data.totals?.mergedPulls || 0);
+  const closedPulls = Number(data.totals?.closedPulls || 0);
+  const decidedPulls = mergedPulls + closedPulls;
+  const acceptance = data.totals?.pullAcceptancePct;
+  const mergedSub =
+    decidedPulls > 0
+      ? `${mergedPulls} PRs · ${acceptance == null ? "—" : `${acceptance}%`} accepted`
+      : "";
   [
     ["Before", formatBytes(data.totals?.bytesBefore)],
     ["After", formatBytes(data.totals?.bytesAfter)],
@@ -976,11 +983,13 @@ function renderStats(repo, stats) {
       mergedPulls > 0
         ? `${Number(data.totals?.mergedSavedKb || 0).toLocaleString()} KB`
         : "—",
+      mergedSub,
     ],
     ["Runs", String(data.totals?.runs ?? 0)],
-  ].forEach(([label, value]) => {
+  ].forEach(([label, value, sub]) => {
     const item = node("div", "stats-total");
     item.append(node("span", "metric-label", label), node("strong", "", value));
+    if (sub) item.append(node("span", "metric-sub", sub));
     totals.append(item);
   });
   panel.append(totals);
