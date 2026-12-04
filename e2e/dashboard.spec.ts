@@ -143,9 +143,13 @@ test.describe("dashboard with mocked API", () => {
     await expect(detail).toHaveText(/Hide run history/);
 
     await expect(panel.getByText("Optimization history")).toBeVisible();
-    await expect(panel.locator(".stats-total")).toHaveCount(4);
+    await expect(panel.locator(".stats-total")).toHaveCount(5);
     await expect(panel.locator(".stats-total").nth(0)).toContainText("Before");
-    await expect(panel.locator(".stats-total").nth(3)).toContainText("12");
+    await expect(panel.locator(".stats-total").nth(3)).toContainText("Merged");
+    await expect(panel.locator(".stats-total").nth(3)).toContainText(
+      "1,800 KB",
+    );
+    await expect(panel.locator(".stats-total").nth(4)).toContainText("12");
     // 节省量口径是"提出来的降幅"（不区分是否合并），文案用 Proposed
     await expect(panel.getByText("Proposed")).toBeVisible();
 
@@ -185,7 +189,9 @@ test.describe("手动触发的 60s 冷却（§13.7）", () => {
     await page.goto("/");
 
     const card = repoCard(page, "acme/website");
-    await card.getByRole("button", { name: "Request new optimization" }).click();
+    await card
+      .getByRole("button", { name: "Request new optimization" })
+      .click();
 
     await expect(card.locator(".repo-notice")).toContainText(
       "Optimization queued.",
@@ -202,9 +208,13 @@ test.describe("手动触发的 60s 冷却（§13.7）", () => {
     await page.goto("/");
 
     const card = repoCard(page, "acme/website");
-    await card.getByRole("button", { name: "Request new optimization" }).click();
+    await card
+      .getByRole("button", { name: "Request new optimization" })
+      .click();
 
-    await expect(card.locator(".repo-notice")).toContainText("Try again in 42s");
+    await expect(card.locator(".repo-notice")).toContainText(
+      "Try again in 42s",
+    );
     await expect(
       card.getByRole("button", {
         name: "Just requested — try again in a minute",

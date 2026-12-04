@@ -496,6 +496,9 @@ CREATE TABLE pulls (
   head_sha        TEXT,
   state           TEXT,                  -- open|closed|merged（merged 由 30 分钟巡检按 merged_at 回写）
   opened_at       TEXT, closed_at        TEXT,
+  bytes_before    INTEGER,               -- D27：该 PR 内容的源/产物字节与图片数（多片按片记账）
+  bytes_after     INTEGER,
+  images          INTEGER,
   PRIMARY KEY (installation_id, repo, pr_number)
 );
 -- D11 迁移（老库手动执行，`db/schema.sql` 已含新列）：
@@ -1930,6 +1933,7 @@ RGBA 那一行是**真实 `optimizeImage` 在 Node 里的实测**（含候选再
 | D24 | **不自建 operator UI**：一次 run 的时间线 = 结构化日志按 `run_id` 过滤 + 一个只读 JSON 端点 `/ops/run/:id`（`docs/adr/0001`）                      | 唯一读者是 operator；客户可见的摘要已由 PR body 与 digest issue 承担。加页面会拖进模板、分页、鉴权角色三套东西 |
 | D25 | **`run_id` 是唯一关联键**，埋点字段与 trace 属性都不锚定任何厂商 schema（`docs/adr/0002`）                                                         | 链路跨 4 个执行上下文，CF 的自动注入不覆盖 Workflow step 与自定义 span；换目的地只改配置                       |
 | D26 | **三个落点分工**：CF 面板（7 天，随手看）/ Grafana（14 天，跨组件查询 + **唯一告警台**）/ R2（365 天，冷归档）/ D1 `run_events`（90 天，裁决语义） | 每层答一个不同问题，`run_id` 是唯一的胶水（术语见 `GLOSSARY.md`）                                              |
+| D27 | merged savings 按 PR 记账（2026-12-04）：`pulls` 新增 `bytes_before` / `bytes_after` / `images`；开/更新 PR 时把该片统计写入，`/api/repos/.../stats` 只对 `state='merged'` 汇总；历史 merged 行用 `scripts/backfill-merged-savings.mjs` 从 head commit message 回填。Proposed 保留原口径 | Proposed 包含未合并与重复计数；run 级字节无法拆到多片 PR（`runs.pr_number` 只记首片），直接 join 会把整轮降幅算到首片。按 PR 记账后才有“提出 vs 落地” |
 
 **明确不做**：CF Monitors（被 Grafana 取代，少一套 SQL 规则与静默逻辑）、Sentry（Workflows 支持
 要在 `step.do` 里写 SDK，代码量大于开关）、在 Worker 内存 CF Analytics token（`workflowsAdaptive`

@@ -22,6 +22,7 @@
     "verify:sessions": "node scripts/verify-sessions.mjs",
     "verify:listing": "node scripts/verify-listing.mjs",
     "backfill:pull-states": "node scripts/backfill-pull-states.mjs",
+    "backfill:merged-savings": "node scripts/backfill-merged-savings.mjs",
     "purge:negative-cache": "node scripts/purge-negative-cache.mjs",
     "trigger": "node scripts/trigger-real.mjs",
     "db:local": "wrangler d1 execute image-bot-db --file db/schema.sql --local"

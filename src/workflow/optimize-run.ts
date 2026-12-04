@@ -477,10 +477,13 @@ const IMAGE_CACHE_UPSERT =
   "result_size = excluded.result_size, optimized_at = excluded.optimized_at";
 
 const PULL_UPSERT =
-  "INSERT INTO pulls (installation_id, repo, pr_number, branch, head_sha, state, opened_at) " +
-  "VALUES (?, ?, ?, ?, ?, 'open', ?) " +
+  "INSERT INTO pulls (installation_id, repo, pr_number, branch, head_sha, state, opened_at, " +
+  "bytes_before, bytes_after, images) " +
+  "VALUES (?, ?, ?, ?, ?, 'open', ?, ?, ?, ?) " +
   "ON CONFLICT(installation_id, repo, pr_number) DO UPDATE SET " +
-  "branch = excluded.branch, head_sha = excluded.head_sha, state = 'open', closed_at = NULL";
+  "branch = excluded.branch, head_sha = excluded.head_sha, state = 'open', closed_at = NULL, " +
+  "bytes_before = excluded.bytes_before, bytes_after = excluded.bytes_after, " +
+  "images = excluded.images";
 
 /** `image_cache` 命中键：`(repo, path, source_hash)`（§7.3）。 */
 function cacheKey(path: string, sourceHash: string): string {
@@ -2764,8 +2767,10 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
           if (shards && shards.length > 0) {
             let firstPrNumber: number | null = null;
             for (const shard of shards) {
+              const prFiles = [...shard.replays, ...shard.images];
+              const prSizes = sumSizes(prFiles);
               const body = createPrBody(
-                buildImageStats([...shard.replays, ...shard.images]),
+                buildImageStats(prFiles),
                 settings,
                 prOptions,
               );
@@ -2797,6 +2802,9 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
                   shard.branch,
                   shard.commitSha,
                   new Date().toISOString(),
+                  prSizes.beforeBytes,
+                  prSizes.afterBytes,
+                  prFiles.length,
                 )
                 .run();
               firstPrNumber ??= prNumber;
@@ -2811,8 +2819,10 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
           }
 
           // 累积式提交下口径 = 全量（重放 + 本批），PR body 永远覆盖 PR 里的全部文件
+          const prFiles = [...scan.replayed, ...optimized];
+          const prSizes = sumSizes(prFiles);
           const body = createPrBody(
-            buildImageStats([...scan.replayed, ...optimized]),
+            buildImageStats(prFiles),
             settings,
             prOptions,
           );
@@ -2846,6 +2856,9 @@ export class OptimizeRun extends WorkflowEntrypoint<Env, RunDescriptor> {
               "imgbot",
               commitSha,
               new Date().toISOString(),
+              prSizes.beforeBytes,
+              prSizes.afterBytes,
+              prFiles.length,
             )
             .run();
 

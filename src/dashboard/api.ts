@@ -81,6 +81,10 @@ export interface RepoStats {
     bytesBefore: number;
     bytesAfter: number;
     savedKb: number;
+    /** D27：只统计 state='merged' 的 PR 实际产出的节省。 */
+    mergedSavedKb: number;
+    /** 已合并 PR 数；历史行没回填统计时为 0 或部分覆盖。 */
+    mergedPulls: number;
     runs: number;
   };
   recentRuns: Array<{
@@ -1007,6 +1011,18 @@ async function repoStats(
   const bytesBefore = readNumber(totalsRow?.bytes_before) ?? 0;
   const bytesAfter = readNumber(totalsRow?.bytes_after) ?? 0;
 
+  const mergedRow = await env.DB.prepare(
+    "SELECT COUNT(*) AS merged_pulls, " +
+      "COALESCE(SUM(CASE WHEN bytes_before IS NOT NULL AND bytes_after IS NOT NULL " +
+      "THEN bytes_before - bytes_after ELSE 0 END), 0) AS merged_saved_bytes " +
+      "FROM pulls WHERE installation_id = ? AND repo = ? AND state = 'merged'",
+  )
+    .bind(installationId, fullName)
+    .first<{
+      merged_pulls: number | null;
+      merged_saved_bytes: number | null;
+    }>();
+
   const runRows = await env.DB.prepare(
     "SELECT run_id, state, trigger, images_optimized, bytes_before, bytes_after, " +
       "created_at, pr_number FROM runs WHERE installation_id = ? AND repo = ? " +
@@ -1042,6 +1058,8 @@ async function repoStats(
       bytesBefore,
       bytesAfter,
       savedKb: toKb(bytesBefore - bytesAfter),
+      mergedSavedKb: toKb(readNumber(mergedRow?.merged_saved_bytes) ?? 0),
+      mergedPulls: readNumber(mergedRow?.merged_pulls) ?? 0,
       runs: readNumber(totalsRow?.run_count) ?? 0,
     },
     recentRuns: (runRows.results ?? []).map((row) => ({

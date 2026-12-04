@@ -43,6 +43,9 @@ interface PullsSeed {
   state?: string | null;
   opened_at?: string | null;
   closed_at?: string | null;
+  bytes_before?: number | null;
+  bytes_after?: number | null;
+  images?: number | null;
 }
 
 interface ReposSeed {
@@ -280,6 +283,24 @@ class FakeD1 {
           entry.key === key,
       );
       return row ? [{ value: row.value }] : [];
+    }
+
+    if (norm.startsWith("SELECT COUNT(*) AS merged_pulls")) {
+      const [installationId, repo] = args as [number, string];
+      const merged = this.pulls.filter(
+        (row) =>
+          row.installation_id === installationId &&
+          row.repo === repo &&
+          row.state === "merged",
+      );
+      const saved = merged.reduce(
+        (sum, row) =>
+          row.bytes_before != null && row.bytes_after != null
+            ? sum + row.bytes_before - row.bytes_after
+            : sum,
+        0,
+      );
+      return [{ merged_pulls: merged.length, merged_saved_bytes: saved }];
     }
 
     if (
@@ -1902,6 +1923,9 @@ describe("GET /api/repos/{owner}/{name}/stats", () => {
             state: "merged",
             opened_at: "2026-11-10T10:01:00Z",
             closed_at: "2026-11-11T10:01:00Z",
+            bytes_before: 4096,
+            bytes_after: 2048,
+            images: 2,
           },
         ],
       },
@@ -1915,6 +1939,8 @@ describe("GET /api/repos/{owner}/{name}/stats", () => {
       bytesBefore: 12_288,
       bytesAfter: 7_168,
       savedKb: 5,
+      mergedSavedKb: 2,
+      mergedPulls: 1,
       runs: 2,
     });
 
@@ -1963,7 +1989,14 @@ describe("GET /api/repos/{owner}/{name}/stats", () => {
     const res = await callApi(harness, "/api/repos/o/r/stats");
     expect(res?.status).toBe(200);
     expect(await res?.json()).toEqual({
-      totals: { bytesBefore: 0, bytesAfter: 0, savedKb: 0, runs: 0 },
+      totals: {
+        bytesBefore: 0,
+        bytesAfter: 0,
+        savedKb: 0,
+        mergedSavedKb: 0,
+        mergedPulls: 0,
+        runs: 0,
+      },
       recentRuns: [],
       pulls: [],
     });
