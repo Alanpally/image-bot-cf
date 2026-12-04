@@ -63,8 +63,22 @@ export interface ReposApiEntry {
   installationId: number;
   lastRunAt: string | null;
   lastRunState: string | null;
+  /** 最近一条 run 的 `images_optimized`（无 run 时为 null）。 */
+  lastRunImages: number | null;
+  /** 最近一条 run 的节省字节（`savedBytes()` 语义，缺失侧记 0）。 */
+  lastRunSavedBytes: number;
+  /** 最近一条 run 的 `error`（成功/跳过时为 null）。 */
+  lastRunError: string | null;
   totalSavedBytes: number;
   prCount: number;
+  /** 已合并 PR 的 `bytes_before - bytes_after` 之和（只算两侧都有值的行）。 */
+  mergedSavedBytes: number;
+  mergedPulls: number;
+  closedPulls: number;
+  /** 合并率 = merged / (merged + closed)；还没有定论时为 null。 */
+  pullAcceptancePct: number | null;
+  /** `image_cache` 里有优化产物（`result_hash IS NOT NULL`）的图片数（按 path 去重）。 */
+  imagesOptimized: number;
   defaultBranchOverride: string | null;
 }
 
@@ -89,6 +103,8 @@ export interface RepoStats {
     closedPulls: number;
     /** 合并率 = merged / (merged + closed)；还没有定论时为 null。 */
     pullAcceptancePct: number | null;
+    /** `image_cache` 里有优化产物的图片数（按 path 去重）。 */
+    imagesOptimized: number;
     runs: number;
   };
   recentRuns: Array<{
@@ -99,6 +115,10 @@ export interface RepoStats {
     savedKb: number;
     createdAt: string;
     prNumber: number | null;
+    /** `runs.error` 原文。 */
+    error: string | null;
+    /** `finished_at - created_at`（毫秒）；任一侧缺失/无法解析时为 null。 */
+    durationMs: number | null;
   }>;
   pulls: Array<{
     prNumber: number;
@@ -108,9 +128,30 @@ export interface RepoStats {
     openedAt: string | null;
     closedAt: string | null;
   }>;
+  /** decision 事件的 reason 分布（最近 30 天，按次数倒序）。 */
+  reasons: Array<{
+    reason: string;
+    count: number;
+    granularity: "image" | "run";
+    lastSeenAt: string;
+  }>;
+  /** `reasons` 的统计窗口（天）。 */
+  reasonsWindowDays: number;
 }
 
+/**
+ * run 级 decision 码（其余一律按图级算）。新增 run 级裁决码时只改这里。
+ */
+export const RUN_LEVEL_DECISION_REASONS: ReadonlySet<string> = new Set([
+  "cache_hit",
+  "ignored",
+  "pr_limit",
+  "container_channel",
+]);
+
 const RECENT_LIMIT = 20;
+const REASONS_WINDOW_DAYS = 30;
+const REASONS_LIMIT = 12;
 
 const SETTING_DEFAULT_BRANCH = "default_branch_override";
 
@@ -575,13 +616,20 @@ function readAccountId(body: unknown): number | null {
 interface RepoAggregate {
   lastRunAt: string | null;
   lastRunState: string | null;
+  lastRunImages: number | null;
+  lastRunSavedBytes: number;
+  lastRunError: string | null;
   totalSavedBytes: number;
   prCount: number;
+  mergedSavedBytes: number;
+  mergedPulls: number;
+  closedPulls: number;
+  imagesOptimized: number;
   enabled: boolean;
   defaultBranchOverride: string | null;
 }
 
-/** 一次 installation 的 D1 聚合（5 条查询，仓库数无关；均为 SQL 侧聚合）。 */
+/** 一次 installation 的 D1 聚合（7 条查询，仓库数无关；均为 SQL 侧聚合）。 */
 async function loadRepoAggregates(
   env: Env,
   installationId: number,
@@ -590,19 +638,30 @@ async function loadRepoAggregates(
 
   // 每个 repo 的最近一条 run（窗口函数取 rn = 1），不在 JS 里扫全表。
   const lastRuns = await env.DB.prepare(
-    "SELECT repo, created_at, state FROM (" +
-      "SELECT repo, created_at, state, " +
+    "SELECT repo, created_at, state, images_optimized, bytes_before, bytes_after, error FROM (" +
+      "SELECT repo, created_at, state, images_optimized, bytes_before, bytes_after, error, " +
       "ROW_NUMBER() OVER (PARTITION BY repo ORDER BY created_at DESC) AS rn " +
       "FROM runs WHERE installation_id = ?" +
       ") WHERE rn = 1",
   )
     .bind(installationId)
-    .all<{ repo: string; created_at: string; state: string }>();
+    .all<{
+      repo: string;
+      created_at: string;
+      state: string;
+      images_optimized: number | null;
+      bytes_before: number | null;
+      bytes_after: number | null;
+      error: string | null;
+    }>();
 
   for (const row of lastRuns.results ?? []) {
     const entry = ensureAggregate(aggregates, row.repo);
     entry.lastRunAt = row.created_at;
     entry.lastRunState = row.state;
+    entry.lastRunImages = readNumber(row.images_optimized);
+    entry.lastRunSavedBytes = savedBytes(row.bytes_before, row.bytes_after);
+    entry.lastRunError = typeof row.error === "string" ? row.error : null;
   }
 
   // 节省量：SQL 侧求和，语义与 `savedBytes()` 一致（任一侧 NULL 记 0，不做 clamp）。
@@ -629,6 +688,44 @@ async function loadRepoAggregates(
   for (const row of pulls.results ?? []) {
     ensureAggregate(aggregates, row.repo).prCount =
       readNumber(row.pr_count) ?? 0;
+  }
+
+  // PR 接受率 / merged 节省量：installation 级 GROUP BY，仓库数无关。
+  const pullStats = await env.DB.prepare(
+    "SELECT repo, " +
+      "COALESCE(SUM(CASE WHEN state = 'merged' THEN 1 ELSE 0 END), 0) AS merged_pulls, " +
+      "COALESCE(SUM(CASE WHEN state = 'closed' THEN 1 ELSE 0 END), 0) AS closed_pulls, " +
+      "COALESCE(SUM(CASE WHEN state = 'merged' AND bytes_before IS NOT NULL " +
+      "AND bytes_after IS NOT NULL THEN bytes_before - bytes_after ELSE 0 END), 0) " +
+      "AS merged_saved " +
+      "FROM pulls WHERE installation_id = ? GROUP BY repo",
+  )
+    .bind(installationId)
+    .all<{
+      repo: string;
+      merged_pulls: number | null;
+      closed_pulls: number | null;
+      merged_saved: number | null;
+    }>();
+
+  for (const row of pullStats.results ?? []) {
+    const entry = ensureAggregate(aggregates, row.repo);
+    entry.mergedPulls = readNumber(row.merged_pulls) ?? 0;
+    entry.closedPulls = readNumber(row.closed_pulls) ?? 0;
+    entry.mergedSavedBytes = readNumber(row.merged_saved) ?? 0;
+  }
+
+  // 已优化图片数：按 path 去重（同一 path 可能有多条 source_hash 历史行）。
+  const imageCounts = await env.DB.prepare(
+    "SELECT repo, COUNT(DISTINCT path) AS images_optimized FROM image_cache " +
+      "WHERE installation_id = ? AND result_hash IS NOT NULL GROUP BY repo",
+  )
+    .bind(installationId)
+    .all<{ repo: string; images_optimized: number | null }>();
+
+  for (const row of imageCounts.results ?? []) {
+    ensureAggregate(aggregates, row.repo).imagesOptimized =
+      readNumber(row.images_optimized) ?? 0;
   }
 
   const repos = await env.DB.prepare(
@@ -666,8 +763,15 @@ function ensureAggregate(
     entry = {
       lastRunAt: null,
       lastRunState: null,
+      lastRunImages: null,
+      lastRunSavedBytes: 0,
+      lastRunError: null,
       totalSavedBytes: 0,
       prCount: 0,
+      mergedSavedBytes: 0,
+      mergedPulls: 0,
+      closedPulls: 0,
+      imagesOptimized: 0,
       enabled: true,
       defaultBranchOverride: null,
     };
@@ -690,6 +794,9 @@ async function listRepos(
 
     for (const repo of repos) {
       const aggregate = aggregates.get(repo.fullName);
+      const mergedPulls = aggregate?.mergedPulls ?? 0;
+      const closedPulls = aggregate?.closedPulls ?? 0;
+      const decidedPulls = mergedPulls + closedPulls;
       entries.push({
         fullName: repo.fullName,
         isPrivate: repo.isPrivate,
@@ -697,8 +804,19 @@ async function listRepos(
         installationId: installation.id,
         lastRunAt: aggregate?.lastRunAt ?? null,
         lastRunState: aggregate?.lastRunState ?? null,
+        lastRunImages: aggregate?.lastRunImages ?? null,
+        lastRunSavedBytes: aggregate?.lastRunSavedBytes ?? 0,
+        lastRunError: aggregate?.lastRunError ?? null,
         totalSavedBytes: aggregate?.totalSavedBytes ?? 0,
         prCount: aggregate?.prCount ?? 0,
+        mergedSavedBytes: aggregate?.mergedSavedBytes ?? 0,
+        mergedPulls,
+        closedPulls,
+        pullAcceptancePct:
+          decidedPulls > 0
+            ? Math.round((mergedPulls / decidedPulls) * 1000) / 10
+            : null,
+        imagesOptimized: aggregate?.imagesOptimized ?? 0,
         defaultBranchOverride: aggregate?.defaultBranchOverride ?? null,
       });
     }
@@ -1041,9 +1159,17 @@ async function repoStats(
       ? Math.round((mergedPulls / decidedPulls) * 1000) / 10
       : null;
 
+  const imageRow = await env.DB.prepare(
+    "SELECT COUNT(DISTINCT path) AS images_optimized FROM image_cache " +
+      "WHERE installation_id = ? AND repo = ? AND result_hash IS NOT NULL",
+  )
+    .bind(installationId, fullName)
+    .first<{ images_optimized: number | null }>();
+
   const runRows = await env.DB.prepare(
     "SELECT run_id, state, trigger, images_optimized, bytes_before, bytes_after, " +
-      "created_at, pr_number FROM runs WHERE installation_id = ? AND repo = ? " +
+      "created_at, finished_at, pr_number, error FROM runs " +
+      "WHERE installation_id = ? AND repo = ? " +
       "ORDER BY created_at DESC LIMIT ?",
   )
     .bind(installationId, fullName, RECENT_LIMIT)
@@ -1055,8 +1181,24 @@ async function repoStats(
       bytes_before: number | null;
       bytes_after: number | null;
       created_at: string;
+      finished_at: string | null;
       pr_number: number | null;
+      error: string | null;
     }>();
+
+  // decision 的 reason 分布（30 天窗口）。run_events 的 ts 是 ISO 串，字典序即时间序。
+  const reasonsSince = new Date(
+    Date.now() - REASONS_WINDOW_DAYS * 24 * 60 * 60 * 1000,
+  ).toISOString();
+  const reasonRows = await env.DB.prepare(
+    "SELECT e.reason AS reason, COUNT(*) AS count, MAX(e.ts) AS last_seen " +
+      "FROM run_events e JOIN runs r ON r.run_id = e.run_id " +
+      "WHERE r.installation_id = ? AND r.repo = ? AND e.event = 'decision' " +
+      "AND e.reason IS NOT NULL AND e.ts >= ? " +
+      "GROUP BY e.reason ORDER BY count DESC, reason ASC LIMIT ?",
+  )
+    .bind(installationId, fullName, reasonsSince, REASONS_LIMIT)
+    .all<{ reason: string; count: number | null; last_seen: string | null }>();
 
   const pullRows = await env.DB.prepare(
     "SELECT pr_number, branch, state, opened_at, closed_at FROM pulls " +
@@ -1080,6 +1222,7 @@ async function repoStats(
       mergedPulls,
       closedPulls,
       pullAcceptancePct,
+      imagesOptimized: readNumber(imageRow?.images_optimized) ?? 0,
       runs: readNumber(totalsRow?.run_count) ?? 0,
     },
     recentRuns: (runRows.results ?? []).map((row) => ({
@@ -1090,6 +1233,8 @@ async function repoStats(
       savedKb: toKb(savedBytes(row.bytes_before, row.bytes_after)),
       createdAt: row.created_at,
       prNumber: readNumber(row.pr_number),
+      error: typeof row.error === "string" ? row.error : null,
+      durationMs: runDurationMs(row.created_at, row.finished_at),
     })),
     pulls: (pullRows.results ?? []).map((row) => ({
       prNumber: row.pr_number,
@@ -1098,6 +1243,13 @@ async function repoStats(
       openedAt: row.opened_at ?? null,
       closedAt: row.closed_at ?? null,
     })),
+    reasons: (reasonRows.results ?? []).map((row) => ({
+      reason: row.reason,
+      count: readNumber(row.count) ?? 0,
+      granularity: RUN_LEVEL_DECISION_REASONS.has(row.reason) ? "run" : "image",
+      lastSeenAt: row.last_seen ?? "",
+    })),
+    reasonsWindowDays: REASONS_WINDOW_DAYS,
   };
 
   return jsonResponse(stats, 200);
@@ -1117,6 +1269,18 @@ function savedBytes(
   after: number | null | undefined,
 ): number {
   return (readNumber(before) ?? 0) - (readNumber(after) ?? 0);
+}
+
+/** run 时长（毫秒）；`finished_at` 缺失或任一侧无法解析 → null。 */
+function runDurationMs(
+  createdAt: string | null,
+  finishedAt: string | null,
+): number | null {
+  if (!createdAt || !finishedAt) return null;
+  const start = Date.parse(createdAt);
+  const end = Date.parse(finishedAt);
+  if (!Number.isFinite(start) || !Number.isFinite(end)) return null;
+  return end - start;
 }
 
 /** KB 展示值（DESIGN.md §2.2：以 KB 为单位的 double，保留 1 位小数）。 */

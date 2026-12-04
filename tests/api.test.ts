@@ -33,6 +33,7 @@ interface RunsSeed {
   pr_number?: number | null;
   created_at: string;
   finished_at?: string | null;
+  error?: string | null;
 }
 
 interface PullsSeed {
@@ -52,6 +53,22 @@ interface ReposSeed {
   installation_id: number;
   name: string;
   enabled?: number;
+}
+
+/** `image_cache` 行（只关心 path / result_hash，用于去重计数）。 */
+interface ImageCacheSeed {
+  installation_id: number;
+  repo: string;
+  path: string;
+  result_hash?: string | null;
+}
+
+/** `run_events` 行（decision 的 reason 分布）。 */
+interface RunEventSeed {
+  run_id: string;
+  ts: string;
+  event: string;
+  reason?: string | null;
 }
 
 interface SettingsSeed {
@@ -85,6 +102,10 @@ interface Seed {
   pulls?: PullsSeed[];
   repos?: ReposSeed[];
   settings?: SettingsSeed[];
+  /** `image_cache` 行（已优化图片计数）。 */
+  imageCache?: ImageCacheSeed[];
+  /** `run_events` 行（decision reason 分布）。 */
+  runEvents?: RunEventSeed[];
   /** 会话行（401 清理断言 / 真实 requireUser 的刷新链路）。 */
   sessions?: SessionSeed[];
   /** Marketplace 购买行（D16 计划解析）。 */
@@ -129,6 +150,8 @@ class FakeD1 {
   pulls: PullsSeed[];
   repos: ReposSeed[];
   settings: SettingsSeed[];
+  imageCache: ImageCacheSeed[];
+  runEvents: RunEventSeed[];
   sessions: SessionSeed[];
   marketplacePurchases: MarketplacePurchaseSeed[];
   /** 记录全部写语句，供 UPSERT 参数断言。 */
@@ -139,6 +162,8 @@ class FakeD1 {
     this.pulls = [...(seed.pulls ?? [])];
     this.repos = [...(seed.repos ?? [])];
     this.settings = [...(seed.settings ?? [])];
+    this.imageCache = [...(seed.imageCache ?? [])];
+    this.runEvents = [...(seed.runEvents ?? [])];
     this.sessions = [...(seed.sessions ?? [])];
     this.marketplacePurchases = [...(seed.marketplacePurchases ?? [])];
   }
@@ -202,12 +227,14 @@ class FakeD1 {
           bytes_before: row.bytes_before ?? null,
           bytes_after: row.bytes_after ?? null,
           created_at: row.created_at,
+          finished_at: row.finished_at ?? null,
           pr_number: row.pr_number ?? null,
+          error: row.error ?? null,
         }));
     }
 
     // 窗口函数的 JS 仿真：每个 repo 取 created_at 最新的一行（rn = 1）。
-    if (norm.startsWith("SELECT repo, created_at, state FROM (")) {
+    if (norm.startsWith("SELECT repo, created_at, state")) {
       const [installationId] = args as [number];
       const rows = this.runs
         .filter((row) => row.installation_id === installationId)
@@ -221,6 +248,10 @@ class FakeD1 {
           repo: row.repo,
           created_at: row.created_at,
           state: row.state,
+          images_optimized: row.images_optimized ?? null,
+          bytes_before: row.bytes_before ?? null,
+          bytes_after: row.bytes_after ?? null,
+          error: row.error ?? null,
         });
       }
       return out;
@@ -246,6 +277,122 @@ class FakeD1 {
         counts.set(row.repo, (counts.get(row.repo) ?? 0) + 1);
       }
       return [...counts].map(([repo, pr_count]) => ({ repo, pr_count }));
+    }
+
+    // installation 级 PR 接受率 / merged 节省量（GROUP BY repo）。
+    if (
+      norm.includes("AS merged_pulls") &&
+      norm.includes("AS closed_pulls") &&
+      norm.includes("GROUP BY repo")
+    ) {
+      const [installationId] = args as [number];
+      const byRepo = new Map<
+        string,
+        { merged: number; closed: number; saved: number }
+      >();
+      for (const row of this.pulls) {
+        if (row.installation_id !== installationId) continue;
+        const entry = byRepo.get(row.repo) ?? {
+          merged: 0,
+          closed: 0,
+          saved: 0,
+        };
+        if (row.state === "merged") {
+          entry.merged += 1;
+          if (row.bytes_before != null && row.bytes_after != null) {
+            entry.saved += row.bytes_before - row.bytes_after;
+          }
+        } else if (row.state === "closed") {
+          entry.closed += 1;
+        }
+        byRepo.set(row.repo, entry);
+      }
+      return [...byRepo].map(([repo, entry]) => ({
+        repo,
+        merged_pulls: entry.merged,
+        closed_pulls: entry.closed,
+        merged_saved: entry.saved,
+      }));
+    }
+
+    // image_cache：installation 级 GROUP BY repo，或单仓 COUNT(DISTINCT path)。
+    if (norm.includes("FROM image_cache")) {
+      if (norm.includes("GROUP BY repo")) {
+        const [installationId] = args as [number];
+        const paths = new Map<string, Set<string>>();
+        for (const row of this.imageCache) {
+          if (
+            row.installation_id !== installationId ||
+            row.result_hash == null
+          ) {
+            continue;
+          }
+          const set = paths.get(row.repo) ?? new Set<string>();
+          set.add(row.path);
+          paths.set(row.repo, set);
+        }
+        return [...paths].map(([repo, set]) => ({
+          repo,
+          images_optimized: set.size,
+        }));
+      }
+      const [installationId, repo] = args as [number, string];
+      const paths = new Set<string>();
+      for (const row of this.imageCache) {
+        if (
+          row.installation_id !== installationId ||
+          row.repo !== repo ||
+          row.result_hash == null
+        ) {
+          continue;
+        }
+        paths.add(row.path);
+      }
+      return [{ images_optimized: paths.size }];
+    }
+
+    // decision reason 分布（run_events JOIN runs，30 天窗口）。
+    if (norm.includes("FROM run_events e JOIN runs r")) {
+      const [installationId, repo, since, limit] = args as [
+        number,
+        string,
+        string,
+        number,
+      ];
+      const runIds = new Set(
+        this.runs
+          .filter(
+            (row) =>
+              row.installation_id === installationId && row.repo === repo,
+          )
+          .map((row) => row.run_id),
+      );
+      const groups = new Map<string, { count: number; last: string }>();
+      for (const event of this.runEvents) {
+        if (
+          !runIds.has(event.run_id) ||
+          event.event !== "decision" ||
+          event.reason == null ||
+          event.ts < since
+        ) {
+          continue;
+        }
+        const group = groups.get(event.reason) ?? {
+          count: 0,
+          last: event.ts,
+        };
+        group.count += 1;
+        if (event.ts > group.last) group.last = event.ts;
+        groups.set(event.reason, group);
+      }
+      return [...groups]
+        .map(([reason, group]) => ({
+          reason,
+          count: group.count,
+          last_seen: group.last,
+        }))
+        .sort((a, b) => b.count - a.count || a.reason.localeCompare(b.reason))
+        .slice(0, Number(limit));
     }
 
     if (norm.startsWith("SELECT name, enabled FROM repos")) {
@@ -987,6 +1134,7 @@ describe("GET /api/repos", () => {
             repo: "o/r",
             trigger: "push",
             state: "done",
+            images_optimized: 4,
             bytes_before: 10_000,
             bytes_after: 8_000,
             created_at: "2026-11-17T10:00:00Z",
@@ -997,15 +1145,62 @@ describe("GET /api/repos", () => {
             repo: "o/r",
             trigger: "schedule",
             state: "skipped_nochange",
+            images_optimized: 0,
             bytes_before: 5_000,
             bytes_after: 5_000,
             created_at: "2026-11-16T10:00:00Z",
           },
         ],
         pulls: [
-          { installation_id: 42, repo: "o/r", pr_number: 1 },
-          { installation_id: 42, repo: "o/r", pr_number: 2 },
-          { installation_id: 42, repo: "o/other", pr_number: 3 },
+          {
+            installation_id: 42,
+            repo: "o/r",
+            pr_number: 1,
+            state: "merged",
+            bytes_before: 1_000,
+            bytes_after: 400,
+          },
+          { installation_id: 42, repo: "o/r", pr_number: 2, state: "closed" },
+          {
+            installation_id: 42,
+            repo: "o/other",
+            pr_number: 3,
+            state: "merged",
+            bytes_before: 500,
+            bytes_after: 500,
+          },
+        ],
+        imageCache: [
+          {
+            installation_id: 42,
+            repo: "o/r",
+            path: "a.png",
+            result_hash: "h1",
+          },
+          {
+            installation_id: 42,
+            repo: "o/r",
+            path: "a.png",
+            result_hash: "h1b",
+          },
+          {
+            installation_id: 42,
+            repo: "o/r",
+            path: "b.png",
+            result_hash: "h2",
+          },
+          {
+            installation_id: 42,
+            repo: "o/r",
+            path: "c.png",
+            result_hash: null,
+          },
+          {
+            installation_id: 42,
+            repo: "o/other",
+            path: "d.png",
+            result_hash: "h3",
+          },
         ],
         repos: [{ installation_id: 42, name: "o/r", enabled: 0 }],
         settings: [
@@ -1031,8 +1226,16 @@ describe("GET /api/repos", () => {
         installationId: 42,
         lastRunAt: null,
         lastRunState: null,
+        lastRunImages: null,
+        lastRunSavedBytes: 0,
+        lastRunError: null,
         totalSavedBytes: 0,
         prCount: 1,
+        mergedSavedBytes: 0,
+        mergedPulls: 1,
+        closedPulls: 0,
+        pullAcceptancePct: 100,
+        imagesOptimized: 1,
         defaultBranchOverride: null,
       },
       {
@@ -1042,8 +1245,16 @@ describe("GET /api/repos", () => {
         installationId: 42,
         lastRunAt: "2026-11-17T10:00:00Z",
         lastRunState: "done",
+        lastRunImages: 4,
+        lastRunSavedBytes: 2_000,
+        lastRunError: null,
         totalSavedBytes: 2_000,
         prCount: 2,
+        mergedSavedBytes: 600,
+        mergedPulls: 1,
+        closedPulls: 1,
+        pullAcceptancePct: 50,
+        imagesOptimized: 2,
         defaultBranchOverride: "develop",
       },
     ]);
@@ -1073,6 +1284,7 @@ describe("GET /api/repos", () => {
             state: "failed",
             bytes_before: null,
             bytes_after: 100,
+            error: "boom",
             created_at: "2026-11-17T10:00:00Z",
           },
           {
@@ -1108,6 +1320,15 @@ describe("GET /api/repos", () => {
     expect(body[0]?.totalSavedBytes).toBe(4_700);
     expect(body[0]?.lastRunAt).toBe("2026-11-17T10:00:00Z");
     expect(body[0]?.lastRunState).toBe("failed");
+    // 最近一条 run：无 images_optimized（null）、savedBytes 语义（null→0）、error 原文。
+    expect(body[0]?.lastRunImages).toBeNull();
+    expect(body[0]?.lastRunSavedBytes).toBe(-100);
+    expect(body[0]?.lastRunError).toBe("boom");
+    // 没有任何 PR 定论 → 接受率 null（不是 0）。
+    expect(body[0]?.mergedPulls).toBe(0);
+    expect(body[0]?.closedPulls).toBe(0);
+    expect(body[0]?.pullAcceptancePct).toBeNull();
+    expect(body[0]?.imagesOptimized).toBe(0);
   });
 
   it("无安装 → 空数组，且不查 D1 聚合", async () => {
@@ -1871,7 +2092,12 @@ describe("Marketplace 计划（BILLING_MODE=marketplace）", () => {
 /* -------------------------------------------------------------------------- */
 
 describe("GET /api/repos/{owner}/{name}/stats", () => {
-  it("totals 聚合 + 最近 20 条 run / pull 映射", async () => {
+  it("totals 聚合 + 最近 20 条 run / pull 映射 + reason 分布", async () => {
+    const recent1h = new Date(Date.now() - 60 * 60 * 1000).toISOString();
+    const recent2h = new Date(Date.now() - 2 * 60 * 60 * 1000).toISOString();
+    const recent3h = new Date(Date.now() - 3 * 60 * 60 * 1000).toISOString();
+    const stale = new Date(Date.now() - 60 * 24 * 60 * 60 * 1000).toISOString();
+
     const harness = makeHarness({
       handlers: repoHandlers("o/r"),
       seed: {
@@ -1887,6 +2113,7 @@ describe("GET /api/repos/{owner}/{name}/stats", () => {
             bytes_after: 5_120,
             pr_number: 7,
             created_at: "2026-11-17T10:00:00Z",
+            finished_at: "2026-11-17T10:00:05Z",
           },
           {
             run_id: "run-2",
@@ -1898,7 +2125,9 @@ describe("GET /api/repos/{owner}/{name}/stats", () => {
             bytes_before: 2_048,
             bytes_after: 2_048,
             pr_number: null,
+            error: "scan_failed",
             created_at: "2026-11-16T10:00:00Z",
+            finished_at: null,
           },
           {
             // 其他仓库的行必须被过滤掉。
@@ -1910,6 +2139,85 @@ describe("GET /api/repos/{owner}/{name}/stats", () => {
             bytes_before: 99_999,
             bytes_after: 1,
             created_at: "2026-11-17T11:00:00Z",
+          },
+        ],
+        imageCache: [
+          {
+            installation_id: 42,
+            repo: "o/r",
+            path: "a.png",
+            result_hash: "h1",
+          },
+          {
+            installation_id: 42,
+            repo: "o/r",
+            path: "a.png",
+            result_hash: "h1b",
+          },
+          {
+            installation_id: 42,
+            repo: "o/r",
+            path: "b.png",
+            result_hash: "h2",
+          },
+          {
+            installation_id: 42,
+            repo: "o/r",
+            path: "c.png",
+            result_hash: "h3",
+          },
+          {
+            installation_id: 42,
+            repo: "o/r",
+            path: "d.png",
+            result_hash: null,
+          },
+          {
+            installation_id: 42,
+            repo: "o/other",
+            path: "e.png",
+            result_hash: "h4",
+          },
+        ],
+        runEvents: [
+          {
+            run_id: "run-1",
+            ts: recent2h,
+            event: "decision",
+            reason: "not_smaller",
+          },
+          {
+            run_id: "run-2",
+            ts: recent1h,
+            event: "decision",
+            reason: "not_smaller",
+          },
+          {
+            run_id: "run-1",
+            ts: recent3h,
+            event: "decision",
+            reason: "cache_hit",
+          },
+          {
+            // 30 天窗口外 → 必须被排除。
+            run_id: "run-1",
+            ts: stale,
+            event: "decision",
+            reason: "ignored",
+          },
+          {
+            // 非 decision 事件 → 必须被排除。
+            run_id: "run-1",
+            ts: recent1h,
+            event: "scan.end",
+            reason: null,
+          },
+          {
+            // 其他仓库的 run → 必须被排除。
+            run_id: "run-other",
+            ts: recent1h,
+            event: "decision",
+            reason: "container_channel",
           },
         ],
         pulls: [
@@ -1959,6 +2267,7 @@ describe("GET /api/repos/{owner}/{name}/stats", () => {
       mergedPulls: 1,
       closedPulls: 1,
       pullAcceptancePct: 50,
+      imagesOptimized: 3,
       runs: 2,
     });
 
@@ -1971,6 +2280,8 @@ describe("GET /api/repos/{owner}/{name}/stats", () => {
         savedKb: 5,
         createdAt: "2026-11-17T10:00:00Z",
         prNumber: 7,
+        error: null,
+        durationMs: 5_000,
       },
       {
         runId: "run-2",
@@ -1980,6 +2291,25 @@ describe("GET /api/repos/{owner}/{name}/stats", () => {
         savedKb: 0,
         createdAt: "2026-11-16T10:00:00Z",
         prNumber: null,
+        error: "scan_failed",
+        durationMs: null,
+      },
+    ]);
+
+    expect(body.reasonsWindowDays).toBe(30);
+    // 按次数倒序；同次数按 reason 升序。stale 事件、非 decision、其他仓库都被排除。
+    expect(body.reasons).toEqual([
+      {
+        reason: "not_smaller",
+        count: 2,
+        granularity: "image",
+        lastSeenAt: recent1h,
+      },
+      {
+        reason: "cache_hit",
+        count: 1,
+        granularity: "run",
+        lastSeenAt: recent3h,
       },
     ]);
 
@@ -2022,10 +2352,13 @@ describe("GET /api/repos/{owner}/{name}/stats", () => {
         mergedPulls: 0,
         closedPulls: 0,
         pullAcceptancePct: null,
+        imagesOptimized: 0,
         runs: 0,
       },
       recentRuns: [],
       pulls: [],
+      reasons: [],
+      reasonsWindowDays: 30,
     });
   });
 

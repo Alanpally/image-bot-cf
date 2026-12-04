@@ -15,6 +15,16 @@ export type RepoFixture = {
   totalSavedBytes: number;
   prCount: number;
   defaultBranchOverride: string | null;
+  // Newer backend fields (all optional: an older payload must still render,
+  // the app treats missing as 0/null).
+  lastRunImages?: number | null;
+  lastRunSavedBytes?: number;
+  lastRunError?: string | null;
+  mergedSavedBytes?: number;
+  mergedPulls?: number;
+  closedPulls?: number;
+  pullAcceptancePct?: number | null;
+  imagesOptimized?: number;
 };
 
 export const USER = {
@@ -33,8 +43,16 @@ export const DEFAULT_REPOS: RepoFixture[] = [
     lastRunAt: new Date(Date.now() - 3 * 3_600_000).toISOString(),
     lastRunState: "done",
     totalSavedBytes: 2_516_582,
-    prCount: 4,
+    prCount: 8,
     defaultBranchOverride: null,
+    lastRunImages: 18,
+    lastRunSavedBytes: 312 * 1024,
+    lastRunError: null,
+    mergedSavedBytes: 1_800 * 1024,
+    mergedPulls: 3,
+    closedPulls: 5,
+    pullAcceptancePct: 37.5,
+    imagesOptimized: 264,
   },
   {
     // Public + disabled: the toggle test flips this one on.
@@ -47,6 +65,14 @@ export const DEFAULT_REPOS: RepoFixture[] = [
     totalSavedBytes: 0,
     prCount: 0,
     defaultBranchOverride: "docs",
+    lastRunImages: null,
+    lastRunSavedBytes: 0,
+    lastRunError: null,
+    mergedSavedBytes: 0,
+    mergedPulls: 0,
+    closedPulls: 0,
+    pullAcceptancePct: null,
+    imagesOptimized: 0,
   },
   {
     // Second installation, never run: drives "No optimization started recently".
@@ -59,6 +85,14 @@ export const DEFAULT_REPOS: RepoFixture[] = [
     totalSavedBytes: 84_312,
     prCount: 1,
     defaultBranchOverride: null,
+    lastRunImages: null,
+    lastRunSavedBytes: 0,
+    lastRunError: null,
+    mergedSavedBytes: 60 * 1024,
+    mergedPulls: 1,
+    closedPulls: 0,
+    pullAcceptancePct: 100,
+    imagesOptimized: 6,
   },
 ];
 
@@ -72,6 +106,7 @@ export const STATS = {
     closedPulls: 5,
     pullAcceptancePct: 37.5,
     runs: 12,
+    imagesOptimized: 264,
   },
   recentRuns: [
     {
@@ -81,6 +116,8 @@ export const STATS = {
       savedKb: 312,
       createdAt: new Date(Date.now() - 3 * 3_600_000).toISOString(),
       prNumber: 12,
+      error: null,
+      durationMs: 4_236,
     },
     {
       state: "skipped_no_changes",
@@ -89,8 +126,44 @@ export const STATS = {
       savedKb: 0,
       createdAt: new Date(Date.now() - 26 * 3_600_000).toISOString(),
       prNumber: null,
+      error: "outside_schedule: daily",
+      durationMs: 1_842,
     },
   ],
+  // §15.2 decision 码聚合。container_channel 是执行路径，前端必须把它藏出跳过块。
+  reasons: [
+    {
+      reason: "not_smaller",
+      count: 96,
+      granularity: "image",
+      lastSeenAt: new Date(Date.now() - 2 * 3_600_000).toISOString(),
+    },
+    {
+      reason: "ignored",
+      count: 40,
+      granularity: "run",
+      lastSeenAt: new Date(Date.now() - 26 * 3_600_000).toISOString(),
+    },
+    {
+      reason: "container_channel",
+      count: 12,
+      granularity: "run",
+      lastSeenAt: new Date(Date.now() - 1 * 3_600_000).toISOString(),
+    },
+    {
+      reason: "too_large",
+      count: 7,
+      granularity: "image",
+      lastSeenAt: new Date(Date.now() - 5 * 3_600_000).toISOString(),
+    },
+    {
+      reason: "pr_limit",
+      count: 2,
+      granularity: "run",
+      lastSeenAt: new Date(Date.now() - 3 * 3_600_000).toISOString(),
+    },
+  ],
+  reasonsWindowDays: 30,
   pulls: [
     {
       prNumber: 12,
@@ -221,6 +294,8 @@ export async function mockApi(page: Page, options: MockOptions = {}) {
             totals: { bytesBefore: 0, bytesAfter: 0, savedKb: 0, runs: 0 },
             recentRuns: [],
             pulls: [],
+            reasons: [],
+            reasonsWindowDays: 30,
           });
         }
         return json(route, 200, STATS);
