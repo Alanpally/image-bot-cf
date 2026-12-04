@@ -333,7 +333,9 @@ queued → scanning → optimizing → committing → pr_open   ← 合并**不�
 - id：`repo:{installation_id}/{repo}`
 - **唯一入口漏斗**：Queue 消费者不直接建 Workflow 实例，统一调 `submit(desc)`——锁空闲 → 建实例（`env.OPTIMIZE.create`）并持锁；锁占用 → 记为 pending（push 防抖：后来者覆盖，最多 1 份），返回 coalesced
 - `finish(run_id)`：释放锁并启动 pending（若有）；`heartbeat(run_id)`：优化步内续租
-- 租约 alarm（默认 60min）兜底僵死 run：超时按 finish 处理
+- 租约 alarm（默认 60min）兜底僵死 run：只释放锁/转正 pending，**不写 `runs.state`**；
+  D1 侧由 `*/30` 的 `reapStaleRuns` 在 2h 后标 `failed`（`stale_lock_reaped`）并调 `finish`，
+  避免 `running` 永久残留。
 - 实现要点：RPC 方法（勿用旧 `fetch` 模式）；一切状态落 DO storage，不用模块级变量；实例创建幂等（同 id 已存在按已启动处理）
 
 ---
@@ -2139,6 +2141,12 @@ GET /ops/metrics?days=30
 `collectMetrics` 算昨天一天，发一条 `metrics.daily`（runs / completed / failed / skipped /
 images_optimized / bytes / PR 开合关 / open_pulls）。它**每天固定一条**，不遵守 health 的
 "零值不发"；失败退成 `metrics.daily_failed` warn，不连坐巡检与保留策略。
+
+同一 `*/30` cron 在 `reportHealth` 之后跑 `reapStaleRuns`（`src/maintenance.ts`）：对
+`state='running'` 且 `created_at < now-2h` 的行（每轮最多 20）标 `failed` +
+`error='stale_lock_reaped'`、写 `finished_at`，再调对应 `RepoLock.finish` 释放锁/转正 pending。
+事件 `health.stale_run_reaped`（warn，带 `age_min`/`released`）；查询失败退
+`health.stale_reap_failed`，DO finish 失败退 `health.stale_reap_finish_failed`，都不连坐巡检。
 
 **Grafana 侧落地记录（2026-12-03，stack `alanpally`）**
 
