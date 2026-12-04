@@ -285,14 +285,14 @@ class FakeD1 {
       return row ? [{ value: row.value }] : [];
     }
 
-    if (norm.startsWith("SELECT COUNT(*) AS merged_pulls")) {
+    if (norm.includes("AS merged_pulls") && norm.includes("AS closed_pulls")) {
       const [installationId, repo] = args as [number, string];
-      const merged = this.pulls.filter(
-        (row) =>
-          row.installation_id === installationId &&
-          row.repo === repo &&
-          row.state === "merged",
+      const rows = this.pulls.filter(
+        (row) => row.installation_id === installationId && row.repo === repo,
       );
+      const merged = rows.filter((row) => row.state === "merged");
+      const closed = rows.filter((row) => row.state === "closed");
+      const open = rows.filter((row) => row.state === "open");
       const saved = merged.reduce(
         (sum, row) =>
           row.bytes_before != null && row.bytes_after != null
@@ -300,7 +300,14 @@ class FakeD1 {
             : sum,
         0,
       );
-      return [{ merged_pulls: merged.length, merged_saved_bytes: saved }];
+      return [
+        {
+          merged_pulls: merged.length,
+          closed_pulls: closed.length,
+          open_pulls: open.length,
+          merged_saved_bytes: saved,
+        },
+      ];
     }
 
     if (
@@ -1927,6 +1934,15 @@ describe("GET /api/repos/{owner}/{name}/stats", () => {
             bytes_after: 2048,
             images: 2,
           },
+          {
+            installation_id: 42,
+            repo: "o/r",
+            pr_number: 5,
+            branch: "imgbot",
+            state: "closed",
+            opened_at: "2026-11-09T10:01:00Z",
+            closed_at: "2026-11-10T10:01:00Z",
+          },
         ],
       },
     });
@@ -1941,6 +1957,8 @@ describe("GET /api/repos/{owner}/{name}/stats", () => {
       savedKb: 5,
       mergedSavedKb: 2,
       mergedPulls: 1,
+      closedPulls: 1,
+      pullAcceptancePct: 50,
       runs: 2,
     });
 
@@ -1980,6 +1998,13 @@ describe("GET /api/repos/{owner}/{name}/stats", () => {
         openedAt: "2026-11-10T10:01:00Z",
         closedAt: "2026-11-11T10:01:00Z",
       },
+      {
+        prNumber: 5,
+        branch: "imgbot",
+        state: "closed",
+        openedAt: "2026-11-09T10:01:00Z",
+        closedAt: "2026-11-10T10:01:00Z",
+      },
     ]);
   });
 
@@ -1995,6 +2020,8 @@ describe("GET /api/repos/{owner}/{name}/stats", () => {
         savedKb: 0,
         mergedSavedKb: 0,
         mergedPulls: 0,
+        closedPulls: 0,
+        pullAcceptancePct: null,
         runs: 0,
       },
       recentRuns: [],

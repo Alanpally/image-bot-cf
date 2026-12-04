@@ -85,6 +85,10 @@ export interface RepoStats {
     mergedSavedKb: number;
     /** 已合并 PR 数；历史行没回填统计时为 0 或部分覆盖。 */
     mergedPulls: number;
+    /** 已关闭未合并的 PR 数（含我们主动关的清理 PR）。 */
+    closedPulls: number;
+    /** 合并率 = merged / (merged + closed)；还没有定论时为 null。 */
+    pullAcceptancePct: number | null;
     runs: number;
   };
   recentRuns: Array<{
@@ -1011,17 +1015,31 @@ async function repoStats(
   const bytesBefore = readNumber(totalsRow?.bytes_before) ?? 0;
   const bytesAfter = readNumber(totalsRow?.bytes_after) ?? 0;
 
-  const mergedRow = await env.DB.prepare(
-    "SELECT COUNT(*) AS merged_pulls, " +
-      "COALESCE(SUM(CASE WHEN bytes_before IS NOT NULL AND bytes_after IS NOT NULL " +
-      "THEN bytes_before - bytes_after ELSE 0 END), 0) AS merged_saved_bytes " +
-      "FROM pulls WHERE installation_id = ? AND repo = ? AND state = 'merged'",
+  const pullRow = await env.DB.prepare(
+    "SELECT " +
+      "COALESCE(SUM(CASE WHEN state = 'merged' THEN 1 ELSE 0 END), 0) AS merged_pulls, " +
+      "COALESCE(SUM(CASE WHEN state = 'closed' THEN 1 ELSE 0 END), 0) AS closed_pulls, " +
+      "COALESCE(SUM(CASE WHEN state = 'open' THEN 1 ELSE 0 END), 0) AS open_pulls, " +
+      "COALESCE(SUM(CASE WHEN state = 'merged' AND bytes_before IS NOT NULL " +
+      "AND bytes_after IS NOT NULL THEN bytes_before - bytes_after ELSE 0 END), 0) " +
+      "AS merged_saved_bytes " +
+      "FROM pulls WHERE installation_id = ? AND repo = ?",
   )
     .bind(installationId, fullName)
     .first<{
       merged_pulls: number | null;
+      closed_pulls: number | null;
+      open_pulls: number | null;
       merged_saved_bytes: number | null;
     }>();
+
+  const mergedPulls = readNumber(pullRow?.merged_pulls) ?? 0;
+  const closedPulls = readNumber(pullRow?.closed_pulls) ?? 0;
+  const decidedPulls = mergedPulls + closedPulls;
+  const pullAcceptancePct =
+    decidedPulls > 0
+      ? Math.round((mergedPulls / decidedPulls) * 1000) / 10
+      : null;
 
   const runRows = await env.DB.prepare(
     "SELECT run_id, state, trigger, images_optimized, bytes_before, bytes_after, " +
@@ -1058,8 +1076,10 @@ async function repoStats(
       bytesBefore,
       bytesAfter,
       savedKb: toKb(bytesBefore - bytesAfter),
-      mergedSavedKb: toKb(readNumber(mergedRow?.merged_saved_bytes) ?? 0),
-      mergedPulls: readNumber(mergedRow?.merged_pulls) ?? 0,
+      mergedSavedKb: toKb(readNumber(pullRow?.merged_saved_bytes) ?? 0),
+      mergedPulls,
+      closedPulls,
+      pullAcceptancePct,
       runs: readNumber(totalsRow?.run_count) ?? 0,
     },
     recentRuns: (runRows.results ?? []).map((row) => ({

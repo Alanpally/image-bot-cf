@@ -807,6 +807,7 @@ button:focus-visible, a:focus-visible, input:focus-visible {
 
 .repo-metric { display: flex; min-width: 0; flex-direction: column; gap: 6px; padding-right: 15px; }
 .metric-label, .control-label { color: var(--muted); font-size: 11px; letter-spacing: 0.12em; }
+.metric-sub { overflow: hidden; color: var(--muted); font-family: var(--label); font-size: 10px; line-height: 1.2; text-overflow: ellipsis; white-space: nowrap; }
 .metric-value { display: flex; min-height: 19px; align-items: center; gap: 7px; color: var(--ink); font-size: 12px; font-weight: 550; }
 .metric-number { font-size: 14px; font-weight: 650; font-variant-numeric: tabular-nums; }
 
