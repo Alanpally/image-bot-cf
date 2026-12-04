@@ -75,6 +75,9 @@ node scripts/chaos-webhook.mjs   # CHAOS_REPO / CHAOS_INSTALLATION_ID 可覆盖�
   验收压到 2 张图、约 2 分钟，避免又跑一轮全仓 20 个 PR。
 - 仓库已开启 **Automatically delete head branches**（2026-12-02）：合并 PR 后不再积累 `imgbot*`/feature 分支；
   之前积下的 36 条已清空。
+- **Merged savings 按 PR 记账**：`pulls.bytes_before/bytes_after` 由开/更新 PR 时写入；
+  历史行用 `npm run backfill:merged-savings` 回填（默认 dry-run）。仪表盘 `Merged` 只统计
+  `state='merged'` 且有统计的行，未回填的旧行不计入。
 - **codec 修好后要清负缓存**：`node scripts/purge-negative-cache.mjs --repo <owner/repo>`
   （默认 dry-run，`--apply` 才删）。下一轮会重新尝试这些图，大仓可能开出一波 PR；
   收尾前先把 `repos.enabled = 0`。脚本只删 `result_hash IS NULL`，不碰正向产物。

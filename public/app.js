@@ -237,8 +237,7 @@ function formatState(value) {
 
 function stateClass(value) {
   const normalized = String(value || "").toLowerCase();
-  if (["done", "pr_open", "merged"].includes(normalized))
-    return "positive";
+  if (["done", "pr_open", "merged"].includes(normalized)) return "positive";
   if (normalized.startsWith("skipped")) return "neutral";
   if (normalized === "failed" || normalized === "aborted_by_human")
     return "negative";
@@ -967,10 +966,17 @@ function renderStats(repo, stats) {
 
   const data = stats.data;
   const totals = node("div", "stats-totals");
+  const mergedPulls = Number(data.totals?.mergedPulls || 0);
   [
     ["Before", formatBytes(data.totals?.bytesBefore)],
     ["After", formatBytes(data.totals?.bytesAfter)],
     ["Proposed", `${Number(data.totals?.savedKb || 0).toLocaleString()} KB`],
+    [
+      "Merged",
+      mergedPulls > 0
+        ? `${Number(data.totals?.mergedSavedKb || 0).toLocaleString()} KB`
+        : "—",
+    ],
     ["Runs", String(data.totals?.runs ?? 0)],
   ].forEach(([label, value]) => {
     const item = node("div", "stats-total");

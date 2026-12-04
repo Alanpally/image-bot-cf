@@ -95,10 +95,18 @@ CREATE TABLE pulls (
   state           TEXT,                  -- open|closed|merged（merged 由 30 分钟巡检按 merged_at 回写，见 DESIGN D23）
   opened_at       TEXT,
   closed_at       TEXT,
+  -- D27：该 PR 内容的源/产物字节与图片数（多片按片记账；旧行为 NULL）
+  bytes_before    INTEGER,
+  bytes_after     INTEGER,
+  images          INTEGER,
   PRIMARY KEY (installation_id, repo, pr_number)
 );
 -- D11 既有库升级：
 --   ALTER TABLE pulls ADD COLUMN branch TEXT;
+-- D27 既有库升级：
+--   ALTER TABLE pulls ADD COLUMN bytes_before INTEGER;
+--   ALTER TABLE pulls ADD COLUMN bytes_after INTEGER;
+--   ALTER TABLE pulls ADD COLUMN images INTEGER;
 
 
 CREATE TABLE settings (

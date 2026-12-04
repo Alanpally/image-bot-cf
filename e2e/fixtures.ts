@@ -67,6 +67,8 @@ export const STATS = {
     bytesBefore: 9_400_000,
     bytesAfter: 6_883_418,
     savedKb: 2460,
+    mergedSavedKb: 1800,
+    mergedPulls: 3,
     runs: 12,
   },
   recentRuns: [
