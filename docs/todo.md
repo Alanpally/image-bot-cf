@@ -9,10 +9,10 @@
 | 项                     | 值                                                                                            |
 | ---------------------- | --------------------------------------------------------------------------------------------- |
 | 线上版本               | `1c5987d3`（代码 = `3dd767c`，PR #78 已合并；其后 main 只有文档改动） |
-| 单测                   | `npm test` → 44 files / **751 tests** 全绿 |
+| 单测                   | `npm test` → 44 files / **765 tests** 全绿 |
 | `/healthz`             | 200                                                                                           |
 | R2 `image-bot-staging` | 规则：multipart abort 7d + `staging-expire-1d`                                                |
-| 可观测性               | Logpush→R2 与 OTLP→Grafana 均持续投递；`run_events` 485 行（90 天）；`/ops/run`、`/ops/health` 已上线；Grafana 9 条邮件规则（stuck/DLQ/phase/cron/webhook/persist/omitted/decode/pr_burst）与 CF Issues 在位 |
+| 可观测性               | Logpush→R2 与 OTLP→Grafana 均持续投递；`run_events` 485 行（90 天）；`/ops/*` 查询（run/health/recent/repo/pr/metrics）与每日 `metrics.daily` 已上线；Grafana 9 条邮件规则（stuck/DLQ/phase/cron/webhook/persist/omitted/decode/pr_burst）与 CF Issues 在位 |
 | `sessions`             | 2 行，均带 refresh token（AES-GCM `v1:`）                                                     |
 | 测试仓                 | `org-notes` enabled=1、`wallpapers` enabled=1、`pictures` enabled=0、`image-bot-cf` enabled=0 |
 | 残留                   | 0 个 open PR、0 个 open `pulls` 行、0 条 `dead_letters`、`image_cache` 506 行 |

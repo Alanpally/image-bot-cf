@@ -55,6 +55,7 @@ node scripts/chaos-webhook.mjs   # CHAOS_REPO / CHAOS_INSTALLATION_ID 可覆盖�
 | 最近失败 / 跳过               | `curl -s -H "Authorization: Bearer $(cat ~/.config/imgbot/ops-token)" "https://imgbot.alanpally.com/ops/recent?state=failed&limit=50"`              |
 | 某仓全貌（runs/PR/reason）    | `curl -s -H "Authorization: Bearer $(cat ~/.config/imgbot/ops-token)" "https://imgbot.alanpally.com/ops/repo/<owner>/<repo>?days=30"`                 |
 | 某 PR 对应哪些 run            | `curl -s -H "Authorization: Bearer $(cat ~/.config/imgbot/ops-token)" https://imgbot.alanpally.com/ops/pr/<owner>/<repo>/<number>`                     |
+| 30 天业务趋势                 | `curl -s -H "Authorization: Bearer $(cat ~/.config/imgbot/ops-token)" "https://imgbot.alanpally.com/ops/metrics?days=30"`                              |
 | 卡死 / DLQ / 最近 run         | `curl -s -H "Authorization: Bearer $(cat ~/.config/imgbot/ops-token)" https://imgbot.alanpally.com/ops/health`                                        |
 | 容器调用（tool / Node 版本）  | Grafana LogQL `{service_name="image-bot-cf"} \| json \| event = "optimize.container_ran"`；归档里同样按 `event` 过滤。容器 stdout 只有面板 7 天，无 Logpush 数据集 |
 

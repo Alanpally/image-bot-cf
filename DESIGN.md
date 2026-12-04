@@ -1939,9 +1939,9 @@ RGBA 那一行是**真实 `optimizeImage` 在 Node 里的实测**（含候选再
 
 | 字段                                      | 说明                                                                                                                                    |
 | ----------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------- |
-| `event`                                   | `<phase>.start` / `<phase>.end` / `<phase>.error` / `decision` / `health.*`                                                             |
+| `event`                                   | `<phase>.start` / `<phase>.end` / `<phase>.error` / `decision` / `decision_omitted` / `health.*` / `metrics.daily`                      |
 | `phase`                                   | `ingress` / `queue` / `lock` / `config` / `scan` / `optimize` / `commit` / `pr` / `report` / `finish`                                   |
-| `run_id`                                  | 关联键；`health.*` 可缺省                                                                                                               |
+| `run_id`                                  | 关联键；`health.*` / `metrics.daily` 可缺省                                                                                             |
 | `reason`                                  | 仅 `decision`。八个码与生产者见下方对照表 |
 | `level`                                   | `info` / `warn` / `error`；**`decision` 恒为 `info`**                                                                                   |
 | `duration_ms`                             | 仅 `*.end`                                                                                                                              |
@@ -2084,6 +2084,8 @@ GET /ops/repo/:owner/:repo?days=30
                       → { repo, found, totals, runs[], pulls[], pullCounts[], reasons[], windowDays, generatedAt }
 GET /ops/pr/:owner/:repo/:number
                       → { repo, pr_number, pull, runs[], generatedAt }
+GET /ops/metrics?days=30
+                      → { days, since, generatedAt, totals, daily[], reasons[], phases[], container, cache }
 ```
 
 - 鉴权：`Authorization: Bearer ${OPS_TOKEN}`（`wrangler secret put`），定长比较；**token 不进 URL**
@@ -2100,6 +2102,10 @@ GET /ops/pr/:owner/:repo/:number
   join（`run_events` 没有 repo 列），窗口默认 30 天、夹到 [1, 90]；`pullCounts` 覆盖
   open/merged/closed；未知仓库返回 200 + `found:false`。
 - `/ops/pr`：用 `runs.pr_number` 反查，不用从 PR body 抠隐藏标记；pull 与 runs 都为空才 404。
+- `/ops/metrics`：`days` 默认 30、夹到 [1, 90]；`daily` 补齐没有活动的自然日，`totals` 是窗口
+  合计；`reasons` / `phases`（nearest-rank p50/p95）/ `container` / `cache` 来自 `run_events`
+  （90 天），其中 container/cache 读 `decision` 的 payload（`input_bytes`/`output_bytes`、
+  `count`/`replayed`/`own_artifact`/`negative`），不新增表。
 - 查询参数非法（非数字/超长）→ 400 `{ error: "bad_request", field }`；鉴权失败仍统一 404。
 
 ### 15.6 告警
@@ -2128,6 +2134,11 @@ GET /ops/pr/:owner/:repo/:number
 `webhook.rejected` 由 `handleWebhook` 在返回 401 之前发出，`reason` 是
 `invalid_signature` / `missing_signature`，只带 `delivery_id` 与 `github_event`（不记 body、
 签名或 secret）；401 响应与之前逐字一致。
+
+03:00 的 cron 另外调用 `reportDailyMetrics`（`src/metrics.ts`）：用与 `/ops/metrics` 相同的
+`collectMetrics` 算昨天一天，发一条 `metrics.daily`（runs / completed / failed / skipped /
+images_optimized / bytes / PR 开合关 / open_pulls）。它**每天固定一条**，不遵守 health 的
+"零值不发"；失败退成 `metrics.daily_failed` warn，不连坐巡检与保留策略。
 
 **Grafana 侧落地记录（2026-12-03，stack `alanpally`）**
 
