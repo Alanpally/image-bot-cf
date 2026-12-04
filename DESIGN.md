@@ -2115,6 +2115,7 @@ GET /ops/metrics?days=30
 | 信号                                                                 | 位置                                    | 规则                                                 |
 | -------------------------------------------------------------------- | --------------------------------------- | ---------------------------------------------------- |
 | `event = <phase>.error`                                              | Grafana（Loki）                         | 15 分钟内 count > 0 → 邮件                           |
+| `event = github.rate_limit_low`                                      | Grafana（Loki）                         | 15 分钟内 count > 0 → 邮件（remaining < 10%）        |
 | `event = webhook.rejected`                                           | Grafana（Loki）                         | 15 分钟内 count > 5 → 邮件（扫描器 vs secret 配错）  |
 | `event = cron.*_failed` / `sweep.load_targets_failed` / `webhook.ingress_failed` / `queue.dlq_*` / `health.check_failed` | Grafana（Loki） | 15 分钟内 count > 0 → 邮件                           |
 | `event = events.persist_failed`                                      | Grafana（Loki）                         | 15 分钟内 count > 0 → 邮件                           |
@@ -2136,6 +2137,11 @@ GET /ops/metrics?days=30
 `webhook.rejected` 由 `handleWebhook` 在返回 401 之前发出，`reason` 是
 `invalid_signature` / `missing_signature`，只带 `delivery_id` 与 `github_event`（不记 body、
 签名或 secret）；401 响应与之前逐字一致。
+
+`githubRequest`（`src/github/http.ts`）在所有 REST 响应后读 `x-ratelimit-*`：
+`remaining / limit <= 10%` 时发 `github.rate_limit_low`（warn，带 method / path / status /
+limit / remaining / remaining_pct / reset_at / resource，不记 token）。每个 isolate 最多
+每分钟一条，避免大 run 的每个 blob 请求都写一行。
 
 03:00 的 cron 另外调用 `reportDailyMetrics`（`src/metrics.ts`）：用与 `/ops/metrics` 相同的
 `collectMetrics` 算昨天一天，发一条 `metrics.daily`（runs / completed / failed / skipped /
@@ -2161,10 +2167,10 @@ images_optimized / bytes / PR 开合关 / open_pulls）。它**每天固定一�
   可靠自检 = 建一条 `expr: vector(1)` 的临时规则让它 `firing`，确认收到信后删掉（实测 2 分钟内到达）。
 - 规则落点：folder `imgbot`、rule group `imgbot-health`、`receiver: imgbot-email`、
   `for: 0s`、`noDataState: OK`（配合"零值时根本不发日志"，没有数据不误报）、评估间隔 1m。
-  当前 9 条规则 uid：`ag65aroig01kwb`（stuck_run）、`eg65arztcglc0b`（dlq_backlog）、
+  当前 10 条规则 uid：`ag65aroig01kwb`（stuck_run）、`eg65arztcglc0b`（dlq_backlog）、
   `imgbot-phase-error`、`imgbot-cron-failed`、`imgbot-events-persist-failed`、
   `imgbot-webhook-rejected`、`imgbot-decision-omitted`、`imgbot-decode-failed`、
-  `imgbot-pr-burst`。
+  `imgbot-pr-burst`、`imgbot-github-rate-limit`。
 
 ### 15.7 实施分期
 

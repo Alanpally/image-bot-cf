@@ -9,10 +9,10 @@
 | 项                     | 值                                                                                            |
 | ---------------------- | --------------------------------------------------------------------------------------------- |
 | 线上版本               | `1c5987d3`（代码 = `3dd767c`，PR #78 已合并；其后 main 只有文档改动） |
-| 单测                   | `npm test` → 46 files / **769 tests** 全绿 |
+| 单测                   | `npm test` → 47 files / **772 tests** 全绿 |
 | `/healthz`             | 200                                                                                           |
 | R2 `image-bot-staging` | 规则：multipart abort 7d + `staging-expire-1d`                                                |
-| 可观测性               | Logpush→R2 与 OTLP→Grafana 均持续投递；`run_events` 485 行（90 天）；`/ops/*` 查询（run/health/recent/repo/pr/metrics）与每日 `metrics.daily` 已上线；Grafana 9 条邮件规则（stuck/DLQ/phase/cron/webhook/persist/omitted/decode/pr_burst）与 CF Issues 在位 |
+| 可观测性               | Logpush→R2 与 OTLP→Grafana 均持续投递；`run_events` 485 行（90 天）；`/ops/*` 查询（run/health/recent/repo/pr/metrics）与每日 `metrics.daily` 已上线；Grafana 10 条邮件规则（stuck/DLQ/phase/cron/webhook/persist/omitted/decode/pr_burst/rate_limit）与 CF Issues 在位 |
 | `sessions`             | 2 行，均带 refresh token（AES-GCM `v1:`）                                                     |
 | 测试仓                 | `org-notes` enabled=1、`wallpapers` enabled=1、`pictures` enabled=0、`image-bot-cf` enabled=0 |
 | 残留                   | 0 个 open PR、0 个 open `pulls` 行、0 条 `dead_letters`、`image_cache` 506 行 |
@@ -96,6 +96,8 @@
 - **`not_smaller` 的 decision 落库**（2026-12-03）：推一张已用 `jpegtran -optimize` 压到极限的 JPEG
   → `run_events` 出现 1 条 `decision`，`reason='not_smaller'`。与 `too_large` 一起构成两类 skip 证据。
 - **日志体积/成本**（2026-12-03，当日 99 个归档对象）：总计约 50 KB，单批最大 4.8 KB，36 个对象
+- **GitHub 配额余量预警**（2026-12-04）：`githubRequest` 在 `remaining / limit <= 10%` 时发
+  `github.rate_limit_low`（每 isolate 每分钟最多一条），Grafana 规则在 `imgbot-health`。
 - **卡死 run 自愈**（2026-12-04）：`*/30` 对 `running` >2h 标 `failed` +
   `error='stale_lock_reaped'` 并调 `RepoLock.finish`；DO 60min alarm 仍只放锁。
   测试 `tests/stale-runs.test.ts` 覆盖只收旧行、并发收尾、finish 失败降级。

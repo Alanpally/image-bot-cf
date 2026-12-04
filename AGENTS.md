@@ -58,6 +58,7 @@ node scripts/chaos-webhook.mjs   # CHAOS_REPO / CHAOS_INSTALLATION_ID 可覆盖�
 | 30 天业务趋势                 | `curl -s -H "Authorization: Bearer $(cat ~/.config/imgbot/ops-token)" "https://imgbot.alanpally.com/ops/metrics?days=30"`                              |
 | 卡死 / DLQ / 最近 run         | `curl -s -H "Authorization: Bearer $(cat ~/.config/imgbot/ops-token)" https://imgbot.alanpally.com/ops/health`                                        |
 | 容器调用（tool / Node 版本）  | Grafana LogQL `{service_name="image-bot-cf"} \| json \| event = "optimize.container_ran"`；归档里同样按 `event` 过滤。容器 stdout 只有面板 7 天，无 Logpush 数据集 |
+| GitHub 配额余量               | Grafana LogQL `{service_name="image-bot-cf"} \| json \| event = "github.rate_limit_low"`（remaining < 10%，带 limit/remaining/reset_at）                                      |
 
 **清理仪式（2026-12-02 踩过，代价是 20 个 PR）**
 
