@@ -15,6 +15,7 @@
  * `this` 会变成 options 对象，触发 WebIDL "Illegal invocation"。统一先取到局部
  * 变量再裸调用（同 gitdata.ts / dashboard/auth.ts 的历史教训）。
  */
+import { createLog } from "../log";
 
 /** 与 `typeof fetch` 结构一致；测试注入 mock 时使用。 */
 export type FetchLike = (
@@ -61,6 +62,54 @@ export function githubHeaders(
   };
   if (token) headers.authorization = `Bearer ${token}`;
   return headers;
+}
+
+const log = createLog();
+
+/** 低于 10% 的配额余量视为告警线（installation token 默认 5000/hr）。 */
+export const RATE_LIMIT_WARN_RATIO = 0.1;
+/** 低配额日志最多每分钟一条（每个 isolate），避免大 run 每请求一行。 */
+const RATE_LIMIT_LOG_INTERVAL_MS = 60_000;
+let lastRateLimitLogAt = 0;
+
+/** 测试用：清掉模块级节流，避免用例之间互相吞日志。 */
+export function resetRateLimitWarnForTest(): void {
+  lastRateLimitLogAt = 0;
+}
+
+/**
+ * 只读 `x-ratelimit-*`，低于阈值时发一条 warn。
+ *
+ * 不记录 token；`path` 是 GitHub API path，可能带分页 query，截到 200 字符。
+ * 节流放在模块级：一个 isolate 每分钟最多一条，配额持续走低时仍会持续提醒。
+ */
+function maybeLogRateLimit(res: Response, method: string, path: string): void {
+  const limit = Number(res.headers.get("x-ratelimit-limit"));
+  const remaining = Number(res.headers.get("x-ratelimit-remaining"));
+  if (!Number.isFinite(limit) || !Number.isFinite(remaining) || limit <= 0) {
+    return;
+  }
+  if (remaining > limit * RATE_LIMIT_WARN_RATIO) return;
+
+  const now = Date.now();
+  if (now - lastRateLimitLogAt < RATE_LIMIT_LOG_INTERVAL_MS) return;
+  lastRateLimitLogAt = now;
+
+  const resetSec = Number(res.headers.get("x-ratelimit-reset"));
+  log.warn({
+    event: "github.rate_limit_low",
+    method,
+    path: path.length > 200 ? `${path.slice(0, 197)}...` : path,
+    status: res.status,
+    limit,
+    remaining,
+    remaining_pct: Math.round((remaining / limit) * 1000) / 10,
+    reset_at:
+      Number.isFinite(resetSec) && resetSec > 0
+        ? new Date(resetSec * 1000).toISOString()
+        : null,
+    resource: res.headers.get("x-ratelimit-resource"),
+  });
 }
 
 /** RFC 5988 `Link: <…>; rel="next"` → next URL。 */
@@ -187,6 +236,8 @@ export async function githubRequest(
       cause: err,
     });
   }
+
+  maybeLogRateLimit(res, method, opts.path);
 
   if (opts.raw === true) {
     return {
