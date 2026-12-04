@@ -6,6 +6,7 @@
  *   GET /ops/recent                → { runs[], limit, state, generatedAt }
  *   GET /ops/repo/:owner/:repo     → { repo, found, totals, runs[], pulls[], pullCounts[], reasons[], windowDays, generatedAt }
  *   GET /ops/pr/:owner/:repo/:num  → { repo, pr_number, pull, runs[], generatedAt }
+ *   GET /ops/metrics?days=30       → { totals, daily[], reasons[], phases[], container, cache, ... }
  *
  * 鉴权只用 `Authorization: Bearer ${OPS_TOKEN}`。token 未配置、缺失、格式错或
  * 不匹配一律 404——不区分 401/404，避免被用来探测端点是否存在。**token 不从
@@ -15,6 +16,11 @@
  */
 import type { Env } from "./types";
 import { createLog } from "./log";
+import {
+  METRICS_DEFAULT_DAYS,
+  METRICS_MAX_DAYS,
+  collectMetrics,
+} from "./metrics";
 
 const log = createLog();
 
@@ -74,6 +80,7 @@ export async function handleOps(request: Request, env: Env): Promise<Response> {
   const url = new URL(request.url);
   if (url.pathname === "/ops/health") return getHealth(env);
   if (url.pathname === "/ops/recent") return getRecent(env, url);
+  if (url.pathname === "/ops/metrics") return getMetrics(env, url);
   if (url.pathname.startsWith("/ops/repo/")) return getRepo(env, url);
   if (url.pathname.startsWith("/ops/pr/")) return getPr(env, url);
 
@@ -215,6 +222,23 @@ async function getRecent(env: Env, url: URL): Promise<Response> {
       state,
       generatedAt: new Date().toISOString(),
     });
+  } catch (err) {
+    log.error({ event: "ops.query_failed", err });
+    return jsonResponse({ error: "query_failed" }, 500);
+  }
+}
+
+/** 按天汇总的业务指标；与 03:00 的 `metrics.daily` 共用 `collectMetrics`。 */
+async function getMetrics(env: Env, url: URL): Promise<Response> {
+  try {
+    const days = readBoundedInt(
+      url.searchParams.get("days"),
+      METRICS_DEFAULT_DAYS,
+      1,
+      METRICS_MAX_DAYS,
+    );
+    if (days === null) return badRequest("days");
+    return jsonResponse(await collectMetrics(env, { days }));
   } catch (err) {
     log.error({ event: "ops.query_failed", err });
     return jsonResponse({ error: "query_failed" }, 500);

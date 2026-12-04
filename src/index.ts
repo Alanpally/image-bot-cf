@@ -28,6 +28,7 @@ import {
   reportHealth,
 } from "./maintenance";
 import { createLog } from "./log";
+import { reportDailyMetrics } from "./metrics";
 
 const log = createLog();
 
@@ -105,6 +106,8 @@ export default {
             });
           }),
       );
+      // 前一天的业务汇总：一条 metrics.daily 进日志（Grafana / R2），内部已 catch。
+      ctx.waitUntil(reportDailyMetrics(env));
       return;
     }
 
