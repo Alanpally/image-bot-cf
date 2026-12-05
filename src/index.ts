@@ -33,11 +33,20 @@ import { reportDailyMetrics } from "./metrics";
 
 const log = createLog();
 
+import { instrumentWorkflowWithSentry, withSentry } from "@sentry/cloudflare";
+import { OptimizeRun as OptimizeRunWorkflow } from "./workflow/optimize-run";
+import { sentryOptions } from "./sentry";
+
 export { RepoLock } from "./do/repo-lock";
-export { OptimizeRun } from "./workflow/optimize-run";
+// §15：只包异常捕获；step 最终失败由 instrumentWorkflowWithSentry 上报。
+// 单测仍可直接从 workflow/optimize-run 导入未包装的类。
+export const OptimizeRun = instrumentWorkflowWithSentry(
+  (env) => sentryOptions(env),
+  OptimizeRunWorkflow,
+);
 export { ImageContainer } from "./container/image-container";
 
-export default {
+export default withSentry((env) => sentryOptions(env), {
   async fetch(
     request: Request,
     env: Env,
@@ -118,7 +127,7 @@ export default {
       msg: "unrecognized schedule",
     });
   },
-};
+});
 
 /** DLQ 队列名判定（`router-dlq`；也容忍配置里的其他 `*-dlq`）。 */
 function isDeadLetterQueue(queue: string): boolean {

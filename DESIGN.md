@@ -1941,9 +1941,9 @@ RGBA 那一行是**真实 `optimizeImage` 在 Node 里的实测**（含候选再
 | D25 | **`run_id` 是唯一关联键**，埋点字段与 trace 属性都不锚定任何厂商 schema（`docs/adr/0002`）                                                         | 链路跨 4 个执行上下文，CF 的自动注入不覆盖 Workflow step 与自定义 span；换目的地只改配置                       |
 | D26 | **三个落点分工**：CF 面板（7 天，随手看）/ Grafana（14 天，跨组件查询 + **唯一告警台**）/ R2（365 天，冷归档）/ D1 `run_events`（90 天，裁决语义） | 每层答一个不同问题，`run_id` 是唯一的胶水（术语见 `GLOSSARY.md`）                                              |
 | D27 | merged savings 按 PR 记账（2026-12-04）：`pulls` 新增 `bytes_before` / `bytes_after` / `images`；开/更新 PR 时把该片统计写入，`/api/repos/.../stats` 只对 `state='merged'` 汇总；历史 merged 行用 `scripts/backfill-merged-savings.mjs` 从 head commit message 回填。Proposed 保留原口径 | Proposed 包含未合并与重复计数；run 级字节无法拆到多片 PR（`runs.pr_number` 只记首片），直接 join 会把整轮降幅算到首片。按 PR 记账后才有“提出 vs 落地”；同一份状态也算 merged/(merged+closed) 接受率 |
+| D28 | **Sentry 窄口径接入（2026-12-05）**：`@sentry/cloudflare` 只上报未捕获异常与 Workflow step 的最终失败；`dataCollection` 关掉 header / cookie / query / body / 局部变量，`tracesSampleRate: 0`；DSN 走 `SENTRY_DSN`（secret，缺省不初始化）。Workflow 用 `instrumentWorkflowWithSentry`，`fetch` / `queue` / `scheduled` 用 `withSentry` 包 default export | 用户决定推翻 2026-12-03 的暂缓结论。既有分工不变：CF 面板 / Grafana / R2 / D1 各答各的问题，Sentry 只补异常堆栈与分组，不接管日志、`run_events` 与 trace |
 
-**明确不做**：CF Monitors（被 Grafana 取代，少一套 SQL 规则与静默逻辑）、Sentry（Workflows 支持
-要在 `step.do` 里写 SDK，代码量大于开关）、在 Worker 内存 CF Analytics token（`workflowsAdaptive`
+**明确不做**：CF Monitors（被 Grafana 取代，少一套 SQL 规则与静默逻辑）、在 Worker 内存 CF Analytics token（`workflowsAdaptive`
 继续走 CLI，不为"重试次数"引入一个可读全账户分析数据的长期凭证）、自建发信（Grafana 内置 SMTP）。
 
 ### 15.2 事件模型与 logger
