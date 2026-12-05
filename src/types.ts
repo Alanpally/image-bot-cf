@@ -257,4 +257,9 @@ export interface Env {
    * 未配置 = 端点一律 404。
    */
   OPS_TOKEN?: string;
+  /**
+   * Sentry 窄口径接入（DESIGN §15）：只上报异常。缺省 = SDK 不初始化、不上报。
+   * 生产用 `wrangler secret put SENTRY_DSN`，本地写 `.dev.vars`。
+   */
+  SENTRY_DSN?: string;
 }

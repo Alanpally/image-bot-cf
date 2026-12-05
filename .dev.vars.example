@@ -23,3 +23,6 @@ MARKETPLACE_LISTING_URL=
 # （可选）多租户配额：每 installation 每 UTC 日 run 上限 / 可同时启用的私有仓数（0 或留空 = 不限）
 QUOTA_DAILY_RUNS=
 QUOTA_PRIVATE_REPOS=
+# （可选）Sentry 窄口径接入：项目 DSN（Settings → Projects → image-bot-cf → Client Keys）
+# 留空 = SDK 不初始化、不上报。生产用 `npx wrangler secret put SENTRY_DSN`
+SENTRY_DSN=
