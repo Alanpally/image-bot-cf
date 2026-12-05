@@ -1022,6 +1022,13 @@ so the corresponding full text is the one already reproduced above.
 <!-- notices:transitive:begin -->
 | 包 | 版本 | 许可证 | 版权行 |
 | --- | --- | --- | --- |
+| `@jridgewell/sourcemap-codec` | 1.6.0 | MIT | Copyright 2024 Justin Ridgewell <justin@ridgewell.name> |
+| `@opentelemetry/api` | 1.10.0 | Apache-2.0 | Copyright [yyyy] [name of copyright owner] |
+| `@sentry/cloudflare` | 11.20.0 | MIT | Copyright (c) 2024 Functional Software, Inc. dba Sentry |
+| `@sentry/conventions` | 0.36.0 | MIT | Copyright (c) 2023-2025 Functional Software, Inc. dba Sentry |
+| `@sentry/core` | 11.20.0 | MIT | Copyright (c) 2019 Functional Software, Inc. dba Sentry |
+| `@sentry/opentelemetry` | 11.20.0 | MIT | Copyright (c) 2023 Functional Software, Inc. dba Sentry |
+| `@sentry/server-utils` | 11.20.0 | MIT | Copyright (c) 2012 Functional Software, Inc. dba Sentry |
 | `async-lock` | 1.5.0 | MIT | Copyright (c) 2016 Rogier Schouten <github@workingcode.ninja> |
 | `available-typed-arrays` | 1.0.7 | MIT | Copyright (c) 2020 Inspect JS |
 | `boolbase` | 1.0.0 | ISC | no LICENSE file shipped; author = Felix Boehm <me@feedic.com> |
@@ -1061,6 +1068,7 @@ so the corresponding full text is the one already reproduced above.
 | `is-callable` | 1.2.7 | MIT | Copyright (c) 2015 Jordan Harband |
 | `is-typed-array` | 1.1.15 | MIT | Copyright (c) 2015 Jordan Harband |
 | `isarray` | 2.0.5 | MIT | Copyright (c) 2013 Julian Gruber <julian@juliangruber.com> |
+| `magic-string` | 1.4.5 | MIT | Copyright 2018 Rich Harris |
 | `math-intrinsics` | 1.1.0 | MIT | Copyright (c) 2024 ECMAScript Shims |
 | `mdn-data` | 2.27.1 | CC0-1.0 | Copyright and Related Rights in the Work and the meaning and intended legal |
 | `mimic-response` | 3.1.0 | MIT | Copyright (c) Sindre Sorhus <sindresorhus@gmail.com> (https://sindresorhus.com) |

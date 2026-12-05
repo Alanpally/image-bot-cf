@@ -3,7 +3,7 @@
 > 范围：随 Cloudflare Worker bundle 一起分发（编译进 `dist/`）的代码与 wasm，以及 P2/P1.5
 > 计划引入的编解码器。对应 DESIGN.md §6.1（格式 × 模式 × codec）与 §9-R7（GPL 传染性）。
 >
-> 最近核对：2026-11-17（依据 `package-lock.json` 与 `node_modules` 内的 LICENSE 文件）。
+> 最近核对：2026-12-05（新增 `@sentry/cloudflare`；依据 `package-lock.json` 与 `node_modules` 内的 LICENSE 文件）。
 > 依赖或 bundle 变化时须重新生成此表。
 
 ## 1. 当前 bundle 内组件（P1）
@@ -24,6 +24,7 @@
 | `omggif`                                 | 1.0.10  | JS（CJS）                                        | MIT（无 LICENSE 文件，依 package 元数据；标准文本已收进 THIRD_PARTY_NOTICES.md）                                 | 低                                                    |
 | `isomorphic-git`（wiki 模式）            | 1.44.15 | JS（ESM）                                        | MIT（© 2017-2023 isomorphic-git authors）                                                                        | 低                                                    |
 | `@cloudflare/containers`                 | 0.3.7   | JS（ESM）                                        | MIT OR Apache-2.0（选 MIT）                                                                                      | 低                                                    |
+| `@sentry/cloudflare`                     | 11.20.0 | JS（ESM）                                        | MIT（© 2024 Functional Software, Inc. dba Sentry）                                                                | 低：仅异常上报，不接 trace / 日志                     |
 
 传递依赖明细（`svgo` 4.1.0 依赖树，均为宽松许可）：`commander` MIT、`css-select` BSD-2-Clause、
 `css-tree` MIT、`csso` MIT、`css-what` BSD-2-Clause、`domhandler` / `domutils` /
@@ -86,12 +87,15 @@
 
 ## 4. 开源发布前须完成的合规动作（清单）
 
-- [x] **冻结依赖清单**（2026-11-17）：§1 已手动核对至 P2 全量；CI 许可证扫描已落地
-      （`.github/workflows/ci.yml` + `scripts/license-scan.mjs`，生产依赖树范围，
-      allowlist 同上，命中 copyleft 即失败）。
+- [x] **冻结依赖清单**（2026-11-17，2026-12-05 调整扫描口径）：§1 已手动核对至 P2 全量；
+      CI 许可证扫描已落地（`.github/workflows/ci.yml` + `scripts/license-scan.mjs`），以
+      `package-lock.json` 的生产依赖闭包为准，allowlist 同上，命中 copyleft 即失败。不按
+      `npm ls --omit=dev` 取树：npm 7+ 会把生产包的 optional peer（如 `@sentry/cloudflare`
+      的 vite / wrangler）装进生产树，带出 sharp/libvips 与 lightningcss 等 dev 工具链，
+      它们都不进 Worker bundle。
 - [x] **随分发附带许可证文本**（2026-11-17，2026-12-01 补齐传递依赖）：`THIRD_PARTY_NOTICES.md`
       逐条收录 §1 组件完整许可证文本与版权行（含 `@jsquash/*` codec 专项许可）；Apache-2.0 的
-      NOTICE/版权与 BSD-3 免责均已保留。生产依赖闭包里其余 62 个包按「版本 + 许可证 + 版权行」
+      NOTICE/版权与 BSD-3 免责均已保留。生产依赖闭包里其余 70 个包按「版本 + 许可证 + 版权行」
       列成表（`scripts/license-notices.mjs` 生成，`--check` 进 CI），与上表不同的两个许可证族
       （BlueOak-1.0.0 `sax`、CC0-1.0 `mdn-data`）全文在该附录里补录。
 - [x] **IJG 致谢**（2026-11-17）：README License 节含 Independent JPEG Group 致谢。
